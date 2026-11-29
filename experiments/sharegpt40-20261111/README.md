@@ -36,6 +36,13 @@ Galaxy 14B covers groups 0/128/256/512/1024 with 10 prompts per group (group 0 m
 - Across all 50 prompts, previous/current Ours and current Jupiter pooled prefill TPS are 123.037 / 131.796 / 72.234. Ours total prefill latency changes from 222.835 s to 208.027 s; mean Planner latency changes from 362.539 ms to 64.722 ms.
 - Raw results are matched by prompt filename, not exact token count: Jupiter has 49 prompts with 8 extra tokens and one with 13 extra tokens. Neither raw dataset is trimmed or rescaled. The source logs are chat excerpts, not verified binary/ZIP archives. Historical 32B results remain accessible at commit 91fe6a6c65bad073749ad1ab75a1fd6bc1380501.
 
+## 24B refresh (2026-11-29)
+
+- All 50 resident-server probes passed on the intended fixed G27/P13 layout, with session scratch reuse and locked-XC deduplication enabled in the preceding experiment setup. The actual console excerpt reports per-prompt results and completion, not the binary hash or full runtime configuration.
+- The [24B comparison CSV](24b-prefill-comparison-20261129.csv) records the old and new full50 measurements, including untrimmed and drop-min means, Planner latency and pooled throughput. All 50 old/new prompt names and token counts match. The longest prompt (1875 tokens) improves from 191.639 to 239.271 tok/s.
+- Pooled prefill TPS: 147.039 -> 167.806; total prefill: 193.105 -> 169.208 s; mean Planner latency: 314.129 -> 46.671 ms. The previous 24B dataset remains accessible at commit 84cca20460d28c82a90db27dded638c1ed63f093.
+- The Jupiter 24B aggregate baseline is unchanged. Newer NPU-mode Jupiter 24B results require verified per-prompt source records before replacement.
+
 ## llama.cpp single-PC ShareGPT50 baseline
 
 | Group | PC-only 14B | PC-only 24B | PC-only 32B |

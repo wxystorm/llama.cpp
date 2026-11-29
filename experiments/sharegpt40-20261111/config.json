@@ -13,7 +13,7 @@
     ],
     "prompts_per_group": 10,
     "prompt_ids": "prompt_{group}_{01..10}.txt",
-    "note": "Ours 14B/24B/32B, Galaxy 14B, and Prima.cpp 24B/32B cover groups 0/128/256/512/1024. Prima.cpp 14B has a group-0 summary (10 prompts) and 40 existing prompt-level records. Jupiter 24B has user-reported remeasured group means for all 5 groups, 10 prompts each (50 total); new per-prompt data was not provided. Old 36 Jupiter 24B prompt-level records are superseded due to a prefix issue. The active Jupiter 32B L52 offline-DP run (2026-11-26) and Ours 32B optimized server-plan run (2026-11-27) both contain all 50 per-prompt records. Prompt filenames match; actual token counts differ."
+    "note": "Ours 14B/24B/32B, Galaxy 14B, and Prima.cpp 24B/32B cover groups 0/128/256/512/1024. Prima.cpp 14B has a group-0 summary (10 prompts) and 40 existing prompt-level records. Jupiter 24B has user-reported remeasured group means for all 5 groups, 10 prompts each (50 total); new per-prompt data was not provided. Old 36 Jupiter 24B prompt-level records are superseded due to a prefix issue. The active Jupiter 32B L52 offline-DP run (2026-11-26) and Ours 32B optimized server-plan run (2026-11-27) both contain all 50 per-prompt records. Prompt filenames match; actual token counts differ. Ours 24B full50 was refreshed on 2026-11-29; every new prompt filename and token count matches its previous measurement."
   },
   "models": {
     "14b": "Qwen3-14B-Q4_K_M.gguf",
@@ -226,7 +226,18 @@
       },
       "metrics_source": "SERVER_PROBE prefill_ms and tps",
       "per_prompt_chunks": "runs/ours-24b-server-plan/per-prompt-details.csv",
-      "layout_source": "user-confirmed follow-up to 2026-11-17 SERVER_PROBE data"
+      "layout_source": "Fixed layout from preceding experiment setup",
+      "source_received_date": "2026-11-29",
+      "context": 2048,
+      "batch": 2048,
+      "ubatch": 2048,
+      "no_mmap": true,
+      "session_scratch_reuse": true,
+      "locked_xc_dedup": true,
+      "htp_sessions": 4,
+      "expected_source_commit": "a35aa25feb4a1f6958420dc0810d6eb495e795fc",
+      "profile_source": "24b-auto-layout-first/independent-profile",
+      "binary_hash_verified": false
     },
     {
       "id": "jupiter-24b",
@@ -318,5 +329,14 @@
     "mean_definition": "Arithmetic mean of per-prompt TPS; trimmed mean drops exactly one minimum-TPS observation per group per method",
     "all_definition": "Mean across five equally sized groups; weighted TPS uses all raw tokens divided by all raw Prefill time",
     "token_alignment": "Match by prompt filename; not identical token counts between Jupiter and Ours"
+  },
+  "comparison_24b": {
+    "date": "2026-11-29",
+    "file": "24b-prefill-comparison-20261129.csv",
+    "previous_ours_ref": "84cca20460d28c82a90db27dded638c1ed63f093",
+    "mean_definition": "Arithmetic mean of per-prompt TPS; trimmed mean drops exactly one minimum-TPS observation per group per method",
+    "all_definition": "ALL trimmed row averages the five group trimmed means; weighted TPS uses all raw tokens divided by all raw Prefill time",
+    "token_alignment": "Old and new Ours 24B match by filename and actual token count for all 50 prompts",
+    "jupiter_note": "Jupiter 24B active aggregate baseline is unchanged; newer NPU per-prompt source has not been verified."
   }
 }
