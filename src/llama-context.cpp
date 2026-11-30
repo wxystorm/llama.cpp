@@ -2745,6 +2745,10 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
 
     const bool split_backend_gates =
         pc_phone_overlap && ring_prepare_gate != nullptr && ring_lane >= 0;
+    const bool native_cpu_offload =
+        split_backend_gates && ring_lane == 0 && ubatch.n_tokens >= 32 &&
+        llama_region_ring_native_gpg_op_offload_enabled() &&
+        cparams.op_offload && !model.hybrid_ring_gpu_weight_streaming;
     if (phone_prebuilt_graph &&
             (!split_backend_gates || ring_lane != 2 ||
              stage.kind != llama_hybrid_runtime_stage_kind::PHONE ||
@@ -2770,7 +2774,7 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
             ring_cuda_gate != nullptr && ring_cuda_gate->owns_lock();
         const bool resources_ok =
             cpu_associated &&
-            (ring_lane != 1 || cuda_associated) &&
+            ((ring_lane != 1 && !native_cpu_offload) || cuda_associated) &&
             !cpu_owned && !cuda_owned;
         if (!lane_valid || !prepare_owned || !resources_ok) {
             LLAMA_LOG_ERROR(
@@ -2890,6 +2894,50 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
         }
     }
 
+    ggml_backend_t native_cpu_cuda = nullptr;
+    if (native_cpu_offload) {
+        if (split_backend_count != 2 || n_splits <= 0 ||
+                ggml_backend_sched_get_weight_cache(sched_use)) {
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_NATIVE_OP_OFFLOAD] status=FAIL"
+                " reason=REQUIRES_TWO_NATIVE_PC_BACKENDS_NO_WEIGHT_CACHE\n");
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        native_cpu_cuda = ggml_backend_sched_get_backend(sched_use, 0);
+        if (ggml_backend_dev_type(ggml_backend_get_device(native_cpu_cuda)) !=
+                GGML_BACKEND_DEVICE_TYPE_GPU ||
+                ggml_backend_is_meta(native_cpu_cuda)) {
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_NATIVE_OP_OFFLOAD] status=FAIL"
+                " reason=LOCAL_GPU_REQUIRED\n");
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        int cpu_splits = 0;
+        int cuda_splits = 0;
+        for (int split = 0; split < n_splits; ++split) {
+            const auto target =
+                ggml_backend_sched_get_split_backend(sched_use, split);
+            if (target == local_cpu) {
+                ++cpu_splits;
+            } else if (target == native_cpu_cuda) {
+                ++cuda_splits;
+            } else {
+                LLAMA_LOG_ERROR(
+                    "[REGION_RING_NATIVE_OP_OFFLOAD] status=FAIL"
+                    " reason=UNEXPECTED_SPLIT_BACKEND\n");
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        }
+        LLAMA_LOG_INFO(
+            "[REGION_RING_NATIVE_OP_OFFLOAD] stage=%zu block=%zu"
+            " tokens=%u cpu_splits=%d cuda_splits=%d"
+            " policy=NATIVE_SCHED weight_cache=0 status=READY\n",
+            stage_index, block_index, block_tokens, cpu_splits, cuda_splits);
+    }
+
     bool gpu_cpu_embedding_prefix = false;
     if (strict_compute_backend != nullptr) {
         bool strict_ok = true;
@@ -2955,9 +3003,10 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
     bool graph_already_synchronized = false;
     if (split_backend_gates) {
         if (ring_lane == 0) {
-            if (n_splits != 1 ||
-                    ggml_backend_sched_get_split_backend(sched_use, 0) !=
-                        ggml_backend_sched_get_backend(sched_use, 0)) {
+            if (!native_cpu_offload &&
+                    (n_splits != 1 ||
+                     ggml_backend_sched_get_split_backend(sched_use, 0) !=
+                         ggml_backend_sched_get_backend(sched_use, 0))) {
                 LLAMA_LOG_ERROR(
                     "[REGION_RING_GATE] stage=%zu block=%zu lane=CPU "
                     "splits=%d status=REJECT reason=CPU_TARGET_MISMATCH\n",
@@ -3041,7 +3090,8 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
                 ggml_backend_sched_get_split_backend(sched_use, split);
             const bool target_is_cpu = target == local_cpu;
             const bool target_is_cuda =
-                ring_lane == 1 && target == strict_compute_backend;
+                (ring_lane == 1 && target == strict_compute_backend) ||
+                (native_cpu_offload && target == native_cpu_cuda);
             const bool directional_meta_stage =
                 stage.kind == llama_hybrid_runtime_stage_kind::C2P ||
                 stage.kind == llama_hybrid_runtime_stage_kind::P2C;
@@ -3072,14 +3122,18 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
             const bool prepare_needs_cpu =
                 (prepare_sync_mask & cpu_bit) != 0;
 
-            if (target_uses_cpu || prepare_needs_cpu) {
+            // A CPU-resident mixed graph may synchronize/copy in either
+            // direction. Hold both backend gates for its entire split, in
+            // the established CPU -> CUDA -> PREPARE order. No concurrent
+            // PC graph may reset either scheduler during mixed execution.
+            if (target_uses_cpu || prepare_needs_cpu || native_cpu_offload) {
                 const int64_t wait_begin_us = ggml_time_us();
                 ring_cpu_gate->lock();
                 if (ring_cpu_wait_us != nullptr) {
                     *ring_cpu_wait_us += ggml_time_us() - wait_begin_us;
                 }
             }
-            if (target_is_cuda) {
+            if (target_is_cuda || native_cpu_offload) {
                 const int64_t wait_begin_us = ggml_time_us();
                 ring_cuda_gate->lock();
                 if (ring_cuda_wait_us != nullptr) {
@@ -3216,12 +3270,15 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
             if (ring_prepare_gate->owns_lock()) {
                 ring_prepare_gate->unlock();
             }
-            if (!target_uses_cpu && ring_cpu_gate->owns_lock()) {
+            if (!target_uses_cpu && !native_cpu_offload &&
+                    ring_cpu_gate->owns_lock()) {
                 ring_cpu_gate->unlock();
             }
 
+            // For the native mixed lane this interval describes the PC
+            // task, not CPU-only hardware utilization.
             const bool main_lane_split =
-                ring_lane == 0 ? target_is_cpu :
+                ring_lane == 0 ? (target_is_cpu || native_cpu_offload) :
                 ring_lane == 1 ? target_is_cuda :
                 true;
             const int64_t lane_begin_us = ggml_time_us();
@@ -3299,10 +3356,12 @@ llm_graph_result * llama_context::run_hybrid_stage_block(
                 target ? ggml_backend_name(target) : "NULL",
                 (lane_end_us - lane_begin_us) / 1000.0, (int) ret);
 
-            if (target_is_cuda && ring_cuda_gate->owns_lock()) {
+            if ((target_is_cuda || native_cpu_offload) &&
+                    ring_cuda_gate->owns_lock()) {
                 ring_cuda_gate->unlock();
             }
-            if (target_uses_cpu && ring_cpu_gate->owns_lock()) {
+            if ((target_uses_cpu || native_cpu_offload) &&
+                    ring_cpu_gate->owns_lock()) {
                 ring_cpu_gate->unlock();
             }
 
@@ -3945,6 +4004,22 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
         isolate_device_resources && pc_phone_overlap &&
         model.hybrid_ring_gpu_weight_streaming;
 
+    const bool native_pc_offload =
+        ubatch.n_tokens >= 32 &&
+        llama_region_ring_native_gpg_op_offload_enabled();
+    if (native_pc_offload &&
+            (!threaded_execution || !pc_phone_overlap ||
+             !isolate_device_resources || !cparams.op_offload ||
+             model.hybrid_ring_gpu_weight_streaming ||
+             regions.empty() ||
+             regions.front().kind != llama_region_ring_stage_kind::CPU)) {
+        LLAMA_LOG_ERROR(
+            "[REGION_RING_NATIVE_OP_OFFLOAD] status=FAIL"
+            " reason=REQUIRES_NONSTREAMED_CPU_PREFIX_PC_WORKERS_OP_OFFLOAD\n");
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
     if (llama_region_ring_monolithic_gpg_enabled() && ubatch.n_tokens >= 32) {
         if (!llama_region_ring_monolithic_gpg_compatible(
                     regions, model.hparams.n_layer()) ||
@@ -4143,19 +4218,19 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
             bool scheduler_offload = cparams.op_offload;
             const char * policy = "CONTEXT_SHARED";
             if (pc_phone_overlap) {
-                if (cpu_resource) {
+                if (cpu_resource && !native_pc_offload) {
                     start = 2; // validated outer topology: [Meta, CUDA0, CPU]
                     count = 1;
                     scheduler_offload = false;
                     policy = "CPU_ONLY";
                 } else {
-                    start = 1;
+                    start = 1; // native local [CUDA0, CPU]; never Meta
                     count = 2;
                     scheduler_offload =
                         gpu_weight_streaming ?
                             false : cparams.op_offload;
-                    policy = gpu_weight_streaming ?
-                        "CUDA_WEIGHT_BANK" :
+                    policy = cpu_resource ? "NATIVE_CUDA_CPU_OFFLOAD" :
+                        gpu_weight_streaming ? "CUDA_WEIGHT_BANK" :
                         "CUDA_ONLY_VALIDATED";
                 }
             }
@@ -4226,22 +4301,21 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
             }
 
             if (pc_phone_overlap) {
+                const bool mixed_policy_ok =
+                    ggml_backend_sched_get_n_backends(worker.sched.get()) == 2 &&
+                    ggml_backend_sched_get_backend(worker.sched.get(), 0) ==
+                        backend_ptrs[1] &&
+                    ggml_backend_sched_get_backend(worker.sched.get(), 1) ==
+                        backend_cpu;
                 const bool cpu_policy_ok =
                     !cpu_resource ||
-                    (ggml_backend_sched_get_n_backends(
-                         worker.sched.get()) == 1 &&
-                     ggml_backend_sched_get_backend(
-                         worker.sched.get(), 0) == backend_cpu);
+                    (native_pc_offload ? mixed_policy_ok :
+                        (ggml_backend_sched_get_n_backends(
+                             worker.sched.get()) == 1 &&
+                         ggml_backend_sched_get_backend(
+                             worker.sched.get(), 0) == backend_cpu));
                 const bool gpu_policy_ok =
-                    !gpu_resource ||
-                    (ggml_backend_sched_get_n_backends(
-                         worker.sched.get()) == 2 &&
-                     ggml_backend_sched_get_backend(
-                         worker.sched.get(), 0) ==
-                         backend_ptrs[1] &&
-                     ggml_backend_sched_get_backend(
-                         worker.sched.get(), 1) ==
-                         backend_cpu);
+                    !gpu_resource || mixed_policy_ok;
                 if (!cpu_policy_ok || !gpu_policy_ok) {
                     LLAMA_LOG_ERROR(
                         "[REGION_RING_PC_SCHED] resource=%zu "
@@ -4259,7 +4333,7 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                     resource_id,
                     cpu_resource ? "CPU" : "GPU",
                     policy,
-                    cpu_resource ? "NONE" :
+                    cpu_resource || !gpu_weight_streaming ? "NONE" :
                         (resource_id == 1 ? "A" : "B"),
                     ggml_backend_sched_get_n_backends(
                         worker.sched.get()),
@@ -7129,8 +7203,9 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
         const char * cpu_meta_queue_env =
             std::getenv("LLAMA_HYBRID_REGION_RING_CPU_FULL_META_QUEUE");
         const bool cpu_full_meta_queue =
-            directional_runtime ||
-            (cpu_meta_queue_env != nullptr && std::atoi(cpu_meta_queue_env) != 0);
+            !native_pc_offload &&
+            (directional_runtime ||
+             (cpu_meta_queue_env != nullptr && std::atoi(cpu_meta_queue_env) != 0));
         LLAMA_LOG_INFO(
             "[REGION_RING_CPU_FULL_EXEC] mode=%s directional=%d status=READY\n",
             cpu_full_meta_queue ? "META_TASK_QUEUE" : "DIRECT_WORKER",
@@ -7319,6 +7394,12 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                 phone_push_cv.notify_all();
             }
         };
+
+        // CPU-owned graphs may now execute on the same CUDA backend as
+        // GPU-owned graphs. Serialize local PC tasks from graph prepare
+        // through output copy, but leave the autonomous Phone lane alone.
+        // This is a conservative native baseline, not a new Bank scheduler.
+        std::mutex native_pc_graph_mutex;
 
         auto run_worker = [&](size_t dev) {
             if (ring_trace_enabled && dev < ring_trace_worker_enter_us.size()) {
@@ -7765,6 +7846,15 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                     }
                     auto execute_backend_task = [&]() -> ggml_status {
                     {
+                        std::unique_lock<std::mutex> native_pc_graph_lock;
+                        if (native_pc_offload && dev <= 1) {
+                            const int64_t wait_begin_us = ggml_time_us();
+                            native_pc_graph_lock = std::unique_lock<std::mutex>(
+                                native_pc_graph_mutex);
+                            // Report this serialization wait separately from
+                            // graph execution in existing worker wait metrics.
+                            state.prepare_wait_us += ggml_time_us() - wait_begin_us;
+                        }
                         std::unique_lock<std::mutex> broad_backend_lock;
                         std::unique_lock<std::mutex> cpu_gate;
                         std::unique_lock<std::mutex> cuda_gate;
@@ -7778,7 +7868,7 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                             cpu_gate = std::unique_lock<std::mutex>(
                                 region_ring_cpu_execution_mutex,
                                 std::defer_lock);
-                            if (dev == 1) {
+                            if (dev == 1 || (dev == 0 && native_pc_offload)) {
                                 cuda_gate = std::unique_lock<std::mutex>(
                                     region_ring_cuda_execution_mutex,
                                     std::defer_lock);
@@ -7945,7 +8035,8 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                                         backend_ptrs[1] : nullptr,
                                     pc_phone_overlap ? (int) dev : -1,
                                     pc_phone_overlap ? &cpu_gate : nullptr,
-                                    pc_phone_overlap && dev == 1 ?
+                                    pc_phone_overlap &&
+                                            (dev == 1 || (dev == 0 && native_pc_offload)) ?
                                         &cuda_gate : nullptr,
                                     pc_phone_overlap ? &state.prepare_wait_us : nullptr,
                                     pc_phone_overlap ? &state.cpu_wait_us : nullptr,
@@ -14019,7 +14110,20 @@ llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t sched_use) const {
         // callback node in a PC_ONLY CPU layer to the raw CPU backend for both
         // prefill and decode. Tensor/Phone layers still use Meta because their
         // dev_layer is the Meta device, not the raw CPU device.
-        if (il >= 0 &&
+        // Only the explicitly selected native Auto PC scheduler may
+        // ignore CPU_DIRECT pinning. Keep the generic ggml offload_op
+        // heuristic (including its batch threshold); do not force all ops
+        // to CUDA, alter weight residency, or include the Meta/RPC backend.
+        const bool native_mixed_pc =
+            llama_region_ring_native_gpg_op_offload_enabled() &&
+            cparams.op_offload && !model.hybrid_ring_gpu_weight_streaming &&
+            ggml_backend_sched_get_n_backends(sched_use) == 2 &&
+            ggml_backend_sched_get_backend(sched_use, 1) == backend_cpu &&
+            ggml_backend_dev_type(ggml_backend_get_device(
+                ggml_backend_sched_get_backend(sched_use, 0))) ==
+                    GGML_BACKEND_DEVICE_TYPE_GPU &&
+            !ggml_backend_is_meta(ggml_backend_sched_get_backend(sched_use, 0));
+        if (!native_mixed_pc && il >= 0 &&
             backend_cpu != nullptr &&
             model.hybrid_layer_mode(il) == llama_hybrid_layer_mode::PC_ONLY &&
             model.dev_layer(il) == ggml_backend_get_device(backend_cpu) &&

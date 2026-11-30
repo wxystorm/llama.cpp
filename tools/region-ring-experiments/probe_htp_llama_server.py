@@ -24,6 +24,7 @@ from collections import deque
 import csv
 import hashlib
 import json
+import os
 import re
 import statistics
 from pathlib import Path
@@ -110,6 +111,10 @@ def parse_args(argv=None):
                    help="System ablation: exact G36,P21,G7, native -ngl all CUDA allocation, no explicit GPU banks or weight prefetch")
     p.add_argument("--native-gpg-auto", action="store_true",
                    help="Fit whole CUDA layers with native llama-fit-params, preserve PC36/P21/PC7 and disable GPU banks")
+    p.add_argument("--native-gpg-op-offload", action="store_true",
+                   help="allow stock ggml operator offload from CPU-resident Auto GPG layers to CUDA; no GPU banks")
+    p.add_argument("--native-gpg-fixed-layers", type=int, default=None,
+                   help="reuse an exact Auto fitted whole CUDA layer count for controlled A/B (1..43)")
     p.add_argument("--fit-exe", type=Path, default=None,
                    help="native llama-fit-params executable (default: sibling of server)")
     p.add_argument("--fit-target-mib", type=int, default=1024,
@@ -172,6 +177,10 @@ def parse_args(argv=None):
         p.error("--no-drain-first requires recorded per-Prompt Chunk replay")
     if args.no_async_prefetch and args.replay_chunks_from is None:
         p.error("--no-async-prefetch requires recorded per-Prompt Chunk replay")
+    if (args.native_gpg_op_offload or args.native_gpg_fixed_layers is not None) and not args.native_gpg_auto:
+        p.error("--native-gpg-op-offload/--native-gpg-fixed-layers require --native-gpg-auto")
+    if args.native_gpg_fixed_layers is not None and not 1 <= args.native_gpg_fixed_layers <= 43:
+        p.error("--native-gpg-fixed-layers must be 1..43")
     if args.native_gpg_auto:
         if args.monolithic_gpg:
             p.error("Select either --monolithic-gpg or --native-gpg-auto")
@@ -180,7 +189,7 @@ def parse_args(argv=None):
         if args.fit_exe is None:
             args.fit_exe = args.server_exe.with_name(
                 "llama-fit-params" + args.server_exe.suffix)
-        if not args.fit_exe.is_file():
+        if args.native_gpg_fixed_layers is None and not args.fit_exe.is_file():
             p.error("--fit-exe not found; build llama-fit-params")
         args.monolithic_gpg = True
     if args.monolithic_gpg:
@@ -416,7 +425,8 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
                             expect_gpg_ablation=False,
                             expected_fixed_chunk=None,
                             expect_monolithic_gpg=False,
-                            expect_native_gpg_auto=False):
+                            expect_native_gpg_auto=False,
+                            expect_native_gpg_op_offload=False):
     """Read only logs appended since the previous HTTP request finished."""
     with Path(log_path).open("rb") as stream:
         stream.seek(offset)
@@ -537,6 +547,24 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
         if ("[REGION_RING_ABLATION] gpu_banks=" in data or
                 "[REGION_RING_GPU_BANK_MOVER_SUM]" in data):
             raise RuntimeError("Native CUDA GPG unexpectedly used weight Banks")
+    offload_stats = {}
+    if expect_native_gpg_op_offload:
+        rows = re.findall(
+            r"\[REGION_RING_NATIVE_OP_OFFLOAD\] stage=\d+ block=\d+"
+            r" tokens=\d+ cpu_splits=(\d+) cuda_splits=(\d+)"
+            r" policy=NATIVE_SCHED weight_cache=0 status=READY", data)
+        if not rows:
+            raise RuntimeError("Mixed native CPU/CUDA scheduler did not execute")
+        cpu_splits = sum(int(row[0]) for row in rows)
+        cuda_splits = sum(int(row[1]) for row in rows)
+        offload_stats = {"native_offload_cpu_splits": cpu_splits,
+                         "native_offload_cuda_splits": cuda_splits}
+        # Small Chunk batches may legally stay on CPU. Do not claim that
+        # actual CUDA offload occurred unless the runtime splits show it.
+        print(f"[NATIVE_GPG_OP_OFFLOAD] cpu_splits={cpu_splits} "
+              f"cuda_splits={cuda_splits} "
+              f"status={'OBSERVED' if cuda_splits else 'NO_CUDA_SPLITS'}",
+              flush=True)
     matches = list(REQUEST_PLAN_RE.finditer(data))
     if len(matches) != 1:
         raise RuntimeError(
@@ -602,6 +630,7 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
         "runtime_xc": xca,
         "runtime_xg": xga,
         "runtime_xp": xpa,
+        **offload_stats,
     }, next_offset
 
 
@@ -674,6 +703,7 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
         base["chunk_policy"] = "NATIVE_PER_REQUEST_LOCKED_CHUNK_SEARCH_APPLIED"
     if getattr(args, "monolithic_gpg", False):
         base["runtime_ablation"] = (
+            "NATIVE_GPG_AUTO_OP_OFFLOAD" if args.native_gpg_op_offload else
             "NATIVE_GPG_AUTO" if args.native_gpg_auto else
             "MONOLITHIC_GPG_NATIVE_CUDA")
         base["logical_layout"] = (
@@ -684,6 +714,10 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
             "NATIVE_CUDA_NGL_ALL")
         if args.native_gpg_auto:
             base["native_fit"] = args.native_fit
+            base["native_operator_offload"] = args.native_gpg_op_offload
+            if args.native_gpg_op_offload:
+                base["pc_graph_policy"] = "SERIAL_LOCAL_PC_TASKS_NATIVE_MIXED_CPU_CUDA"
+                base["chunk_cost_model"] = "UNCHANGED_CPU_PROFILE_OFFLOAD_UNMODELED"
         base["gpu_banks"] = 0
         base["driver_paging"] = "UNMODELED_MEASURE_ACTUAL"
     if getattr(args, "memory_proportional_placement", False):
@@ -896,7 +930,8 @@ def write_reports(out, records, expected_counts=None):
         "plan_xc", "plan_xg", "plan_xp", "planner_ms",
         "runtime_xc", "runtime_xg", "runtime_xp",
         "runtime_layout", "logical_layout", "scheduler_mode",
-        "prefetch_mode", "status",
+        "prefetch_mode", "native_offload_cpu_splits",
+        "native_offload_cuda_splits", "status",
     ]
     with (out / "requests.csv").open(
             "w", encoding="utf-8-sig", newline="") as stream:
@@ -1021,6 +1056,18 @@ def parse_native_fit_output(stdout):
 
 
 def run_native_gpg_fit(args):
+    if args.native_gpg_fixed_layers is not None:
+        ngl = args.native_gpg_fixed_layers
+        args.native_fit = {
+            "gpu_transformer_layers": ngl,
+            "mapping": "REUSE_EXPLICIT_FITTED_LAYER_COUNT",
+            "margin_mib": args.fit_target_mib,
+        }
+        args.locked_layout = native_gpg_auto_layout(ngl)
+        print(f"[NATIVE_GPG_FIT] status=REUSED cpu_layers={43-ngl} "
+              f"gpu_layers={ngl} phone_layers=21 layout={args.locked_layout}",
+              flush=True)
+        return
     # Use the official fitter in ordinary single-PC LAYER mode. Its own
     # no_alloc metadata/context projections must not inherit our hybrid
     # planner/RPC environment. Fit the same 2048 context/batch/ubatch.
@@ -1101,6 +1148,9 @@ def main(argv=None):
 
     if args.native_gpg_auto:
         run_native_gpg_fit(args)
+        if (args.native_gpg_op_offload and
+                args.native_fit["gpu_transformer_layers"] >= 43):
+            raise ValueError("Operator-offload A/B needs at least one CPU-resident layer")
 
     # Reuse the tested runner's full Phone HTP / CUDA / RPC environment.
     # The independent Profile may contain historical X=8 entries;
@@ -1150,6 +1200,8 @@ def main(argv=None):
             # Explicit Ring ownership sets the actual layer/Head placement.
             command.extend(["-ngl", str(args.native_fit["gpu_transformer_layers"] + 1),
                             "--fit", "off"])
+            if args.native_gpg_op_offload:
+                command.append("--op-offload")
         else:
             command.extend(["-ngl", "all", "--fit", "off"])
     # Model initialization uses the long-Prompt anchor, while the opt-in
@@ -1185,6 +1237,9 @@ def main(argv=None):
     # Explicitly isolate this opt-in from the original Bank GPG ablation.
     env.pop("LLAMA_REGION_RING_MONOLITHIC_GPG", None)
     env.pop("LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS", None)
+    env.pop("LLAMA_REGION_RING_NATIVE_GPG_OP_OFFLOAD", None)
+    if args.native_gpg_op_offload:
+        env["LLAMA_REGION_RING_NATIVE_GPG_OP_OFFLOAD"] = "1"
     if args.monolithic_gpg:
         env["LLAMA_REGION_RING_MONOLITHIC_GPG"] = "1"
         if args.native_gpg_auto:
@@ -1288,6 +1343,7 @@ def main(argv=None):
         print("[SERVER_ABLATION] mode=NATIVE_GPG_AUTO"
               " logical=PC36,P21,PC7 physical=" + args.locked_layout +
               " gpu_banks=0 weight_stream=0 native_fit=PRELOAD"
+              f" cpu_operator_offload={int(args.native_gpg_op_offload)}"
               " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED",
               flush=True)
     elif args.monolithic_gpg:
@@ -1465,7 +1521,7 @@ def main(argv=None):
                              args.fixed_chunk is not None) else None,
                             args.no_async_prefetch, args.no_multi_cycle,
                             args.fixed_chunk, args.monolithic_gpg,
-                            args.native_gpg_auto)
+                            args.native_gpg_auto, args.native_gpg_op_offload)
                         if reference_chunks is not None and any(
                                 decision["plan_" + name] != ref["plan_" + name]
                                 for name in ("xc", "xg", "xp")):
@@ -1487,6 +1543,7 @@ def main(argv=None):
                             if args.no_dag_placement else
                             f"FIXED_{args.fixed_chunk}_NO_REQUEST_SEARCH"
                             if args.fixed_chunk is not None else
+                            "NATIVE_GPG_AUTO_OP_OFFLOAD" if args.native_gpg_op_offload else
                             "NATIVE_GPG_AUTO" if args.native_gpg_auto else
                             "MONOLITHIC_GPG_NATIVE_CUDA" if args.monolithic_gpg else
                             "GPG_PER_REQUEST_NATIVE" if args.no_multi_cycle

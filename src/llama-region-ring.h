@@ -848,6 +848,17 @@ inline int llama_region_ring_native_gpg_gpu_layers() {
         (int) count : -1;
 }
 
+// Opt-in only for the CPU-containing, non-streamed native Auto ablation.
+// Keep ordinary Full Cycle, Bank GPG and native All behavior unchanged.
+inline bool llama_region_ring_native_gpg_op_offload_enabled() {
+    const char * raw = std::getenv("LLAMA_REGION_RING_NATIVE_GPG_OP_OFFLOAD");
+    const int ngl = llama_region_ring_native_gpg_gpu_layers();
+    return raw != nullptr && std::string(raw) == "1" &&
+        llama_region_ring_monolithic_gpg_enabled() &&
+        llama_region_ring_native_gpg_auto_enabled() &&
+        ngl >= 1 && ngl < 43;
+}
+
 inline std::vector<llama_region_ring_region>
 llama_region_ring_native_gpg_regions(int gpu_layers) {
     if (gpu_layers < 1 || gpu_layers > 43) { return {}; }

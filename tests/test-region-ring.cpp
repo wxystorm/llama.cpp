@@ -202,6 +202,43 @@ static void test_native_gpg_auto_layout() {
 #endif
 }
 
+static void test_native_gpg_operator_offload_scope() {
+    constexpr const char * mode = "LLAMA_REGION_RING_MONOLITHIC_GPG";
+    constexpr const char * count = "LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS";
+    constexpr const char * flag = "LLAMA_REGION_RING_NATIVE_GPG_OP_OFFLOAD";
+    const auto set = [](const char * key, const char * value) {
+#if defined(_WIN32)
+        check(_putenv_s(key, value ? value : "") == 0, "set offload test env");
+#else
+        check((value ? setenv(key, value, 1) : unsetenv(key)) == 0,
+              "set offload test env");
+#endif
+    };
+    set(mode, nullptr);
+    set(count, "9");
+    set(flag, "1");
+    check(!llama_region_ring_native_gpg_op_offload_enabled(),
+          "no leakage into ordinary Full Cycle");
+    set(mode, "1");
+    set(count, nullptr);
+    check(!llama_region_ring_native_gpg_op_offload_enabled(),
+          "no leakage into native all");
+    set(count, "43");
+    check(!llama_region_ring_native_gpg_op_offload_enabled(),
+          "all-CUDA placement has no CPU operators to offload");
+    set(count, "9");
+    check(llama_region_ring_native_gpg_op_offload_enabled(),
+          "explicit CPU-containing Auto mode enables operator offload");
+    check(llama_region_ring_native_gpg_layout(9) == "C34,G2,P21,G7",
+          "operator offload does not change fitted weight placement");
+    set(flag, "0");
+    check(!llama_region_ring_native_gpg_op_offload_enabled(),
+          "explicit off switch preserves control");
+    set(mode, nullptr);
+    set(count, nullptr);
+    set(flag, nullptr);
+}
+
 static void test_layout() {
     const auto regions = llama_region_ring_parse("", 48);
     check(regions.size() == 9, "default region count should be 9");
@@ -1966,6 +2003,8 @@ int main() {
         std::fprintf(stderr, "[REGION_RING_TEST] monolithic_gpg=PASS\n");
         test_native_gpg_auto_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] native_gpg_auto=PASS\n");
+        test_native_gpg_operator_offload_scope();
+        std::fprintf(stderr, "[REGION_RING_TEST] native_gpg_op_offload_scope=PASS\n");
         test_model_aware_default_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] model_aware_layout=PASS\n");
         test_directional_layout();

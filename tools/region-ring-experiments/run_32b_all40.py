@@ -93,6 +93,7 @@ PROTECTED_RING_ENV = set(FORCED_RING_ENV) | {
     "LLAMA_REGION_RING_NO_DAG_PLANNER",
     "LLAMA_REGION_RING_MONOLITHIC_GPG",
     "LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS",
+    "LLAMA_REGION_RING_NATIVE_GPG_OP_OFFLOAD",
     # This is a resident-server-only opt-in. Never inherit it into the
     # ordinary one-process-per-Prompt CLI benchmark by accident.
     "LLAMA_REGION_RING_PER_REQUEST_CHUNKS",
