@@ -6675,10 +6675,15 @@ private:
     }
 
     std::vector<std::unique_lock<std::mutex>> phone_npu_lock_sessions(
-            std::vector<size_t> sessions) {
+            std::vector<size_t> sessions,
+            ggml_phone_npu_serial::graph_prep_lock_trace * trace = nullptr) {
         std::vector<std::unique_lock<std::mutex>> locks;
         if (!phone_npu_split_session_locks()) {
+            const int64_t begin = trace && trace->enabled ? ggml_time_us() : 0;
             locks.emplace_back(phone_npu_backend_mutex);
+            if (trace && trace->enabled) {
+                trace->acquired("GLOBAL", begin, ggml_time_us());
+            }
             return locks;
         }
         std::sort(sessions.begin(), sessions.end());
@@ -6688,7 +6693,11 @@ private:
             if (index >= phone_npu_backend_locks.size()) {
                 throw std::runtime_error("Invalid HTP session lock index");
             }
+            const int64_t begin = trace && trace->enabled ? ggml_time_us() : 0;
             locks.emplace_back(*phone_npu_backend_locks[index]);
+            if (trace && trace->enabled) {
+                trace->acquired(phone_npu_names[index].c_str(), begin, ggml_time_us());
+            }
         }
         return locks;
     }
@@ -8484,8 +8493,10 @@ bool rpc_server::phone_owned_plan_register(
                 ggml_time_us() - yield_start_us < 20000) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        ggml_phone_npu_serial::graph_prep_lock_trace prep_trace(
+            "PREP", plan.run_id, plan.region, child.layer, -1);
         const int64_t htp_lock_start_us = ggml_time_us();
-        auto htp_guards = phone_npu_lock_sessions({session_index});
+        auto htp_guards = phone_npu_lock_sessions({session_index}, &prep_trace);
         auto & htp_guard = htp_guards.front();
         const double htp_lock_wait_ms =
             (ggml_time_us() - htp_lock_start_us) / 1000.0;
@@ -8505,6 +8516,11 @@ bool rpc_server::phone_owned_plan_register(
         const int64_t weight_begin_us = ggml_time_us();
         const bool resident = child_executor->load_model_layer(
             local_tensor_source, child.layer, load_reason, loaded);
+        if (prep_trace.enabled) {
+            ggml_phone_npu_serial::graph_prep_trace_span("PREP", "WEIGHT_LOOKUP_LOAD",
+                phone_npu_name_for_region_layer(plan.region, child.layer - plan.layer),
+                plan.run_id, plan.region, child.layer, -1, weight_begin_us, ggml_time_us());
+        }
         GGML_LOG_INFO(
             "[PHONE_NPU_SESSION] event=WEIGHT_CACHE_LOOKUP"
             " run=%" PRIu64 " region=%u layer=%u backend=%s"
@@ -8530,7 +8546,7 @@ bool rpc_server::phone_owned_plan_register(
                 load_reason.c_str());
         }
         const bool precompiled = child_executor->prepare_owned_htp_graphs(
-            child, why, stats, &htp_guard);
+            child, why, stats, &htp_guard, &prep_trace);
         GGML_LOG_INFO(
             "[PHONE_QWEN3_LOCAL] event=HTP_PRECOMPILE run=%" PRIu64
             " region=%u layer=%u backend=%s chunks=%u graph_nodes=%zu"
@@ -10035,8 +10051,10 @@ void rpc_server::phone_auto_compute_loop() {
                     1, std::memory_order_acq_rel);
             }
         }
+        ggml_phone_npu_serial::graph_prep_lock_trace compute_trace(
+            "COMPUTE", req.key.run_id, req.key.region, -1, req.key.chunk, npu_task);
         auto htp_guards = npu_task ?
-            phone_npu_lock_sessions(compute_sessions) :
+            phone_npu_lock_sessions(compute_sessions, &compute_trace) :
             std::vector<std::unique_lock<std::mutex>> {};
         if (npu_task) {
             if (phone_npu_split_session_locks()) {
@@ -10115,7 +10133,7 @@ void rpc_server::phone_auto_compute_loop() {
                         child_executor->run_owned_only_chunk(
                         req.key.run_id, internal_region, req.key.chunk,
                         nullptr, nullptr, why, one, output,
-                        activation, n_floats);
+                        activation, n_floats, req.key.region);
                     if (count > 1) {
                         GGML_LOG_INFO(
                             "[PHONE_NPU_CHAIN] run=%" PRIu64
