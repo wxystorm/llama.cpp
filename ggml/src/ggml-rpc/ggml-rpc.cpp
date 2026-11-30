@@ -28,6 +28,8 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <cstdio>
 #include <map>
 #include <tuple>
 #include <thread>
@@ -6017,9 +6019,10 @@ public:
             std::strcmp(timeline_env, "1") == 0;
         const char * graph_trace_env =
             std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
-        if (timeline_env != nullptr || graph_trace_env != nullptr) {
+        {
+            // Always identify this diagnostic build, even when both flags are unset.
             std::fprintf(stderr,
-                "[PHONE_GRAPH_TRACE_CONFIG] component=RPC version=2"
+                "[PHONE_GRAPH_TRACE_CONFIG] component=RPC version=3"
                 " graph_env=%s chunk_env=%s enabled=%d\n",
                 graph_trace_env ? graph_trace_env : "UNSET",
                 timeline_env ? timeline_env : "UNSET",
@@ -6144,9 +6147,11 @@ public:
                 htp_only ? "CPU_TRANSPORT_HTP_ONLY" : "GPUOpenCL");
             GGML_LOG_INFO(
                 "[PHONE_NPU_SESSION] event=LOCK_POLICY scope=%s"
-                " sessions=%zu compute=SERIAL status=READY\n",
+                " sessions=%zu compute=SERIAL status=READY"
+                " compute_lock=%s graph_trace_version=3\n",
                 phone_npu_split_session_locks() ? "PER_SESSION" : "GLOBAL",
-                phone_npu_executors.size());
+                phone_npu_executors.size(),
+                phone_npu_layer_locks_enabled() ? "LAYER" : "REGION");
 
             // Optional model-load-time HTP residency. The Phone -m GGUF
             // loader is already constructed before the RPC server starts.
@@ -6656,6 +6661,12 @@ private:
     // stall compute in an unrelated session. Keep the original global lock
     // as an explicit A/B fallback (GGML_RPC_PHONE_NPU_SESSION_LOCKS=0).
     std::mutex phone_npu_backend_mutex;
+    // A per-layer compute guard does not protect the other executors from
+    // RUN teardown between layers. In the experimental HTP-only mode,
+    // hold a shared lifetime guard across the whole task (including host
+    // publication) and graph registration; destructive RUN/weight/profile
+    // transitions take it exclusively before acquiring any Session lock.
+    std::shared_mutex phone_npu_run_lifetime_mutex;
     std::atomic<uint32_t> phone_npu_compute_waiters { 0 };
     std::vector<std::unique_ptr<std::mutex>> phone_npu_backend_locks;
     std::vector<std::unique_ptr<std::atomic<uint32_t>>>
@@ -6665,6 +6676,14 @@ private:
     bool phone_npu_split_session_locks() const {
         const char * env = std::getenv("GGML_RPC_PHONE_NPU_SESSION_LOCKS");
         return env == nullptr || std::strcmp(env, "0") != 0;
+    }
+
+    bool phone_npu_layer_locks_enabled() const {
+        const char * flag = std::getenv("GGML_RPC_PHONE_NPU_LAYER_LOCKS");
+        const char * htp = std::getenv("GGML_RPC_PHONE_HTP_ONLY");
+        return flag && std::strcmp(flag, "1") == 0 &&
+            htp && std::strcmp(htp, "1") == 0 &&
+            phone_npu_split_session_locks();
     }
 
     std::vector<size_t> phone_npu_sessions_for_region(
@@ -7492,6 +7511,9 @@ bool rpc_server::phone_input_push(
 bool rpc_server::phone_input_stream_run(
         const rpc_msg_phone_input_stream_run_req & request) {
     if (request.run_id == 0) { return false; }
+    std::unique_lock<std::shared_mutex> lifetime(
+        phone_npu_run_lifetime_mutex, std::defer_lock);
+    if (phone_npu_layer_locks_enabled()) { lifetime.lock(); }
     if (!phone_npu_executors.empty()) {
         // The PC may use the ordinary OpenCL decode Graph after prefill.
         // Without this copy its Phone KV would be stale after HTP execution.
@@ -7975,6 +7997,9 @@ bool rpc_server::phone_input_stream_run(
 bool rpc_server::phone_independent_probe(
         const rpc_msg_phone_independent_probe_req & request,
         rpc_msg_phone_independent_probe_rsp & response) {
+    std::unique_lock<std::shared_mutex> lifetime(
+        phone_npu_run_lifetime_mutex, std::defer_lock);
+    if (phone_npu_layer_locks_enabled()) { lifetime.lock(); }
     response = {};
     const auto & w = request.plan;
     const uint32_t depth = w.flags >> ggml_phone_owned::k_layer_count_shift;
@@ -8182,6 +8207,9 @@ bool rpc_server::phone_stage_profile_get(
 
 bool rpc_server::phone_npu_weight_preload(
         const rpc_msg_phone_npu_weight_preload_req & request) {
+    std::unique_lock<std::shared_mutex> lifetime(
+        phone_npu_run_lifetime_mutex, std::defer_lock);
+    if (phone_npu_layer_locks_enabled()) { lifetime.lock(); }
     // A single explicit reset RPC precedes the per-Region preload sequence
     // of each new automatic Plan. Reclaim old HTP weight mappings only at
     // an idle RUN boundary; otherwise independent Plans would gradually
@@ -8339,6 +8367,11 @@ bool rpc_server::phone_npu_weight_preload(
 // dual-slot plan: never guess graph UID, KV offsets, or tensor ownership.
 bool rpc_server::phone_owned_plan_register(
         const rpc_msg_phone_owned_plan_req & request) {
+    // Shared with compute, not a replacement for the per-session guards.
+    // Keeps model/graph residency alive even while CPU graph build unlocks.
+    std::shared_lock<std::shared_mutex> lifetime(
+        phone_npu_run_lifetime_mutex, std::defer_lock);
+    if (phone_npu_layer_locks_enabled()) { lifetime.lock(); }
     auto * phone_npu_executor =
         phone_npu_executor_for_region(request.region);
     ggml_phone_owned::region_plan plan {};
@@ -10008,6 +10041,20 @@ void rpc_server::phone_auto_compute_loop() {
         }
         if (!task) { continue; }
         const auto & req = task->request;
+        std::shared_lock<std::shared_mutex> lifetime(
+            phone_npu_run_lifetime_mutex, std::defer_lock);
+        if (phone_npu_layer_locks_enabled()) {
+            // Never acquire lifetime while holding phone_auto_mutex.
+            // RUN teardown may have removed the selected task before
+            // we obtained the shared guard. Do not execute stale work.
+            lifetime.lock();
+            std::lock_guard<std::mutex> check(phone_auto_mutex);
+            const auto it = phone_auto_jobs.find(auto_key(req.key));
+            if (it == phone_auto_jobs.end() || it->second != task ||
+                    task->state != phone_auto_status::COMPUTING) {
+                continue;
+            }
+        }
         auto * phone_npu_executor =
             phone_npu_executor_for_region(req.key.region);
         task->compute_begin_us = ggml_time_us();
@@ -10035,9 +10082,13 @@ void rpc_server::phone_auto_compute_loop() {
         const bool stage_profile_enabled = npu_task && !local_only &&
             stage_profile_env != nullptr &&
             std::strcmp(stage_profile_env, "1") == 0;
-        // One compute worker still executes NPU tasks serially. A P3/P4
-        // chain may touch multiple Session backends, so lock every Session
-        // it will use, in ascending order, before any device operation.
+        // Only the graphless HTP-only direct-host chain opts in. All
+        // legacy/AB and global-lock paths retain the old acquisition policy.
+        const bool layer_session_locking = npu_task && task->graphless_owned &&
+            local_only && local_direct_input && local_direct_p2c &&
+            phone_npu_layer_locks_enabled();
+        const bool region_session_locking = npu_task && !layer_session_locking;
+        // One compute worker still executes NPU tasks serially.
         uint32_t compute_layers = 1;
         if (npu_task && task->graphless_owned) {
             std::lock_guard<std::recursive_mutex> snapshot(
@@ -10051,7 +10102,7 @@ void rpc_server::phone_auto_compute_loop() {
             phone_npu_sessions_for_region(req.key.region, compute_layers) :
             std::vector<size_t> {};
         const int64_t htp_lock_begin_us = ggml_time_us();
-        if (npu_task) {
+        if (region_session_locking) {
             if (phone_npu_split_session_locks()) {
                 for (const size_t index : compute_sessions) {
                     phone_npu_waiters_for_session(index).fetch_add(
@@ -10063,11 +10114,12 @@ void rpc_server::phone_auto_compute_loop() {
             }
         }
         ggml_phone_npu_serial::graph_prep_lock_trace compute_trace(
-            "COMPUTE", req.key.run_id, req.key.region, -1, req.key.chunk, npu_task);
-        auto htp_guards = npu_task ?
+            "COMPUTE", req.key.run_id, req.key.region, -1, req.key.chunk,
+            region_session_locking);
+        auto htp_guards = region_session_locking ?
             phone_npu_lock_sessions(compute_sessions, &compute_trace) :
             std::vector<std::unique_lock<std::mutex>> {};
-        if (npu_task) {
+        if (region_session_locking) {
             if (phone_npu_split_session_locks()) {
                 for (const size_t index : compute_sessions) {
                     phone_npu_waiters_for_session(index).fetch_sub(
@@ -10080,7 +10132,7 @@ void rpc_server::phone_auto_compute_loop() {
         }
         const double htp_lock_wait_ms =
             (ggml_time_us() - htp_lock_begin_us) / 1000.0;
-        if (npu_task && htp_lock_wait_ms >= 1.0) {
+        if (region_session_locking && htp_lock_wait_ms >= 1.0) {
             GGML_LOG_INFO(
                 "[PHONE_NPU_SESSION] event=COMPUTE_LOCK_WAIT"
                 " run=%" PRIu64 " region=%u chunk=%u backend=%s"
@@ -10140,11 +10192,65 @@ void rpc_server::phone_auto_compute_loop() {
                             chain_plan, i);
                     auto * child_executor =
                         phone_npu_executor_for_region_layer(req.key.region, i);
-                    ok = child_executor &&
-                        child_executor->run_owned_only_chunk(
-                        req.key.run_id, internal_region, req.key.chunk,
-                        nullptr, nullptr, why, one, output,
-                        activation, n_floats, req.key.region);
+                    const auto execute_layer = [&]() {
+                        return child_executor &&
+                            child_executor->run_owned_only_chunk(
+                                req.key.run_id, internal_region, req.key.chunk,
+                                nullptr, nullptr, why, one, output,
+                                activation, n_floats, req.key.region);
+                    };
+                    if (layer_session_locking) {
+                        const size_t session = phone_npu_session_for_region_layer(
+                            req.key.region, i);
+                        if (!child_executor || session >= phone_npu_backend_locks.size()) {
+                            why = "PHONE_LAYER_LOCK_SESSION_MISSING";
+                            ok = false;
+                        } else {
+                            double wait_ms = 0.0;
+                            double hold_ms = 0.0;
+                            {
+                                // Guard covers side-input restore, input
+                                // upload, graph compute + sync, host output
+                                // copy and next_chunk update. No shared
+                                // Scratch or graph pointers escape the guard.
+                                ggml_phone_npu_serial::graph_prep_lock_trace layer_trace(
+                                    "COMPUTE", req.key.run_id, req.key.region,
+                                    chain_plan.layer + i, req.key.chunk);
+                                auto & waiters = phone_npu_waiters_for_session(session);
+                                const int64_t wait_begin = ggml_time_us();
+                                waiters.fetch_add(1, std::memory_order_acq_rel);
+                                auto layer_guards =
+                                    phone_npu_lock_sessions({session}, &layer_trace);
+                                const int64_t acquired = ggml_time_us();
+                                waiters.fetch_sub(1, std::memory_order_acq_rel);
+                                wait_ms = (acquired - wait_begin) / 1000.0;
+                                ok = execute_layer();
+                                hold_ms = (ggml_time_us() - acquired) / 1000.0;
+                            }
+                            // Old wait marker remains usable by existing parsers.
+                            if (wait_ms >= 1.0) {
+                                GGML_LOG_INFO(
+                                    "[PHONE_NPU_SESSION] event=COMPUTE_LOCK_WAIT"
+                                    " run=%" PRIu64 " region=%u chunk=%u backend=%s"
+                                    " wait_ms=%.3f status=ACQUIRED layer=%u policy=LAYER\n",
+                                    req.key.run_id, req.key.region, req.key.chunk,
+                                    phone_npu_names[session].c_str(),
+                                    wait_ms, chain_plan.layer + i);
+                            }
+                            if (phone_chunk_timeline_enabled ||
+                                    ggml_phone_npu_serial::graph_prep_trace_enabled()) {
+                                GGML_LOG_INFO(
+                                    "[PHONE_NPU_SESSION] event=COMPUTE_LAYER_LOCK"
+                                    " run=%" PRIu64 " region=%u layer=%u chunk=%u"
+                                    " backend=%s wait_ms=%.3f hold_ms=%.3f status=%s\n",
+                                    req.key.run_id, req.key.region, chain_plan.layer + i,
+                                    req.key.chunk, phone_npu_names[session].c_str(),
+                                    wait_ms, hold_ms, ok ? "PASS" : "FAIL");
+                            }
+                        }
+                    } else {
+                        ok = execute_layer();
+                    }
                     if (count > 1) {
                         GGML_LOG_INFO(
                             "[PHONE_NPU_CHAIN] run=%" PRIu64
