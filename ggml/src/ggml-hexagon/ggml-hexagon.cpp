@@ -492,11 +492,16 @@ struct ggml_backend_hexagon_buffer_type_context {
 // enclosing PREP phase and session, not by allocating a new graph identity.
 static bool hexagon_graph_memory_trace_enabled() {
     const char * env = std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
+    // In this diagnostic branch the established chunk-timeline flag also
+    // enables graph tracing unless explicitly overridden (including =0).
+    if (env == nullptr) {
+        env = std::getenv("GGML_RPC_PHONE_CHUNK_TIMELINE");
+    }
     return env != nullptr && std::strcmp(env, "1") == 0;
 }
 static void hexagon_graph_memory_trace(const char * phase, const char * backend,
         size_t bytes, int64_t begin, int64_t end) {
-    GGML_LOG_INFO(
+    std::fprintf(stderr,
         "[PHONE_GRAPH_MEMORY_TRACE] clock=PHONE_GGML_TIME_US"
         " phase=%s backend=%s bytes=%zu begin_us=%" PRId64 " end_us=%" PRId64 "\n",
         phase, backend, bytes, begin, end);
@@ -5538,6 +5543,19 @@ struct ggml_hexagon_registry {
 
 ggml_hexagon_registry::ggml_hexagon_registry(ggml_backend_reg_t reg) {
     GGML_LOG_INFO("ggml-hex: Hexagon backend (experimental) : allocating new registry : ndev %zu\n", opt_ndev);
+    const char * graph_trace_env =
+        std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
+    const char * chunk_trace_env =
+        std::getenv("GGML_RPC_PHONE_CHUNK_TIMELINE");
+    if (graph_trace_env != nullptr || chunk_trace_env != nullptr) {
+        std::fprintf(stderr,
+            "[PHONE_GRAPH_TRACE_CONFIG] component=HEXAGON version=2"
+            " graph_env=%s chunk_env=%s enabled=%d\n",
+            graph_trace_env ? graph_trace_env : "UNSET",
+            chunk_trace_env ? chunk_trace_env : "UNSET",
+            hexagon_graph_memory_trace_enabled() ? 1 : 0);
+        std::fflush(stderr);
+    }
 
     GGML_LOG_INFO("ggml-hex: Hexagon Arch version v%d\n", opt_arch);
 
