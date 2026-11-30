@@ -832,20 +832,67 @@ inline bool llama_region_ring_monolithic_gpg_enabled() {
     return value != nullptr && std::string(value) == "1";
 }
 
+// The native fitter runs on the PC before the collaborative model loads.
+// Its whole-layer CUDA count is mapped back-to-front across PC-owned
+// layers, skipping the fixed Phone interval [36,57). No GPU weight Banks.
+inline bool llama_region_ring_native_gpg_auto_enabled() {
+    return std::getenv("LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS") != nullptr;
+}
+
+inline int llama_region_ring_native_gpg_gpu_layers() {
+    const char * raw = std::getenv("LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS");
+    if (!raw) { return 43; } // existing -ngl all mode
+    char * end = nullptr;
+    const long count = std::strtol(raw, &end, 10);
+    return end != raw && *end == '\0' && count >= 1 && count <= 43 ?
+        (int) count : -1;
+}
+
+inline std::vector<llama_region_ring_region>
+llama_region_ring_native_gpg_regions(int gpu_layers) {
+    if (gpu_layers < 1 || gpu_layers > 43) { return {}; }
+    const int g_tail = std::min(gpu_layers, 7);
+    const int g_first = gpu_layers - g_tail;
+    std::vector<llama_region_ring_region> regions;
+    int layer = 0;
+    const auto append = [&](llama_region_ring_device dev, int depth) {
+        if (depth > 0) {
+            regions.emplace_back(dev, layer, layer + depth);
+            layer += depth;
+        }
+    };
+    append(llama_region_ring_device::CPU, 36 - g_first);
+    append(llama_region_ring_device::GPU, g_first);
+    append(llama_region_ring_device::PHONE, 21);
+    append(llama_region_ring_device::CPU, 7 - g_tail);
+    append(llama_region_ring_device::GPU, g_tail);
+    return regions;
+}
+
+inline std::string llama_region_ring_native_gpg_layout(int gpu_layers) {
+    std::string layout;
+    for (const auto & r : llama_region_ring_native_gpg_regions(gpu_layers)) {
+        if (!layout.empty()) { layout += ","; }
+        layout += r.device == llama_region_ring_device::CPU ? 'C' :
+                  r.device == llama_region_ring_device::GPU ? 'G' : 'P';
+        layout += std::to_string(r.layer_end - r.layer_begin);
+    }
+    return layout;
+}
+
 inline bool llama_region_ring_monolithic_gpg_compatible(
         const std::vector<llama_region_ring_region> & regions,
         int n_layer) {
-    if (n_layer != 64 || regions.size() != 3) {
+    const auto expected = llama_region_ring_native_gpg_regions(
+        llama_region_ring_native_gpg_gpu_layers());
+    if (n_layer != 64 || expected.empty() || regions.size() != expected.size()) {
         return false;
     }
-    const std::array<int, 4> bounds = {0, 36, 57, 64};
     for (size_t i = 0; i < regions.size(); ++i) {
-        const auto d = i == 1 ? llama_region_ring_device::PHONE :
-                               llama_region_ring_device::GPU;
-        if (regions[i].device != d ||
-                regions[i].kind != llama_region_ring_device_stage(d) ||
-                regions[i].layer_begin != bounds[i] ||
-                regions[i].layer_end != bounds[i + 1]) {
+        if (regions[i].device != expected[i].device ||
+                regions[i].kind != expected[i].kind ||
+                regions[i].layer_begin != expected[i].layer_begin ||
+                regions[i].layer_end != expected[i].layer_end) {
             return false;
         }
     }
@@ -889,16 +936,14 @@ inline std::vector<llama_region_ring_region>
 llama_region_ring_parse_apply_wide_layout(
         const std::string & spec, int n_layer) {
     if (llama_region_ring_monolithic_gpg_enabled()) {
-        if (llama_region_ring_gpg_ablation_enabled() ||
-                n_layer != 64 || spec != "G36,P21,G7") {
+        const int gpu_layers = llama_region_ring_native_gpg_gpu_layers();
+        if (llama_region_ring_gpg_ablation_enabled() || n_layer != 64 ||
+                gpu_layers < 1 ||
+                spec != llama_region_ring_native_gpg_layout(gpu_layers)) {
             throw std::runtime_error(
-                "monolithic GPG requires exact G36,P21,G7 and no Bank GPG ablation");
+                "monolithic GPG requires its exact fitted PC/Phone layout and no Bank GPG ablation");
         }
-        return {
-            {llama_region_ring_device::GPU, 0, 36},
-            {llama_region_ring_device::PHONE, 36, 57},
-            {llama_region_ring_device::GPU, 57, 64},
-        };
+        return llama_region_ring_native_gpg_regions(gpu_layers);
     }
     if (llama_region_ring_gpg_ablation_enabled()) {
         // Accept the visible logical G-P-G name AND the canonical
@@ -935,6 +980,10 @@ llama_region_ring_parse_apply_wide_layout(
 inline bool llama_region_ring_apply_topology_compatible(
         const std::vector<llama_region_ring_region> & regions,
         int n_layer) {
+    if (llama_region_ring_monolithic_gpg_enabled() &&
+            llama_region_ring_monolithic_gpg_compatible(regions, n_layer)) {
+        return true; // native fitter may produce a CPU prefix
+    }
     if (llama_region_ring_gpg_ablation_enabled() &&
             llama_region_ring_gpg_physical_compatible(regions, n_layer)) {
         return true; // only this explicit 32B G-P-G ablation may join G stages

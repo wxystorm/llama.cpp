@@ -1795,12 +1795,21 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
                     !llama_region_ring_monolithic_gpg_compatible(
                         ring_regions, n_layer)) {
                 throw std::runtime_error(
-                    "monolithic GPG needs exact native CUDA G36,P21,G7 placement");
+                    "monolithic GPG needs exact native CUDA PC/Phone placement");
             }
-            LLAMA_LOG_ERROR(
-                "[REGION_RING_MONOLITHIC_GPG] event=MODEL_PLACEMENT"
-                " layout=G36,P21,G7 gpu_layers=43 phone_layers=21"
-                " canonical=CUDA weight_stream=0 gpu_banks=0 status=READY\n");
+            if (llama_region_ring_native_gpg_auto_enabled()) {
+                const int ngl = llama_region_ring_native_gpg_gpu_layers();
+                LLAMA_LOG_ERROR(
+                    "[REGION_RING_NATIVE_GPG_AUTO] event=MODEL_PLACEMENT"
+                    " layout=%s cpu_layers=%d gpu_layers=%d phone_layers=21"
+                    " weight_stream=0 gpu_banks=0 status=READY\n",
+                    hybrid_ring_plan_layout.c_str(), 43 - ngl, ngl);
+            } else {
+                LLAMA_LOG_ERROR(
+                    "[REGION_RING_MONOLITHIC_GPG] event=MODEL_PLACEMENT"
+                    " layout=G36,P21,G7 gpu_layers=43 phone_layers=21"
+                    " canonical=CUDA weight_stream=0 gpu_banks=0 status=READY\n");
+            }
         }
         const bool directional_ring =
             region_ring &&

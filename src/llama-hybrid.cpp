@@ -10943,7 +10943,9 @@ static bool llama_hybrid_region_ring_planner_evaluate(
             (!wide_apply || !htp_session_guard || model.gpu_weight_streaming ||
              force_ab_requested || llama_region_ring_gpg_ablation_enabled() ||
              requested_locked_layout == nullptr ||
-             std::strcmp(requested_locked_layout, "G36,P21,G7") != 0 ||
+             llama_region_ring_native_gpg_gpu_layers() < 1 ||
+             llama_region_ring_native_gpg_layout(
+                 llama_region_ring_native_gpg_gpu_layers()) != requested_locked_layout ||
              model.layers != 64)) {
         LLAMA_LOG_ERROR(
             "[REGION_RING_MONOLITHIC_GPG] event=REJECT"
@@ -10953,8 +10955,9 @@ static bool llama_hybrid_region_ring_planner_evaluate(
     if (monolithic_gpg && selected_layout != nullptr) {
         LLAMA_LOG_ERROR(
             "[REGION_RING_MONOLITHIC_GPG_MEMORY]"
-            " gpu_vram_estimate=DELEGATED_TO_CUDA"
-            " driver_paging=UNMODELED status=READY\n");
+            " gpu_vram_estimate=%s driver_paging=UNMODELED status=READY\n",
+            llama_region_ring_native_gpg_auto_enabled() ?
+                "NATIVE_FIT_PREFLIGHT" : "DELEGATED_TO_CUDA");
     }
     const bool skip_locked_memory =
         skip_locked_memory_requested && wide_apply &&
@@ -11381,6 +11384,7 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                     // the caller requests guarded estimates; allocation
                     // failures remain real failures in all modes.
                     if (monolithic_gpg &&
+                            !llama_region_ring_native_gpg_auto_enabled() &&
                             i == (size_t) llama_region_ring_device::GPU) {
                         continue;
                     }

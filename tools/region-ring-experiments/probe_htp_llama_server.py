@@ -108,6 +108,12 @@ def parse_args(argv=None):
                    help="Runtime ablation: lock G36,P21,G7; each Prompt runs native Planner XC/XG/XP search (no replay); keep six GPU Bank windows, async prefetch and Drain-First")
     p.add_argument("--monolithic-gpg", action="store_true",
                    help="System ablation: exact G36,P21,G7, native -ngl all CUDA allocation, no explicit GPU banks or weight prefetch")
+    p.add_argument("--native-gpg-auto", action="store_true",
+                   help="Fit whole CUDA layers with native llama-fit-params, preserve PC36/P21/PC7 and disable GPU banks")
+    p.add_argument("--fit-exe", type=Path, default=None,
+                   help="native llama-fit-params executable (default: sibling of server)")
+    p.add_argument("--fit-target-mib", type=int, default=1024,
+                   help="native fitter free CUDA memory margin in MiB")
     p.add_argument("--no-dag-placement", action="store_true",
                    help="retain a previously selected no-DAG placement, then score dynamic XC/XG/XP per request using linear/no-DAG costs")
     p.add_argument("--memory-proportional-placement", action="store_true",
@@ -166,6 +172,17 @@ def parse_args(argv=None):
         p.error("--no-drain-first requires recorded per-Prompt Chunk replay")
     if args.no_async_prefetch and args.replay_chunks_from is None:
         p.error("--no-async-prefetch requires recorded per-Prompt Chunk replay")
+    if args.native_gpg_auto:
+        if args.monolithic_gpg:
+            p.error("Select either --monolithic-gpg or --native-gpg-auto")
+        if args.fit_target_mib < 0:
+            p.error("--fit-target-mib must be nonnegative")
+        if args.fit_exe is None:
+            args.fit_exe = args.server_exe.with_name(
+                "llama-fit-params" + args.server_exe.suffix)
+        if not args.fit_exe.is_file():
+            p.error("--fit-exe not found; build llama-fit-params")
+        args.monolithic_gpg = True
     if args.monolithic_gpg:
         if (args.model_layers != 64 or
                 args.locked_layout != GPG_LOGICAL_LAYOUT or
@@ -398,7 +415,8 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
                             expect_sync_bank_demand=False,
                             expect_gpg_ablation=False,
                             expected_fixed_chunk=None,
-                            expect_monolithic_gpg=False):
+                            expect_monolithic_gpg=False,
+                            expect_native_gpg_auto=False):
     """Read only logs appended since the previous HTTP request finished."""
     with Path(log_path).open("rb") as stream:
         stream.seek(offset)
@@ -500,10 +518,21 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
                 "w/o Multi-Cycle did not complete four asynchronous "
                 "Bank refills with the background worker")
     if expect_monolithic_gpg:
-        if not re.search(
+        if expect_native_gpg_auto:
+            ngl = sum(int(part[1:]) for part in expected_layout.split(",")
+                      if part.startswith("G"))
+            pattern = (
+                r"\[REGION_RING_NATIVE_GPG_AUTO\] mode=NATIVE_CUDA "
+                + f"layout={re.escape(expected_layout)} cpu_layers={43-ngl} "
+                + f"gpu_layers={ngl} phone_layers=21 "
+                + f"gpu_regions={2 if ngl > 7 else 1} "
+                + "gpu_banks=0 weight_stream=0 status=READY")
+        else:
+            pattern = (
                 r"\[REGION_RING_MONOLITHIC_GPG\] mode=NATIVE_CUDA "
                 r"layout=G36,P21,G7 gpu_regions=2 phone_regions=1 "
-                r"gpu_banks=0 weight_stream=0 status=READY", data):
+                r"gpu_banks=0 weight_stream=0 status=READY")
+        if not re.search(pattern, data):
             raise RuntimeError("Native CUDA GPG execution not confirmed")
         if ("[REGION_RING_ABLATION] gpu_banks=" in data or
                 "[REGION_RING_GPU_BANK_MOVER_SUM]" in data):
@@ -644,10 +673,17 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
         base["physical_layout"] = GPG_PHYSICAL_LAYOUT
         base["chunk_policy"] = "NATIVE_PER_REQUEST_LOCKED_CHUNK_SEARCH_APPLIED"
     if getattr(args, "monolithic_gpg", False):
-        base["runtime_ablation"] = "MONOLITHIC_GPG_NATIVE_CUDA"
-        base["logical_layout"] = GPG_LOGICAL_LAYOUT
-        base["physical_layout"] = GPG_LOGICAL_LAYOUT
-        base["gpu_weight_policy"] = "NATIVE_CUDA_NGL_ALL"
+        base["runtime_ablation"] = (
+            "NATIVE_GPG_AUTO" if args.native_gpg_auto else
+            "MONOLITHIC_GPG_NATIVE_CUDA")
+        base["logical_layout"] = (
+            "PC36,P21,PC7" if args.native_gpg_auto else GPG_LOGICAL_LAYOUT)
+        base["physical_layout"] = args.locked_layout
+        base["gpu_weight_policy"] = (
+            "NATIVE_CUDA_FIT_WHOLE_LAYERS" if args.native_gpg_auto else
+            "NATIVE_CUDA_NGL_ALL")
+        if args.native_gpg_auto:
+            base["native_fit"] = args.native_fit
         base["gpu_banks"] = 0
         base["driver_paging"] = "UNMODELED_MEASURE_ACTUAL"
     if getattr(args, "memory_proportional_placement", False):
@@ -932,6 +968,96 @@ def sweep_log_path(out, resume):
         index += 1
 
 
+def native_gpg_auto_layout(ngl):
+    if not 1 <= ngl <= 43:
+        raise ValueError("Native GPG requires 1..43 whole CUDA layers")
+    g_tail = min(ngl, 7)
+    g_first = ngl - g_tail
+    return ",".join(f"{kind}{depth}" for kind, depth in (
+        ("C", 36-g_first), ("G", g_first), ("P", 21),
+        ("C", 7-g_tail), ("G", g_tail)) if depth)
+
+
+def parse_native_fit_output(stdout):
+    # llama-fit-params counts the output layer. Our unchanged PC-final
+    # head remains on CPU, so subtract one. Round partially offloaded
+    # Transformer layers down to full CPU layers, never import tensor
+    # overrides into the Phone/PC hybrid model.
+    matches = re.findall(r"(?m)^\s*-c\s+(\d+)\s+-ngl\s+(-?\d+)([^\r\n]*)$", stdout)
+    if len(matches) != 1:
+        raise RuntimeError("Missing/ambiguous native fit result: " + stdout[-2000:])
+    ctx, raw_ngl, extra = matches[0]
+    if int(ctx) != 2048:
+        raise RuntimeError("Native fitter changed fixed context: " + ctx)
+    fitted = int(raw_ngl)
+    if fitted in (-1, -2):
+        fitted = 65
+    if not 0 <= fitted <= 65:
+        raise RuntimeError("Unexpected fitted layer count: " + raw_ngl)
+    # A single CUDA device must not produce multi-device split args.
+    if re.search(r"(?:^|\s)-ts\s", extra):
+        raise RuntimeError("Native GPG supports exactly one CUDA device")
+    partial = set()
+    if extra.strip():
+        m = re.fullmatch(r'\s*-ot\s+"([^"]+)"\s*', extra)
+        if not m:
+            raise RuntimeError("Unrecognized fitter arguments: " + extra)
+        # These are the exact per-layer patterns printed by common/fit.cpp.
+        for pattern in m.group(1).split(","):
+            layer = re.match(r"blk\\\.(\d+)\\\.", pattern)
+            if layer is None:
+                raise RuntimeError("Unsupported tensor override: " + pattern)
+            il = int(layer.group(1))
+            if not 65 - fitted <= il < 64:
+                raise RuntimeError("Override outside fitted Transformer range")
+            partial.add(il)
+    ngl = min(43, max(0, fitted - 1 - len(partial)))
+    if not ngl:
+        raise RuntimeError("Native fitter found no full CUDA Transformer layer")
+    return ngl, {"fitted_ngl_including_output": fitted,
+                 "partial_layers_to_cpu": sorted(partial),
+                 "gpu_transformer_layers": ngl,
+                 "fit_stdout": stdout.strip()}
+
+
+def run_native_gpg_fit(args):
+    # Use the official fitter in ordinary single-PC LAYER mode. Its own
+    # no_alloc metadata/context projections must not inherit our hybrid
+    # planner/RPC environment. Fit the same 2048 context/batch/ubatch.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("LLAMA_HYBRID_", "LLAMA_REGION_RING_", "LLAMA_ARG_"))}
+    env.pop("GGML_CUDA_ENABLE_UNIFIED_MEMORY", None)
+    cmd = [str(args.fit_exe.resolve()), "-m", str(args.model.resolve()),
+           "--device", "CUDA0", "--split-mode", "layer",
+           "-ngl", "auto", "-c", "2048", "-b", "2048", "-ub", "2048",
+           "--fit-ctx", "2048", "--fit-target", str(args.fit_target_mib),
+           "--flash-attn", "on", "--parallel", "1",
+           "-t", str(args.threads)]
+    if args.no_mmap:
+        cmd.append("--no-mmap")
+    print("[NATIVE_GPG_FIT] command=" + subprocess.list2cmdline(cmd), flush=True)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace",
+                          timeout=args.startup_timeout)
+    if not args.dry_run:
+        args.out.mkdir(parents=True, exist_ok=True)
+        name = "native-fit-resume.log" if args.resume else "native-fit.log"
+        (args.out / name).write_text(proc.stdout + "\n" + proc.stderr,
+                                    encoding="utf-8")
+    if proc.returncode:
+        raise RuntimeError("Native fitter failed: " + proc.stderr[-4000:])
+    ngl, fit = parse_native_fit_output(proc.stdout)
+    fit.update({"command": cmd, "margin_mib": args.fit_target_mib,
+                "fit_binary": file_identity(args.fit_exe),
+                "mapping": "FULL_MODEL_NATIVE_FIT_THEN_PC_SUFFIX",
+                "fit_stdout": fit["fit_stdout"]})
+    args.native_fit = fit
+    args.locked_layout = native_gpg_auto_layout(ngl)
+    print(f"[NATIVE_GPG_FIT] status=PASS cpu_layers={43-ngl} "
+          f"gpu_layers={ngl} phone_layers=21 layout={args.locked_layout} "
+          f"margin_mib={args.fit_target_mib}", flush=True)
+
+
 def main(argv=None):
     args = parse_args(argv)
     # Avoid accidentally connecting to another unrelated server on this port.
@@ -973,6 +1099,9 @@ def main(argv=None):
             args.model, args.profile_source)
         if args.replay_chunks_from is not None else None)
 
+    if args.native_gpg_auto:
+        run_native_gpg_fit(args)
+
     # Reuse the tested runner's full Phone HTP / CUDA / RPC environment.
     # The independent Profile may contain historical X=8 entries;
     # the locked Chunk search never selects X=8.
@@ -983,7 +1112,8 @@ def main(argv=None):
         "--repo-root", str(Path(__file__).resolve().parents[2]),
         "--auto-plan", "--htp-only", "--streaming", "on",
         "--sharegpt50-short-dataset",
-        "--locked-layout", args.locked_layout, "--locked-short-chunks",
+        "--locked-layout", GPG_LOGICAL_LAYOUT if args.native_gpg_auto
+        else args.locked_layout, "--locked-short-chunks",
         "--max-plan-xg", str(args.max_plan_xg),
         "--max-plan-xp", str(args.max_plan_xp),
         "--batch", "2048", "--ubatch", "2048", "--n-predict", "1",
@@ -1012,7 +1142,16 @@ def main(argv=None):
         # get_args validates the common locked HTP runner contract first;
         # this separate probe owns the non-streamed experiment policy.
         fake_args.streaming = "off"
-        command.extend(["-ngl", "all", "--fit", "off"])
+        if args.native_gpg_auto:
+            # Common runner validation expects G-first cycles. This exact
+            # native-fitted CPU-prefix layout is validated by C++ instead.
+            fake_args.locked_layout = args.locked_layout
+            # n_gpu_layers also includes the output slot in stock llama.cpp.
+            # Explicit Ring ownership sets the actual layer/Head placement.
+            command.extend(["-ngl", str(args.native_fit["gpu_transformer_layers"] + 1),
+                            "--fit", "off"])
+        else:
+            command.extend(["-ngl", "all", "--fit", "off"])
     # Model initialization uses the long-Prompt anchor, while the opt-in
     # request hook selects new Chunk widths for each fresh HTTP Prefill.
     target_profile = args.out / "independent-profile" / "profile.csv"
@@ -1045,8 +1184,12 @@ def main(argv=None):
         assert env["LLAMA_REGION_RING_LOCKED_SHORT_CHUNKS"] == "1"
     # Explicitly isolate this opt-in from the original Bank GPG ablation.
     env.pop("LLAMA_REGION_RING_MONOLITHIC_GPG", None)
+    env.pop("LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS", None)
     if args.monolithic_gpg:
         env["LLAMA_REGION_RING_MONOLITHIC_GPG"] = "1"
+        if args.native_gpg_auto:
+            env["LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS"] = str(
+                args.native_fit["gpu_transformer_layers"])
         env["LLAMA_HYBRID_REGION_RING_GPU_WEIGHT_STREAM"] = "0"
         env["LLAMA_REGION_RING_GPU_BANK_PREFETCH"] = "0"
         env["LLAMA_REGION_RING_GPU_BANK_SYNC_DEMAND"] = "0"
@@ -1141,7 +1284,13 @@ def main(argv=None):
               " layer_placement=IMMUTABLE"
               " runtime_allocators=UNCHANGED",
               flush=True)
-    if args.monolithic_gpg:
+    if args.native_gpg_auto:
+        print("[SERVER_ABLATION] mode=NATIVE_GPG_AUTO"
+              " logical=PC36,P21,PC7 physical=" + args.locked_layout +
+              " gpu_banks=0 weight_stream=0 native_fit=PRELOAD"
+              " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED",
+              flush=True)
+    elif args.monolithic_gpg:
         print("[SERVER_ABLATION] mode=MONOLITHIC_GPG_NATIVE_CUDA"
               " logical=G36,P21,G7 physical=G36,P21,G7"
               " gpu_regions=2 gpu_banks=0 weight_stream=0"
@@ -1219,11 +1368,19 @@ def main(argv=None):
             wait_for_ready(proc, args.port, args.startup_timeout)
             if args.monolithic_gpg:
                 startup = log_path.read_text(encoding="utf-8", errors="replace")
-                if not re.search(
+                if args.native_gpg_auto:
+                    ngl = args.native_fit["gpu_transformer_layers"]
+                    pattern = (
+                        r"\[REGION_RING_NATIVE_GPG_AUTO\] event=MODEL_PLACEMENT "
+                        + f"layout={re.escape(args.locked_layout)} cpu_layers={43-ngl} "
+                        + f"gpu_layers={ngl} phone_layers=21 "
+                        + "weight_stream=0 gpu_banks=0 status=READY")
+                else:
+                    pattern = (
                         r"\[REGION_RING_MONOLITHIC_GPG\] event=MODEL_PLACEMENT "
                         r"layout=G36,P21,G7 gpu_layers=43 phone_layers=21 "
-                        r"canonical=CUDA weight_stream=0 gpu_banks=0 status=READY",
-                        startup):
+                        r"canonical=CUDA weight_stream=0 gpu_banks=0 status=READY")
+                if not re.search(pattern, startup):
                     raise RuntimeError("Native CUDA GPG model placement not confirmed")
             if args.memory_proportional_placement:
                 startup = log_path.read_text(encoding="utf-8",
@@ -1307,7 +1464,8 @@ def main(argv=None):
                              args.memory_proportional_placement or
                              args.fixed_chunk is not None) else None,
                             args.no_async_prefetch, args.no_multi_cycle,
-                            args.fixed_chunk, args.monolithic_gpg)
+                            args.fixed_chunk, args.monolithic_gpg,
+                            args.native_gpg_auto)
                         if reference_chunks is not None and any(
                                 decision["plan_" + name] != ref["plan_" + name]
                                 for name in ("xc", "xg", "xp")):
@@ -1329,6 +1487,7 @@ def main(argv=None):
                             if args.no_dag_placement else
                             f"FIXED_{args.fixed_chunk}_NO_REQUEST_SEARCH"
                             if args.fixed_chunk is not None else
+                            "NATIVE_GPG_AUTO" if args.native_gpg_auto else
                             "MONOLITHIC_GPG_NATIVE_CUDA" if args.monolithic_gpg else
                             "GPG_PER_REQUEST_NATIVE" if args.no_multi_cycle
                             else "REFERENCE_CHUNK_REPLAY" if reference_chunks is not None
@@ -1352,7 +1511,8 @@ def main(argv=None):
                             "scheduler_mode": "DRAIN_FIRST",
                             "prefetch_mode": "ASYNC_DOUBLE_BANK"}
                            if args.fixed_chunk is not None else {}),
-                        **({"logical_layout": GPG_LOGICAL_LAYOUT,
+                        **({"logical_layout": "PC36,P21,PC7" if args.native_gpg_auto
+                            else GPG_LOGICAL_LAYOUT,
                             "scheduler_mode": "DRAIN_FIRST",
                             "prefetch_mode": "NATIVE_CUDA_NO_BANKS",
                             "gpu_banks": 0}

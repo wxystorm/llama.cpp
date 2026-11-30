@@ -3955,10 +3955,20 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
-        LLAMA_LOG_ERROR(
-            "[REGION_RING_MONOLITHIC_GPG] mode=NATIVE_CUDA"
-            " layout=G36,P21,G7 gpu_regions=2 phone_regions=1"
-            " gpu_banks=0 weight_stream=0 status=READY\n");
+        if (llama_region_ring_native_gpg_auto_enabled()) {
+            const int ngl = llama_region_ring_native_gpg_gpu_layers();
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_NATIVE_GPG_AUTO] mode=NATIVE_CUDA"
+                " layout=%s cpu_layers=%d gpu_layers=%d phone_layers=21"
+                " gpu_regions=%d gpu_banks=0 weight_stream=0 status=READY\n",
+                llama_region_ring_layout_string(regions).c_str(),
+                43 - ngl, ngl, ngl > 7 ? 2 : 1);
+        } else {
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_MONOLITHIC_GPG] mode=NATIVE_CUDA"
+                " layout=G36,P21,G7 gpu_regions=2 phone_regions=1"
+                " gpu_banks=0 weight_stream=0 status=READY\n");
+        }
     }
 
     // Fixed two-Bank weight streaming. This is not a cache:

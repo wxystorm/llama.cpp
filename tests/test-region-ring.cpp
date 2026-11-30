@@ -155,6 +155,53 @@ static void test_monolithic_gpg_native_layout() {
 #endif
 }
 
+static void test_native_gpg_auto_layout() {
+    constexpr const char * mode = "LLAMA_REGION_RING_MONOLITHIC_GPG";
+    constexpr const char * key = "LLAMA_REGION_RING_NATIVE_GPG_GPU_LAYERS";
+#if defined(_WIN32)
+    check(_putenv_s(mode, "1") == 0, "enable native GPG");
+#else
+    check(setenv(mode, "1", 1) == 0, "enable native GPG");
+#endif
+    for (int ngl = 1; ngl <= 43; ++ngl) {
+        const std::string raw = std::to_string(ngl);
+#if defined(_WIN32)
+        check(_putenv_s(key, raw.c_str()) == 0, "set fitted count");
+#else
+        check(setenv(key, raw.c_str(), 1) == 0, "set fitted count");
+#endif
+        const auto layout = llama_region_ring_native_gpg_layout(ngl);
+        const auto regions = llama_region_ring_parse_apply_wide_layout(layout, 64);
+        check(llama_region_ring_monolithic_gpg_compatible(regions, 64) &&
+              llama_region_ring_apply_topology_compatible(regions, 64),
+              "fitted GPG must have an executable topology");
+        check(llama_region_ring_layer_counts(regions) ==
+              (std::array<int, 3>{43-ngl, ngl, 21}), "fitted count changed");
+        check(llama_region_ring_layout_string(regions) == layout,
+              "fitted layout must round-trip");
+        for (const auto & r : regions) {
+            if (r.device == llama_region_ring_device::PHONE) {
+                check(r.layer_begin == 36 && r.layer_end == 57,
+                      "fitter changed Phone ownership");
+            }
+        }
+    }
+    check(llama_region_ring_native_gpg_layout(14) == "C29,G7,P21,G7",
+          "native suffix mapping");
+    check(llama_region_ring_native_gpg_layout(4) == "C36,P21,C3,G4",
+          "small fitted count");
+    check(llama_region_ring_native_gpg_layout(0).empty() &&
+          llama_region_ring_native_gpg_layout(44).empty(),
+          "reject invalid fitted counts");
+#if defined(_WIN32)
+    check(_putenv_s(mode, "") == 0 && _putenv_s(key, "") == 0,
+          "restore native GPG env");
+#else
+    check(unsetenv(mode) == 0 && unsetenv(key) == 0,
+          "restore native GPG env");
+#endif
+}
+
 static void test_layout() {
     const auto regions = llama_region_ring_parse("", 48);
     check(regions.size() == 9, "default region count should be 9");
@@ -1917,6 +1964,8 @@ int main() {
         std::fprintf(stderr, "[REGION_RING_TEST] gpg_wo_multi_cycle=PASS\n");
         test_monolithic_gpg_native_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] monolithic_gpg=PASS\n");
+        test_native_gpg_auto_layout();
+        std::fprintf(stderr, "[REGION_RING_TEST] native_gpg_auto=PASS\n");
         test_model_aware_default_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] model_aware_layout=PASS\n");
         test_directional_layout();
