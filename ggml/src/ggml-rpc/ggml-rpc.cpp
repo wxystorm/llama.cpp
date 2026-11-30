@@ -6015,6 +6015,17 @@ public:
         const char * timeline_env = std::getenv("GGML_RPC_PHONE_CHUNK_TIMELINE");
         phone_chunk_timeline_enabled = timeline_env != nullptr &&
             std::strcmp(timeline_env, "1") == 0;
+        const char * graph_trace_env =
+            std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
+        if (timeline_env != nullptr || graph_trace_env != nullptr) {
+            std::fprintf(stderr,
+                "[PHONE_GRAPH_TRACE_CONFIG] component=RPC version=2"
+                " graph_env=%s chunk_env=%s enabled=%d\n",
+                graph_trace_env ? graph_trace_env : "UNSET",
+                timeline_env ? timeline_env : "UNSET",
+                ggml_phone_npu_serial::graph_prep_trace_enabled() ? 1 : 0);
+            std::fflush(stderr);
+        }
         stored_graphs.resize(backends.size());
         phone_stage_plan_cache.resize(backends.size());
         phone_stage_slot_policy.resize(backends.size());
