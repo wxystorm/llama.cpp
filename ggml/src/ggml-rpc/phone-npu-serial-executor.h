@@ -41,6 +41,73 @@
 // GGUF format. HTP quantized weights MUST be allocated in its repack buft.
 namespace ggml_phone_npu_serial {
 
+// Optional diagnostic-only spans on the same monotonic phone clock. No
+ // lock ordering, scratch ownership, graph UID or execution policy changes.
+inline bool graph_prep_trace_enabled() {
+    const char * env = std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+inline void graph_prep_trace_span(const char * lane, const char * phase,
+        const char * backend, uint64_t run, uint32_t region,
+        int64_t layer, int64_t chunk, int64_t begin, int64_t end,
+        size_t bytes = 0) {
+    GGML_LOG_INFO(
+        "[PHONE_GRAPH_PREP_TRACE] clock=PHONE_GGML_TIME_US"
+        " lane=%s phase=%s backend=%s run=%" PRIu64 " region=%u"
+        " layer=%" PRId64 " chunk=%" PRId64
+        " begin_us=%" PRId64 " end_us=%" PRId64 " bytes=%zu\n",
+        lane, phase, backend, run, region, layer, chunk, begin, end, bytes);
+}
+
+// Declare BEFORE the unique_lock collection so the last hold is timestamped
+// just after the original guards are destroyed. CPU-build unlock/relock
+// boundaries are recorded separately. Emit after releasing the guards.
+struct graph_prep_lock_trace {
+    struct record {
+        const char * lock;
+        int64_t wait_begin;
+        int64_t acquired;
+        int64_t released;
+    };
+    const bool enabled;
+    const char * lane;
+    uint64_t run;
+    uint32_t region;
+    int64_t layer;
+    int64_t chunk;
+    std::vector<record> records;
+
+    graph_prep_lock_trace(const char * lane_, uint64_t run_, uint32_t region_,
+            int64_t layer_, int64_t chunk_, bool active = true)
+        : enabled(active && graph_prep_trace_enabled()), lane(lane_),
+          run(run_), region(region_), layer(layer_), chunk(chunk_) {}
+
+    void acquired(const char * lock, int64_t begin, int64_t end) {
+        if (enabled) { records.push_back({lock, begin, end, 0}); }
+    }
+    void released_last(int64_t end) {
+        if (enabled && !records.empty()) { records.back().released = end; }
+    }
+    void reacquired(int64_t begin, int64_t end) {
+        if (enabled && !records.empty()) {
+            const char * lock = records.back().lock;
+            acquired(lock, begin, end);
+        }
+    }
+    ~graph_prep_lock_trace() {
+        if (!enabled || records.empty()) { return; }
+        const int64_t end = ggml_time_us();
+        for (const auto & rec : records) {
+            graph_prep_trace_span(lane, "LOCK_WAIT", rec.lock,
+                run, region, layer, chunk, rec.wait_begin, rec.acquired);
+            graph_prep_trace_span(lane, "LOCK_HOLD", rec.lock,
+                run, region, layer, chunk, rec.acquired,
+                rec.released ? rec.released : end);
+        }
+    }
+};
+
 class full_region_executor {
 public:
     explicit full_region_executor(ggml_backend_t backend) : backend_(backend) {
@@ -463,8 +530,18 @@ public:
             const ggml_phone_owned::region_plan & plan,
             std::string & reason,
             local_htp_prepare_stats & stats,
-            std::unique_lock<std::mutex> * session_guard = nullptr) {
+            std::unique_lock<std::mutex> * session_guard = nullptr,
+            graph_prep_lock_trace * lock_trace = nullptr) {
         stats = {};
+        const bool trace = graph_prep_trace_enabled();
+        const auto trace_stage = [&](const char * phase, int64_t begin,
+                int64_t chunk, size_t bytes = 0) {
+            if (trace) {
+                graph_prep_trace_span("PREP", phase, ggml_backend_name(backend_),
+                    plan.run_id, lock_trace ? lock_trace->region : plan.region,
+                    plan.layer, chunk, begin, ggml_time_us(), bytes);
+            }
+        };
         const char * why = "NONE";
         if (!ggml_phone_owned::validate(plan, why)) {
             reason = why;
@@ -529,6 +606,7 @@ public:
             return false;
         }
 
+        const int64_t kv_meta_begin = trace ? ggml_time_us() : 0;
         auto kv = std::make_unique<owned_layer_kv>();
         kv->plan = plan;
         const size_t kv_ctx_bytes = ggml_tensor_overhead() * 8 + 4096;
@@ -552,14 +630,20 @@ public:
         ggml_set_name(kv->k, name);
         std::snprintf(name, sizeof(name), "cache_v_l%u", plan.layer);
         ggml_set_name(kv->v, name);
+        trace_stage("KV_METADATA", kv_meta_begin, -1);
+        const int64_t kv_alloc_begin = trace ? ggml_time_us() : 0;
         kv->buffer.reset(ggml_backend_alloc_ctx_tensors(
             kv->ctx.get(), backend_));
+        trace_stage("KV_ALLOC_BIND", kv_alloc_begin, -1,
+            kv->buffer ? ggml_backend_buffer_get_size(kv->buffer.get()) : 0);
         if (!kv->buffer) {
             reason = "PHONE_OWNED_HTP_KV_ALLOC";
             return false;
         }
+        const int64_t kv_clear_begin = trace ? ggml_time_us() : 0;
         ggml_backend_buffer_clear(kv->buffer.get(), 0);
         stats.kv_bytes = ggml_backend_buffer_get_size(kv->buffer.get());
+        trace_stage("KV_CLEAR", kv_clear_begin, -1, stats.kv_bytes);
 
         const auto reg = ggml_backend_dev_backend_reg(
             ggml_backend_get_device(backend_));
@@ -636,6 +720,9 @@ public:
             if (session_guard != nullptr) {
                 GGML_ASSERT(session_guard->owns_lock());
                 session_guard->unlock();
+                if (lock_trace && lock_trace->enabled) {
+                    lock_trace->released_last(ggml_time_us());
+                }
             }
             ggml_init_params params = {graph_ctx_bytes, nullptr, true};
             item->ctx.reset(ggml_init(params));
@@ -648,11 +735,16 @@ public:
                     plan, chunk, side, why);
             stats.cpu_build_ms +=
                 (ggml_time_us() - cpu_begin_us) / 1000.0;
+            trace_stage("CPU_BUILD_SIDE", cpu_begin_us, chunk);
             if (session_guard != nullptr) {
                 const int64_t relock_begin_us = ggml_time_us();
                 session_guard->lock();
+                const int64_t relock_end_us = ggml_time_us();
                 stats.cpu_relock_wait_ms +=
-                    (ggml_time_us() - relock_begin_us) / 1000.0;
+                    (relock_end_us - relock_begin_us) / 1000.0;
+                if (lock_trace && lock_trace->enabled) {
+                    lock_trace->reacquired(relock_begin_us, relock_end_us);
+                }
             }
             if (!item->ctx) {
                 reason = "PHONE_OWNED_HTP_GRAPH_CONTEXT";
@@ -676,6 +768,7 @@ public:
                 reason = "PHONE_OWNED_HTP_GRAPH_SIZE_INVALID";
                 break;
             }
+            trace_stage("SIZE_ESTIMATE", alloc_begin_us, chunk, graph_required_bytes);
             stats.graph_logical_storage_bytes += graph_required_bytes;
             if (reuse_scratch) {
                 if (!kv->scratch_buffer) {
@@ -695,7 +788,10 @@ public:
                             ggml_backend_buffer_get_size(
                                 owned_session_scratch_.get()));
                     if (can_share && owned_session_scratch_) {
+                        const int64_t hit_begin = trace ? ggml_time_us() : 0;
                         kv->scratch_buffer = owned_session_scratch_;
+                        trace_stage("ARENA_REUSE", hit_begin, chunk,
+                            ggml_backend_buffer_get_size(kv->scratch_buffer.get()));
                         using_session_scratch = true;
                         GGML_LOG_INFO(
                             "[PHONE_SESSION_SCRATCH] event=HIT"
@@ -717,6 +813,7 @@ public:
                         kv->scratch_buffer = std::move(allocated);
                         const size_t actual_bytes = ggml_backend_buffer_get_size(
                             kv->scratch_buffer.get());
+                        trace_stage("ARENA_ALLOC_MAP", arena_begin_us, chunk, actual_bytes);
                         stats.graph_storage_bytes += actual_bytes;
                         if (can_share) {
                             owned_session_scratch_ = kv->scratch_buffer;
@@ -751,6 +848,7 @@ public:
                 // restarting its offset for every Chunk. Each Chunk keeps
                 // distinct metadata and a fixed UID, but shares one Region
                 // scratch address. Its side inputs are rebound on compute.
+                const int64_t bind_begin = trace ? ggml_time_us() : 0;
                 ggml_tallocr scratch_alloc =
                     ggml_tallocr_new(kv->scratch_buffer.get());
                 bool bound = true;
@@ -773,6 +871,7 @@ public:
                         break;
                     }
                 }
+                trace_stage("TENSOR_BIND", bind_begin, chunk, graph_required_bytes);
                 if (!bound) {
                     reason = "PHONE_OWNED_HTP_SCRATCH_BIND_FAILED";
                     break;
@@ -781,8 +880,11 @@ public:
                     ggml_backend_buffer_get_size(kv->scratch_buffer.get());
                 stats.scratch_slots = 1;
             } else {
+                const int64_t private_begin = trace ? ggml_time_us() : 0;
                 item->buffer.reset(ggml_backend_alloc_ctx_tensors(
                     item->ctx.get(), backend_));
+                trace_stage("PRIVATE_ALLOC_BIND", private_begin, chunk,
+                    item->buffer ? ggml_backend_buffer_get_size(item->buffer.get()) : 0);
                 if (item->buffer) {
                     stats.graph_storage_bytes +=
                         ggml_backend_buffer_get_size(item->buffer.get());
@@ -809,9 +911,13 @@ public:
                 side.causal_mask_f16.size() * sizeof(uint16_t));
             // Ensure fixed-position/mask bytes are visible to any backend
             // compile-time specialization before registering this graph.
+            trace_stage("SIDE_INPUT_WRITE", setup_begin_us, chunk);
+            const int64_t sync_begin = trace ? ggml_time_us() : 0;
             ggml_backend_synchronize(backend_);
+            trace_stage("PREP_BACKEND_SYNC", sync_begin, chunk);
             stats.input_setup_ms +=
                 (ggml_time_us() - setup_begin_us) / 1000.0;
+            const int64_t check_begin = trace ? ggml_time_us() : 0;
             bool supported = true;
             for (int i = 0; i < ggml_graph_n_nodes(item->built.graph); ++i) {
                 if (!ggml_backend_supports_op(
@@ -822,6 +928,7 @@ public:
                     break;
                 }
             }
+            trace_stage("OP_CHECK", check_begin, chunk);
             if (!supported) { break; }
             if (next_owned_uid_ == 0 ||
                     next_owned_uid_ >= (UINT64_C(1) << 62)) {
@@ -833,6 +940,7 @@ public:
             const int64_t t0 = ggml_time_us();
             const bool compiled = compile(backend_, item->built.graph);
             stats.precompile_ms += (ggml_time_us() - t0) / 1000.0;
+            trace_stage("NODE_LOWER_REGISTER", t0, chunk);
             if (!compiled) {
                 reason = "PHONE_OWNED_HTP_COMPILE_FAILED";
                 break;
@@ -876,12 +984,14 @@ public:
             stats.scratch_slots,
             using_session_scratch ? "SESSION_SINGLE_SLOT" :
                 reuse_scratch ? "REGION_SINGLE_SLOT" : "LEGACY_PER_CHUNK");
+        const int64_t publish_begin = trace ? ggml_time_us() : 0;
         owned_kv_.emplace(key, std::move(kv));
         for (uint32_t chunk = 0; chunk < pending.size(); ++chunk) {
             owned_graphs_.emplace(
                 std::make_tuple(plan.run_id, plan.region, chunk),
                 std::move(pending[chunk]));
         }
+        trace_stage("GRAPH_PUBLISH", publish_begin, -1);
         reason.clear();
         return true;
     }
@@ -1206,7 +1316,8 @@ public:
                               local_only_profile & profile,
                               std::vector<float> * direct_p2c_payload = nullptr,
                               const float * direct_input = nullptr,
-                              size_t direct_input_floats = 0) {
+                              size_t direct_input_floats = 0,
+                              uint32_t trace_outer_region = UINT32_MAX) {
         reason.clear();
         profile = {};
         const auto key = std::make_pair(run_id, region);
@@ -1220,6 +1331,15 @@ public:
         auto & state = *kit->second;
         const auto & p = state.plan;
         const auto & g = git->second->built;
+        const bool trace = graph_prep_trace_enabled();
+        const auto trace_compute = [&](const char * phase, int64_t begin,
+                size_t bytes = 0) {
+            if (trace) {
+                graph_prep_trace_span("COMPUTE", phase, ggml_backend_name(backend_),
+                    run_id, trace_outer_region == UINT32_MAX ? region : trace_outer_region,
+                    p.layer, chunk, begin, ggml_time_us(), bytes);
+            }
+        };
         if (state.next_chunk != chunk ||
                 chunk >= ggml_phone_owned::chunk_count(p) ||
                 g.token_begin != uint64_t(chunk) * p.chunk_tokens ||
@@ -1327,12 +1447,14 @@ public:
         ggml_backend_tensor_set(g.input, source, 0, bytes);
         ggml_backend_synchronize(backend_);
         profile.input_upload_ms = (ggml_time_us() - upload_begin) / 1000.0;
+        trace_compute("INPUT_RESTORE_UPLOAD_SYNC", upload_begin, bytes);
         const int64_t compute_begin = ggml_time_us();
         const ggml_status code =
             ggml_backend_graph_compute(backend_, g.graph);
         ggml_backend_synchronize(backend_);
         profile.htp_compute_ms =
             (ggml_time_us() - compute_begin) / 1000.0;
+        trace_compute("NPU_COMPUTE_SYNC", compute_begin);
         if (code != GGML_STATUS_SUCCESS) {
             reason = "PHONE_LOCAL_ONLY_HTP_COMPUTE_FAILED";
             return false;
@@ -1347,6 +1469,7 @@ public:
                 g.output, direct_p2c_payload->data(), 0, bytes);
             profile.output_copy_ms =
                 (ggml_time_us() - read_begin) / 1000.0;
+            trace_compute("OUTPUT_COPY", read_begin, bytes);
             for (float value : *direct_p2c_payload) {
                 if (!std::isfinite(value)) {
                     direct_p2c_payload->clear();
