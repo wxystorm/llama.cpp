@@ -488,6 +488,20 @@ struct ggml_backend_hexagon_buffer_type_context {
     std::string            name;
 };
 
+// Allocation API wall times (including non-graph allocations); correlate by
+// enclosing PREP phase and session, not by allocating a new graph identity.
+static bool hexagon_graph_memory_trace_enabled() {
+    const char * env = std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+static void hexagon_graph_memory_trace(const char * phase, const char * backend,
+        size_t bytes, int64_t begin, int64_t end) {
+    GGML_LOG_INFO(
+        "[PHONE_GRAPH_MEMORY_TRACE] clock=PHONE_GGML_TIME_US"
+        " phase=%s backend=%s bytes=%zu begin_us=%" PRId64 " end_us=%" PRId64 "\n",
+        phase, backend, bytes, begin, end);
+}
+
 struct ggml_hexagon_shared_buffer {
     ggml_hexagon_session * sess;
     uint8_t *              base;
@@ -499,7 +513,13 @@ struct ggml_hexagon_shared_buffer {
     void mmap() {
         fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : FASTRPC_MAP_FD_DELAYED;
 
+        const bool trace = hexagon_graph_memory_trace_enabled();
+        const int64_t begin = trace ? ggml_time_us() : 0;
         int err = fastrpc_mmap(sess->domain_id, this->fd, (void *) this->base, 0, this->size, flags);
+        if (trace) {
+            hexagon_graph_memory_trace("FASTRPC_MMAP", sess->c_name(),
+                this->size, begin, ggml_time_us());
+        }
         if (err != 0) {
             GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
                     sess->domain_id, this->size, this->fd, (unsigned) err);
@@ -532,13 +552,24 @@ struct ggml_hexagon_shared_buffer {
     void alloc(size_t size) {
         if (this->base) return;
 
+        const bool trace = hexagon_graph_memory_trace_enabled();
+        const int64_t alloc_begin = trace ? ggml_time_us() : 0;
         this->base = (uint8_t *) rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size);
+        if (trace) {
+            hexagon_graph_memory_trace("RPCMEM_ALLOC", sess->c_name(),
+                size, alloc_begin, ggml_time_us());
+        }
         if (!this->base) {
             GGML_LOG_ERROR("ggml-hex: %s failed to allocate buffer : size %zu\n", sess->c_name(), size);
             throw std::runtime_error("ggml-hex: rpcmem_alloc failed (see log for details)");
         }
 
+        const int64_t fd_begin = trace ? ggml_time_us() : 0;
         this->fd = rpcmem_to_fd(this->base);
+        if (trace) {
+            hexagon_graph_memory_trace("RPCMEM_TO_FD", sess->c_name(),
+                size, fd_begin, ggml_time_us());
+        }
         if (this->fd < 0) {
             GGML_LOG_ERROR("ggml-hex: %s failed to get FD for buffer %p\n", sess->c_name(), (void *) this->base);
             throw std::runtime_error("ggml-hex: rpcmem_to_fd failed (see log for details)");
