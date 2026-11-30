@@ -15,6 +15,13 @@ export GGML_RPC_PHONE_GRAPH_PREP_TRACE=1
 export GGML_RPC_PHONE_CHUNK_TIMELINE=1
 ```
 
+Startup must show both `[PHONE_GRAPH_TRACE_CONFIG] component=RPC version=2` and
+`component=HEXAGON version=2`, with `enabled=1`. Do not start an expensive
+inference run until both appear in the newly opened log. Trace spans use
+stderr directly. In this diagnostic branch, when the dedicated graph flag
+is unset, graph tracing inherits `GGML_RPC_PHONE_CHUNK_TIMELINE`; explicit
+`GGML_RPC_PHONE_GRAPH_PREP_TRACE=0` still disables graph spans.
+
 Capture the complete phone server stdout/stderr into a new log; run one
 longest prompt (Qwen3-32B, prompt_1024_10, 1855 tokens) with the same Full
 Cycle options as the archived 2026-11-27 experiment. Copy the phone log
