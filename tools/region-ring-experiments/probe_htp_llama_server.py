@@ -100,6 +100,8 @@ def parse_args(argv=None):
                    help="call native locked XC/XG/XP Planner on each real HTTP prefill")
     p.add_argument("--replay-chunks-from", type=Path, default=None,
                    help="baseline requests.jsonl for FIFO/sync-prefetch ablations; incompatible with G-P-G dynamic Chunk search")
+    p.add_argument("--diagnostic-prefix-replay", action="store_true",
+                   help="Phone runtime A/B only: with --limit 1, accept a validated single-Prompt dynamic Full Cycle reference (or the complete 50-row reference)")
     p.add_argument("--no-drain-first", action="store_true",
                    help="Runtime ablation: use resource-aware FIFO, not Drain-First")
     p.add_argument("--no-async-prefetch", action="store_true",
@@ -230,6 +232,16 @@ def parse_args(argv=None):
         p.error("--resume requires --all50 (the smoke test repeats the same prompt)")
     if args.limit < 0 or args.limit > 50 or (args.limit and not args.all50):
         p.error("--limit requires --all50 and must be between 1 and 50")
+    if args.diagnostic_prefix_replay:
+        if (args.replay_chunks_from is None or args.limit != 1 or
+                args.model_layers != 64 or
+                args.locked_layout != DEFAULT_CANONICAL_LAYOUT or
+                not args.no_mmap or
+                args.no_drain_first or args.no_async_prefetch or
+                args.no_multi_cycle or args.no_dag_placement or
+                args.memory_proportional_placement or args.fixed_chunk is not None or
+                args.guarded_memory_checks or args.skip_plan_memory_checks):
+            p.error("--diagnostic-prefix-replay requires 32B Full Cycle, --no-mmap, --all50 --per-request-chunks --limit 1 and --replay-chunks-from; no other ablation")
     if args.inter_prompt_delay_seconds is None:
         args.inter_prompt_delay_seconds = 5.0 if args.all50 else 0.0
     if not 0 <= args.inter_prompt_delay_seconds <= 3600:
@@ -647,8 +659,11 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
     }
 
 
-def load_reference_chunks(path, prompts, layout, model, profile_source):
-    """Load 50 completed source plans; reject changed data, model or Profile.
+def load_reference_chunks(path, prompts, layout, model, profile_source,
+                          diagnostic_prefix=False):
+    """Load 50 completed source plans, or an explicit diagnostic first row.
+
+    Reject changed data, model or Profile.
 
     Reuse selected XC/XG/XP, not runtime-tail coalesced widths or group means.
     Server compares the actual decoded token count to the recorded prompt_n.
@@ -685,9 +700,14 @@ def load_reference_chunks(path, prompts, layout, model, profile_source):
             if not line.strip():
                 raise ValueError(f"Empty baseline row {line_number}")
             rows.append(json.loads(line))
-    if len(rows) != len(prompts) or len(rows) != 50:
+    full_reference = len(rows) == len(prompts) == 50
+    one_prompt_reference = (
+        diagnostic_prefix and len(prompts) == 50 and len(rows) == 1 and
+        prompts[0].name == "prompt_1024_10.txt")
+    if not (full_reference or one_prompt_reference):
+        required = "1 anchor or 50" if diagnostic_prefix else "50"
         raise ValueError(
-            f"Full Cycle baseline requires 50 PASS rows; got {len(rows)}")
+            f"Full Cycle baseline requires {required} PASS rows; got {len(rows)}")
 
     decisions = {}
     for index, (row, prompt) in enumerate(zip(rows, prompts), 1):
@@ -939,7 +959,8 @@ def main(argv=None):
             args.replay_chunks_from, prompts,
             DEFAULT_CANONICAL_LAYOUT if args.no_multi_cycle
             else args.locked_layout,
-            args.model, args.profile_source)
+            args.model, args.profile_source,
+            diagnostic_prefix=args.diagnostic_prefix_replay)
         if args.replay_chunks_from is not None else None)
 
     # Reuse the tested runner's full Phone HTP / CUDA / RPC environment.
