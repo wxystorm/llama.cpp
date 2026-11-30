@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <cstdio>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -5542,14 +5543,15 @@ struct ggml_hexagon_registry {
 };
 
 ggml_hexagon_registry::ggml_hexagon_registry(ggml_backend_reg_t reg) {
-    GGML_LOG_INFO("ggml-hex: Hexagon backend (experimental) : allocating new registry : ndev %zu\n", opt_ndev);
+    GGML_LOG_INFO("ggml-hex: Hexagon backend (experimental) : allocating new registry : ndev %zu graph_trace_version=3\n", opt_ndev);
     const char * graph_trace_env =
         std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
     const char * chunk_trace_env =
         std::getenv("GGML_RPC_PHONE_CHUNK_TIMELINE");
-    if (graph_trace_env != nullptr || chunk_trace_env != nullptr) {
+    {
+        // Make artifact/version mismatch observable even if both flags are unset.
         std::fprintf(stderr,
-            "[PHONE_GRAPH_TRACE_CONFIG] component=HEXAGON version=2"
+            "[PHONE_GRAPH_TRACE_CONFIG] component=HEXAGON version=3"
             " graph_env=%s chunk_env=%s enabled=%d\n",
             graph_trace_env ? graph_trace_env : "UNSET",
             chunk_trace_env ? chunk_trace_env : "UNSET",
