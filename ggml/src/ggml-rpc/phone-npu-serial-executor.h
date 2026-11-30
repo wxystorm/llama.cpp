@@ -45,6 +45,11 @@ namespace ggml_phone_npu_serial {
  // lock ordering, scratch ownership, graph UID or execution policy changes.
 inline bool graph_prep_trace_enabled() {
     const char * env = std::getenv("GGML_RPC_PHONE_GRAPH_PREP_TRACE");
+    // In this diagnostic branch the established chunk-timeline flag also
+    // enables graph tracing unless explicitly overridden (including =0).
+    if (env == nullptr) {
+        env = std::getenv("GGML_RPC_PHONE_CHUNK_TIMELINE");
+    }
     return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
@@ -52,7 +57,7 @@ inline void graph_prep_trace_span(const char * lane, const char * phase,
         const char * backend, uint64_t run, uint32_t region,
         int64_t layer, int64_t chunk, int64_t begin, int64_t end,
         size_t bytes = 0) {
-    GGML_LOG_INFO(
+    std::fprintf(stderr,
         "[PHONE_GRAPH_PREP_TRACE] clock=PHONE_GGML_TIME_US"
         " lane=%s phase=%s backend=%s run=%" PRIu64 " region=%u"
         " layer=%" PRId64 " chunk=%" PRId64
