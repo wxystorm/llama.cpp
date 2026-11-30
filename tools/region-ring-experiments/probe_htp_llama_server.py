@@ -46,6 +46,12 @@ MEMORY_PROPORTIONAL_LAYOUT = "G7,P5,G7,P5,G7,P5,G7,P5,G7,P4,G5"
 # GPU windows keep the exact original two-Bank parity/preload topology.
 GPG_LOGICAL_LAYOUT = "G36,P21,G7"
 GPG_PHYSICAL_LAYOUT = "G7,G7,G8,G7,G7,P21,G7"
+# Exact archived latest optimized 32B Full Cycle run, not group averages.
+NATIVE_GPG_MAIN50_REFERENCE = Path(__file__).with_name(
+    "reference-32b-main50-20261127.csv")
+NATIVE_GPG_MAIN50_SOURCE_COMMIT = "75955d60ed623ff44224a9292830ab593eb000db"
+NATIVE_GPG_MAIN50_SOURCE_PATH = (
+    "experiments/sharegpt40-20261111/runs/ours-32b-server-plan/per-prompt-details.csv")
 
 
 def server_command(server_exe, model, rpc, port, threads=8, no_mmap=False):
@@ -113,6 +119,8 @@ def parse_args(argv=None):
                    help="Fit whole CUDA layers with native llama-fit-params, preserve PC36/P21/PC7 and disable GPU banks")
     p.add_argument("--native-gpg-op-offload", action="store_true",
                    help="allow stock ggml operator offload from CPU-resident Auto GPG layers to CUDA; no GPU banks")
+    p.add_argument("--native-gpg-replay-main50", action="store_true",
+                   help="Native GPG only: replay archived Full Cycle XG/XP for each Prompt; XC=XG, no per-request search")
     p.add_argument("--native-gpg-fixed-layers", type=int, default=None,
                    help="reuse an exact Auto fitted whole CUDA layer count for controlled A/B (1..43)")
     p.add_argument("--fit-exe", type=Path, default=None,
@@ -203,6 +211,8 @@ def parse_args(argv=None):
                 args.replay_chunks_from is not None):
             p.error("--monolithic-gpg requires exact G36,P21,G7, --all50 "
                     "--per-request-chunks and no other ablation/replay")
+    if args.native_gpg_replay_main50 and not args.monolithic_gpg:
+        p.error("--native-gpg-replay-main50 requires --native-gpg-auto or --monolithic-gpg")
     if args.no_multi_cycle and args.replay_chunks_from is not None:
         p.error("--no-multi-cycle must choose native XC/XG/XP for each Prompt; remove --replay-chunks-from")
     if args.no_multi_cycle and (not args.all50 or not args.per_request_chunks):
@@ -692,6 +702,18 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
             "path": str(args.replay_chunks_from.resolve()),
             "sha256": sha256_file(args.replay_chunks_from),
         }
+    if getattr(args, "native_gpg_replay_main50", False):
+        base["recorded_chunk_reference"] = {
+            "path": str(NATIVE_GPG_MAIN50_REFERENCE.resolve()),
+            "sha256": sha256_file(NATIVE_GPG_MAIN50_REFERENCE),
+            "source_commit": NATIVE_GPG_MAIN50_SOURCE_COMMIT,
+            "source_path": NATIVE_GPG_MAIN50_SOURCE_PATH,
+            "mapping": "XC_EQUALS_REFERENCE_XG;XG_XP_UNCHANGED",
+            "tail_policy": "MATCH_REFERENCE_ACTUAL_WIDTH",
+            "request_search": "DISABLED",
+            "validation": "PROMPT_NAME_ORDER_AND_TOKEN_COUNT;ARCHIVED_CSV",
+        }
+        base["chunk_policy"] = "NATIVE_GPG_MAIN50_REFERENCE_LOOKUP"
     if getattr(args, "no_drain_first", False):
         base["runtime_ablation"] = "WO_DRAIN_FIRST"
     if getattr(args, "no_async_prefetch", False):
@@ -717,7 +739,10 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
             base["native_operator_offload"] = args.native_gpg_op_offload
             if args.native_gpg_op_offload:
                 base["pc_graph_policy"] = "SERIAL_LOCAL_PC_TASKS_NATIVE_MIXED_CPU_CUDA"
-                base["chunk_cost_model"] = "UNCHANGED_CPU_PROFILE_OFFLOAD_UNMODELED"
+                base["chunk_cost_model"] = (
+                    "REFERENCE_LOOKUP_NO_REQUEST_COST_MODEL"
+                    if args.native_gpg_replay_main50 else
+                    "UNCHANGED_CPU_PROFILE_OFFLOAD_UNMODELED")
         base["gpu_banks"] = 0
         base["driver_paging"] = "UNMODELED_MEASURE_ACTUAL"
     if getattr(args, "memory_proportional_placement", False):
@@ -818,6 +843,44 @@ def load_reference_chunks(path, prompts, layout, model, profile_source):
             "plan_xc": chunks[0],
             "plan_xg": chunks[1],
             "plan_xp": chunks[2],
+        }
+    return decisions
+
+
+def load_native_gpg_main50_chunks(path, prompts, max_xg=256, max_xp=256):
+    """Load the archived Full Cycle selected and actual per-Prompt widths.
+
+    This archive contains filenames/token counts, not the original file
+    hashes. Check all rows/order, then verify token counts and actual
+    widths against the server before accepting any measured result.
+    """
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if len(rows) != 50 or len(prompts) != 50:
+        raise ValueError("Native GPG Main50 replay requires all 50 reference rows")
+    decisions = {}
+    for index, (row, prompt) in enumerate(zip(rows, prompts), 1):
+        if (int(row["probe_index"]) != index or
+                row["prompt_file"] != prompt.name or
+                row["status"] != "PASS" or int(row["cache_n"]) != 0 or
+                row["layout"] != DEFAULT_CANONICAL_LAYOUT or
+                int(row["group"]) != group_for_prompt(prompt.name) or
+                prompt.name in decisions):
+            raise ValueError(f"Invalid Full Cycle reference row {index}: {prompt.name}")
+        n = int(row["prompt_n"])
+        xg, xp = int(row["xg"]), int(row["xp"])
+        ag, ap = int(row["actual_xg"]), int(row["actual_xp"])
+        if (not 32 <= n <= 2048 or
+                not 16 <= xg <= min(256, max_xg) or
+                not 16 <= xp <= min(256, max_xp) or
+                2 * xg > n or xp > n or
+                not xg <= ag <= xg + xg // 4 or
+                not xp <= ap <= xp + xp // 4):
+            raise ValueError("Invalid archived widths: " + prompt.name)
+        decisions[prompt.name] = {
+            "prompt_n": n,
+            "plan_xc": xg, "plan_xg": xg, "plan_xp": xp,
+            "reference_actual_xg": ag, "reference_actual_xp": ap,
         }
     return decisions
 
@@ -930,6 +993,8 @@ def write_reports(out, records, expected_counts=None):
         "plan_xc", "plan_xg", "plan_xp", "planner_ms",
         "runtime_xc", "runtime_xg", "runtime_xp",
         "runtime_layout", "logical_layout", "scheduler_mode",
+        "chunk_policy", "chunk_reference_commit",
+        "reference_actual_xg", "reference_actual_xp",
         "prefetch_mode", "native_offload_cpu_splits",
         "native_offload_cuda_splits", "status",
     ]
@@ -1145,6 +1210,10 @@ def main(argv=None):
             else args.locked_layout,
             args.model, args.profile_source)
         if args.replay_chunks_from is not None else None)
+    if args.native_gpg_replay_main50:
+        reference_chunks = load_native_gpg_main50_chunks(
+            NATIVE_GPG_MAIN50_REFERENCE, prompts,
+            args.max_plan_xg, args.max_plan_xp)
 
     if args.native_gpg_auto:
         run_native_gpg_fit(args)
@@ -1303,6 +1372,10 @@ def main(argv=None):
     else:
         # Never inherit a stale G-P-G topology from a previous experiment.
         env.pop("LLAMA_REGION_RING_NO_MULTI_CYCLE_GPG", None)
+    env.pop("LLAMA_REGION_RING_NATIVE_GPG_REPLAY_MAIN50", None)
+    if args.native_gpg_replay_main50:
+        env["LLAMA_REGION_RING_NATIVE_GPG_REPLAY_MAIN50"] = "1"
+        env["LLAMA_REGION_RING_COALESCE_TINY_TAIL"] = "1"
     if reference_chunks is not None:
         env["LLAMA_REGION_RING_REQUEST_CHUNK_REPLAY_FILE"] = str(
             args.out / "request-chunk-replay.txt")
@@ -1344,14 +1417,18 @@ def main(argv=None):
               " logical=PC36,P21,PC7 physical=" + args.locked_layout +
               " gpu_banks=0 weight_stream=0 native_fit=PRELOAD"
               f" cpu_operator_offload={int(args.native_gpg_op_offload)}"
-              " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED",
+              + (" native_chunk_search=OFF_REFERENCE_LOOKUP"
+                 if args.native_gpg_replay_main50 else
+                 " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED"),
               flush=True)
     elif args.monolithic_gpg:
         print("[SERVER_ABLATION] mode=MONOLITHIC_GPG_NATIVE_CUDA"
               " logical=G36,P21,G7 physical=G36,P21,G7"
               " gpu_regions=2 gpu_banks=0 weight_stream=0"
               " ngl=all fit=off driver_paging=UNMODELED"
-              " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED",
+              + (" native_chunk_search=OFF_REFERENCE_LOOKUP"
+                 if args.native_gpg_replay_main50 else
+                 " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED"),
               flush=True)
     if args.no_multi_cycle:
         print("[SERVER_ABLATION] mode=WO_MULTI_CYCLE_GPG"
@@ -1362,6 +1439,11 @@ def main(argv=None):
               " layer_placement=IMMUTABLE"
               " bank_refill=ASYNC_DOUBLE_BANK"
               " drain_first=ON runtime_allocators=UNCHANGED",
+              flush=True)
+    elif args.native_gpg_replay_main50:
+        print("[SERVER_CHUNK_REPLAY] source=ARCHIVED_32B_FULL_CYCLE_20261127"
+              " prompts=50 policy=PER_PROMPT_XC_EQUALS_XG"
+              " request_search=OFF actual_tail_width=REFERENCE_CHECK",
               flush=True)
     elif reference_chunks is not None:
         print("[SERVER_ABLATION] mode=" +
@@ -1506,7 +1588,8 @@ def main(argv=None):
                             args.max_plan_xg, args.max_plan_xp,
                             GPG_PHYSICAL_LAYOUT if args.no_multi_cycle
                             else args.locked_layout,
-                            "LOCKED_CHUNK_REPLAY" if reference_chunks is not None
+                            "NATIVE_GPG_MAIN50_REPLAY" if args.native_gpg_replay_main50
+                            else "LOCKED_CHUNK_REPLAY" if reference_chunks is not None
                             else "FIXED_CHUNK_ABLATION"
                             if args.fixed_chunk is not None
                             else "LINEAR_NO_DAG_CHUNK_ONLY"
@@ -1528,6 +1611,16 @@ def main(argv=None):
                             raise RuntimeError(
                                 "Replayed Chunk differs from Full Cycle for "
                                 + path.name)
+                        if args.native_gpg_replay_main50:
+                            expected_actual = (
+                                ref["reference_actual_xg"],
+                                ref["reference_actual_xp"])
+                            if (decision["runtime_xg"], decision["runtime_xp"]) != expected_actual:
+                                raise RuntimeError("Reference tail widths changed: " + path.name)
+                            has_cpu = any(part.startswith("C")
+                                          for part in args.locked_layout.split(","))
+                            if has_cpu and decision["runtime_xc"] != decision["runtime_xg"]:
+                                raise RuntimeError("Actual XC must equal actual XG: " + path.name)
                         record.update(decision)
                     record.update({
                         "prompt": path.name, "index": i,
@@ -1568,6 +1661,11 @@ def main(argv=None):
                             "scheduler_mode": "DRAIN_FIRST",
                             "prefetch_mode": "ASYNC_DOUBLE_BANK"}
                            if args.fixed_chunk is not None else {}),
+                        **({"chunk_policy": "NATIVE_GPG_MAIN50_REFERENCE_LOOKUP",
+                            "chunk_reference_commit": NATIVE_GPG_MAIN50_SOURCE_COMMIT,
+                            "reference_actual_xg": ref["reference_actual_xg"],
+                            "reference_actual_xp": ref["reference_actual_xp"]}
+                           if args.native_gpg_replay_main50 else {}),
                         **({"logical_layout": "PC36,P21,PC7" if args.native_gpg_auto
                             else GPG_LOGICAL_LAYOUT,
                             "scheduler_mode": "DRAIN_FIRST",

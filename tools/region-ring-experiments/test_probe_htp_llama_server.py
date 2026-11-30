@@ -1126,6 +1126,35 @@ class ServerProbeTests(unittest.TestCase):
         ):
             self.assertIn(token, context)
 
+    def test_native_gpg_main50_reference_replays_gpu_width_for_cpu(self):
+        names = ["prompt_1024_10.txt"] + [
+            f"prompt_{group}_{i:02d}.txt"
+            for group in (0, 128, 256, 512, 1024)
+            for i in range(1, 10 if group == 1024 else 11)]
+        prompts = [Path(name) for name in names]
+        decisions = probe.load_native_gpg_main50_chunks(
+            probe.NATIVE_GPG_MAIN50_REFERENCE, prompts)
+        self.assertEqual(len(decisions), 50)
+        self.assertEqual(decisions[names[0]], {
+            "prompt_n": 1855, "plan_xc": 256, "plan_xg": 256,
+            "plan_xp": 256, "reference_actual_xg": 265,
+            "reference_actual_xp": 265})
+        short = decisions["prompt_0_01.txt"]
+        self.assertEqual((short["plan_xc"], short["plan_xg"], short["plan_xp"]),
+                         (24, 24, 48))
+        self.assertEqual(decisions["prompt_0_04.txt"]["reference_actual_xp"], 75)
+        self.assertTrue(all(r["plan_xc"] == r["plan_xg"]
+                            for r in decisions.values()))
+        with self.assertRaisesRegex(ValueError, "requires all 50"):
+            probe.load_native_gpg_main50_chunks(
+                probe.NATIVE_GPG_MAIN50_REFERENCE, prompts[:-1])
+        with self.assertRaisesRegex(ValueError, "Invalid Full Cycle reference row"):
+            probe.load_native_gpg_main50_chunks(
+                probe.NATIVE_GPG_MAIN50_REFERENCE, list(reversed(prompts)))
+        with self.assertRaisesRegex(ValueError, "Invalid archived widths"):
+            probe.load_native_gpg_main50_chunks(
+                probe.NATIVE_GPG_MAIN50_REFERENCE, prompts, max_xg=128)
+
     def test_cpp_request_replay_hook_checks_tokens_and_layout(self):
         source = (Path(__file__).resolve().parents[2] /
                   "src" / "llama-context.cpp").read_text(encoding="utf-8")

@@ -11090,6 +11090,25 @@ int llama_context::decode(const llama_batch & batch_inp) {
             std::getenv("LLAMA_REGION_RING_REQUEST_CHUNK_REPLAY_FILE");
         const bool replay_requested =
             replay_path != nullptr && *replay_path != '\0';
+        // This separate system-ablation replay uses the archived Full
+        // Cycle XG/XP per Prompt and sets XC=XG. There is no dynamic
+        // per-request search under this explicit lookup policy.
+        const char * native_replay_raw =
+            std::getenv("LLAMA_REGION_RING_NATIVE_GPG_REPLAY_MAIN50");
+        const bool native_main50_replay =
+            native_replay_raw != nullptr &&
+            std::strcmp(native_replay_raw, "1") == 0;
+        if (native_main50_replay &&
+                (!replay_requested ||
+                 !llama_region_ring_monolithic_gpg_enabled() ||
+                 model.hybrid_ring_gpu_weight_streaming ||
+                 !llama_region_ring_monolithic_gpg_compatible(
+                     ring_runtime_regions, model.hparams.n_layer()))) {
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_REQUEST_CHUNK_REPLAY] event=REJECT"
+                " reason=REQUIRES_NATIVE_GPG_MAIN50_SIDECAR status=FAIL\n");
+            return -1;
+        }
         // Planner w/o request-time dynamic Chunk ablation. Do not invoke the
         // request-time DAG search: use the selected fixed width on long prompts, and a
         // SINGLE full-prompt Chunk for shorter prompts. In the
@@ -11155,6 +11174,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     request_xg < 16 || request_xg > 256 ||
                     request_xp < 16 || request_xp > 256 ||
                     request_xc > (int) n_tokens_all ||
+                    (native_main50_replay && request_xc != request_xg) ||
                     2 * request_xg > (int) n_tokens_all ||
                     request_xp > (int) n_tokens_all) {
                 LLAMA_LOG_ERROR(
@@ -11166,38 +11186,56 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     request_xc, request_xg, request_xp);
                 return -1;
             }
-            // Keep the native Planner's computation/overhead comparable to
-            // Full Cycle, but never apply its candidate widths: only the
-            // immutable recorded per-Prompt widths are executed. Reject a
-            // missing or mismatched scored placement rather than mixing
-            // different workload/weight configurations.
-            std::string scored_layout;
-            int scored_xc = 0;
-            int scored_xg = 0;
-            int scored_xp = 0;
-            const bool scored = llama_hybrid_region_ring_planner_apply_wide(
-                (int) n_tokens_all, 0, baseline_chunk,
-                scored_layout, scored_xc, scored_xg, scored_xp);
-            if (!scored || scored_layout != request_layout) {
-                LLAMA_LOG_ERROR(
-                    "[REGION_RING_REQUEST_CHUNK_REPLAY] event=REJECT"
-                    " reason=NATIVE_PLAN_UNSCOREABLE_OR_LAYOUT_CHANGED"
-                    " scored=%d recorded_layout=%s scored_layout=%s"
-                    " status=FAIL\n",
-                    scored ? 1 : 0, request_layout.c_str(),
-                    scored_layout.c_str());
-                return -1;
+            if (native_main50_replay) {
+                if (request_layout != model.hybrid_ring_plan_layout) {
+                    LLAMA_LOG_ERROR(
+                        "[REGION_RING_REQUEST_CHUNK_REPLAY] event=REJECT"
+                        " reason=NATIVE_GPG_LAYOUT_CHANGED status=FAIL\n");
+                    return -1;
+                }
+                selected = true;
+                LLAMA_LOG_INFO(
+                    "[REGION_RING_REQUEST_CHUNK_REPLAY] event=READ"
+                    " tokens=%u layout=%s XC=%d XG=%d XP=%d"
+                    " action=EXECUTE_RECORDED_ONLY"
+                    " source=ARCHIVED_MAIN50_CSV profile_queries=0"
+                    " cpu_chunk=GPU_CHUNK status=PASS\n",
+                    n_tokens_all, request_layout.c_str(),
+                    request_xc, request_xg, request_xp);
+            } else {
+                // Keep the native Planner's computation/overhead comparable to
+                // Full Cycle, but never apply its candidate widths: only the
+                // immutable recorded per-Prompt widths are executed. Reject a
+                // missing or mismatched scored placement rather than mixing
+                // different workload/weight configurations.
+                std::string scored_layout;
+                int scored_xc = 0;
+                int scored_xg = 0;
+                int scored_xp = 0;
+                const bool scored = llama_hybrid_region_ring_planner_apply_wide(
+                    (int) n_tokens_all, 0, baseline_chunk,
+                    scored_layout, scored_xc, scored_xg, scored_xp);
+                if (!scored || scored_layout != request_layout) {
+                    LLAMA_LOG_ERROR(
+                        "[REGION_RING_REQUEST_CHUNK_REPLAY] event=REJECT"
+                        " reason=NATIVE_PLAN_UNSCOREABLE_OR_LAYOUT_CHANGED"
+                        " scored=%d recorded_layout=%s scored_layout=%s"
+                        " status=FAIL\n",
+                        scored ? 1 : 0, request_layout.c_str(),
+                        scored_layout.c_str());
+                    return -1;
+                }
+                selected = true;
+                LLAMA_LOG_INFO(
+                    "[REGION_RING_REQUEST_CHUNK_REPLAY] event=READ"
+                    " tokens=%u layout=%s XC=%d XG=%d XP=%d"
+                    " scored_XC=%d scored_XG=%d scored_XP=%d"
+                    " action=EXECUTE_RECORDED_ONLY"
+                    " source=REFERENCE_REQUESTS_JSONL status=PASS\n",
+                    n_tokens_all, request_layout.c_str(),
+                    request_xc, request_xg, request_xp,
+                    scored_xc, scored_xg, scored_xp);
             }
-            selected = true;
-            LLAMA_LOG_INFO(
-                "[REGION_RING_REQUEST_CHUNK_REPLAY] event=READ"
-                " tokens=%u layout=%s XC=%d XG=%d XP=%d"
-                " scored_XC=%d scored_XG=%d scored_XP=%d"
-                " action=EXECUTE_RECORDED_ONLY"
-                " source=REFERENCE_REQUESTS_JSONL status=PASS\n",
-                n_tokens_all, request_layout.c_str(),
-                request_xc, request_xg, request_xp,
-                scored_xc, scored_xg, scored_xp);
         } else {
             selected = llama_hybrid_region_ring_planner_apply_wide(
                 (int) n_tokens_all, 0, baseline_chunk,
@@ -11251,6 +11289,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
              startup_xp != region_ring_xp) ? 1 : 0,
             planner_ms,
             fixed_chunk_requested ? "FIXED_CHUNK_ABLATION" :
+            native_main50_replay ? "NATIVE_GPG_MAIN50_REPLAY" :
             replay_requested ? "LOCKED_CHUNK_REPLAY" :
             (std::getenv("LLAMA_REGION_RING_NO_DAG_PLANNER") != nullptr &&
              std::strcmp(
