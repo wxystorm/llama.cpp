@@ -3945,6 +3945,22 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
         isolate_device_resources && pc_phone_overlap &&
         model.hybrid_ring_gpu_weight_streaming;
 
+    if (llama_region_ring_monolithic_gpg_enabled() && ubatch.n_tokens >= 32) {
+        if (!llama_region_ring_monolithic_gpg_compatible(
+                    regions, model.hparams.n_layer()) ||
+                model.hybrid_ring_gpu_weight_streaming || gpu_weight_streaming) {
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_MONOLITHIC_GPG] event=REJECT"
+                " reason=TOPOLOGY_OR_WEIGHT_STREAM_CHANGED status=FAIL\n");
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        LLAMA_LOG_ERROR(
+            "[REGION_RING_MONOLITHIC_GPG] mode=NATIVE_CUDA"
+            " layout=G36,P21,G7 gpu_regions=2 phone_regions=1"
+            " gpu_banks=0 weight_stream=0 status=READY\n");
+    }
+
     // Fixed two-Bank weight streaming. This is not a cache:
     // GPU rank parity chooses the physical Bank permanently.
     //   rank0 -> A, rank1 -> B

@@ -1788,6 +1788,20 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
                     llama_region_ring_parse(
                         hybrid_ring_plan_layout, n_layer)) :
                 std::vector<llama_region_ring_region>{};
+        if (llama_region_ring_monolithic_gpg_enabled()) {
+            if (!region_ring || ring_gpu_weight_stream_requested ||
+                    hybrid_ring_gpu_weight_streaming ||
+                    hybrid_ring_plan_mode != "APPLY_WIDE" ||
+                    !llama_region_ring_monolithic_gpg_compatible(
+                        ring_regions, n_layer)) {
+                throw std::runtime_error(
+                    "monolithic GPG needs exact native CUDA G36,P21,G7 placement");
+            }
+            LLAMA_LOG_ERROR(
+                "[REGION_RING_MONOLITHIC_GPG] event=MODEL_PLACEMENT"
+                " layout=G36,P21,G7 gpu_layers=43 phone_layers=21"
+                " canonical=CUDA weight_stream=0 gpu_banks=0 status=READY\n");
+        }
         const bool directional_ring =
             region_ring &&
             llama_region_ring_has_directional_stages(ring_regions);

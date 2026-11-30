@@ -105,6 +105,56 @@ static void test_gpg_wo_multi_cycle_ablation_layout() {
 #endif
 }
 
+static void test_monolithic_gpg_native_layout() {
+    constexpr const char * key = "LLAMA_REGION_RING_MONOLITHIC_GPG";
+    constexpr const char * old_key = "LLAMA_REGION_RING_NO_MULTI_CYCLE_GPG";
+#if defined(_WIN32)
+    check(_putenv_s(key, "1") == 0 && _putenv_s(old_key, "") == 0,
+          "enable native GPG");
+#else
+    check(setenv(key, "1", 1) == 0 && unsetenv(old_key) == 0,
+          "enable native GPG");
+#endif
+    const auto regions =
+        llama_region_ring_parse_apply_wide_layout("G36,P21,G7", 64);
+    check(llama_region_ring_monolithic_gpg_compatible(regions, 64),
+          "native GPG must contain exactly G36 P21 G7");
+    check(llama_region_ring_apply_topology_compatible(regions, 64),
+          "native GPG must have an executable topology");
+    check(llama_region_ring_layout_string(regions) == "G36,P21,G7",
+          "native GPG must not expand GPU windows");
+    check(llama_region_ring_layer_counts(regions) ==
+              (std::array<int, 3>{0, 43, 21}), "preserve G43/P21");
+    for (const auto * layout : {"G7,G7,G8,G7,G7,P21,G7", "G35,P21,G8"}) {
+        bool rejected = false;
+        try {
+            (void) llama_region_ring_parse_apply_wide_layout(layout, 64);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        check(rejected, "native GPG rejects changed physical layout");
+    }
+#if defined(_WIN32)
+    check(_putenv_s(old_key, "1") == 0, "enable conflicting Bank mode");
+#else
+    check(setenv(old_key, "1", 1) == 0, "enable conflicting Bank mode");
+#endif
+    bool conflict_rejected = false;
+    try {
+        (void) llama_region_ring_parse_apply_wide_layout("G36,P21,G7", 64);
+    } catch (const std::runtime_error &) {
+        conflict_rejected = true;
+    }
+    check(conflict_rejected, "two GPG modes cannot be combined");
+#if defined(_WIN32)
+    check(_putenv_s(key, "") == 0 && _putenv_s(old_key, "") == 0,
+          "restore GPG env");
+#else
+    check(unsetenv(key) == 0 && unsetenv(old_key) == 0,
+          "restore GPG env");
+#endif
+}
+
 static void test_layout() {
     const auto regions = llama_region_ring_parse("", 48);
     check(regions.size() == 9, "default region count should be 9");
@@ -1865,6 +1915,8 @@ int main() {
         std::fprintf(stderr, "[REGION_RING_TEST] layout=PASS\n");
         test_gpg_wo_multi_cycle_ablation_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] gpg_wo_multi_cycle=PASS\n");
+        test_monolithic_gpg_native_layout();
+        std::fprintf(stderr, "[REGION_RING_TEST] monolithic_gpg=PASS\n");
         test_model_aware_default_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] model_aware_layout=PASS\n");
         test_directional_layout();

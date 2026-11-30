@@ -825,6 +825,33 @@ inline bool llama_region_ring_gpg_ablation_enabled() {
     return value != nullptr && std::string(value) == "1";
 }
 
+// Separate system-level ablation: two unsplit GPU stages with native
+// CUDA allocations (no application-managed weight windows or banks).
+inline bool llama_region_ring_monolithic_gpg_enabled() {
+    const char * value = std::getenv("LLAMA_REGION_RING_MONOLITHIC_GPG");
+    return value != nullptr && std::string(value) == "1";
+}
+
+inline bool llama_region_ring_monolithic_gpg_compatible(
+        const std::vector<llama_region_ring_region> & regions,
+        int n_layer) {
+    if (n_layer != 64 || regions.size() != 3) {
+        return false;
+    }
+    const std::array<int, 4> bounds = {0, 36, 57, 64};
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto d = i == 1 ? llama_region_ring_device::PHONE :
+                               llama_region_ring_device::GPU;
+        if (regions[i].device != d ||
+                regions[i].kind != llama_region_ring_device_stage(d) ||
+                regions[i].layer_begin != bounds[i] ||
+                regions[i].layer_end != bounds[i + 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::vector<llama_region_ring_region>
 llama_region_ring_gpg_physical_regions() {
     constexpr std::array<int, 7> depths = { 7, 7, 8, 7, 7, 21, 7 };
@@ -861,6 +888,18 @@ inline bool llama_region_ring_gpg_physical_compatible(
 inline std::vector<llama_region_ring_region>
 llama_region_ring_parse_apply_wide_layout(
         const std::string & spec, int n_layer) {
+    if (llama_region_ring_monolithic_gpg_enabled()) {
+        if (llama_region_ring_gpg_ablation_enabled() ||
+                n_layer != 64 || spec != "G36,P21,G7") {
+            throw std::runtime_error(
+                "monolithic GPG requires exact G36,P21,G7 and no Bank GPG ablation");
+        }
+        return {
+            {llama_region_ring_device::GPU, 0, 36},
+            {llama_region_ring_device::PHONE, 36, 57},
+            {llama_region_ring_device::GPU, 57, 64},
+        };
+    }
     if (llama_region_ring_gpg_ablation_enabled()) {
         // Accept the visible logical G-P-G name AND the canonical
         // physical spelling used by model-owned and per-request Plans.

@@ -10504,7 +10504,27 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                             final_phone, phase, ms)) {
                         return true;
                     }
-                    return llama_region_ring_gpg_ablation_enabled() &&
+                    // G36 is one execution stage. The resident Profile does not
+                    // measure paging at this depth; sum measured compute blocks
+                    // only as a Chunk-ranking proxy, never as runtime windows.
+                    if (llama_region_ring_monolithic_gpg_enabled() &&
+                            d == llama_region_ring_device::GPU &&
+                            begin == 0 && end == 36 && !terminal) {
+                        double total = 0.0;
+                        for (const int depth : {7, 7, 8, 7, 7}) {
+                            double block = 0.0;
+                            if (!measured->estimate(d, depth, tokens, physical_kv,
+                                    false, phase, block) ||
+                                    !std::isfinite(block) || block < 0.0) {
+                                return false; // existing independent fallback
+                            }
+                            total += block;
+                        }
+                        ms = total;
+                        return std::isfinite(ms);
+                    }
+                    return (llama_region_ring_gpg_ablation_enabled() ||
+                            llama_region_ring_monolithic_gpg_enabled()) &&
                         d == llama_region_ring_device::PHONE &&
                         begin == 36 && end == 57 && !terminal &&
                         measured->estimate_phone_serial_blocks(
@@ -10547,7 +10567,8 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                             (measured->estimate(
                                  llama_region_ring_device::PHONE, layers,
                                  tokens, padded_kv, terminal, setup_kind, ms) ||
-                             (llama_region_ring_gpg_ablation_enabled() &&
+                             ((llama_region_ring_gpg_ablation_enabled() ||
+                               llama_region_ring_monolithic_gpg_enabled()) &&
                               layers == 21 && !terminal &&
                               measured->estimate_phone_serial_blocks(
                                   layers, tokens, padded_kv, false,
@@ -10558,6 +10579,12 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                         model, llama_region_ring_stage_kind::PHONE,
                         layers, tokens, false, ms);
                 };
+            if (llama_region_ring_monolithic_gpg_enabled()) {
+                LLAMA_LOG_ERROR(
+                    "[REGION_RING_MONOLITHIC_GPG_PROFILE]"
+                    " gpu36=CALIBRATED_BLOCK_PROXY driver_paging=UNMODELED"
+                    " phone21=SERIAL_BLOCK_COMPOSITION status=READY\n");
+            }
             if (llama_region_ring_gpg_ablation_enabled()) {
                 LLAMA_LOG_ERROR(
                     "[REGION_RING_GPG_PROFILE] mode=HTP_SERIAL_BLOCK_COMPOSITION"
@@ -10911,10 +10938,28 @@ static bool llama_hybrid_region_ring_planner_evaluate(
         flag_on("LLAMA_REGION_RING_LOCKED_SKIP_MEMORY_CHECKS");
     const char * requested_locked_layout =
         std::getenv("LLAMA_HYBRID_REGION_RING_LOCKED_LAYOUT");
+    const bool monolithic_gpg = llama_region_ring_monolithic_gpg_enabled();
+    if (monolithic_gpg && selected_layout != nullptr &&
+            (!wide_apply || !htp_session_guard || model.gpu_weight_streaming ||
+             force_ab_requested || llama_region_ring_gpg_ablation_enabled() ||
+             requested_locked_layout == nullptr ||
+             std::strcmp(requested_locked_layout, "G36,P21,G7") != 0 ||
+             model.layers != 64)) {
+        LLAMA_LOG_ERROR(
+            "[REGION_RING_MONOLITHIC_GPG] event=REJECT"
+            " reason=REQUIRES_LOCKED_NATIVE_CUDA_G36_P21_G7 status=FAIL\n");
+        return false;
+    }
+    if (monolithic_gpg && selected_layout != nullptr) {
+        LLAMA_LOG_ERROR(
+            "[REGION_RING_MONOLITHIC_GPG_MEMORY]"
+            " gpu_vram_estimate=DELEGATED_TO_CUDA"
+            " driver_paging=UNMODELED status=READY\n");
+    }
     const bool skip_locked_memory =
         skip_locked_memory_requested && wide_apply &&
         selected_layout != nullptr && htp_session_guard &&
-        model.gpu_weight_streaming && !force_ab_requested &&
+        (model.gpu_weight_streaming || monolithic_gpg) && !force_ab_requested &&
         requested_locked_layout != nullptr &&
         *requested_locked_layout != '\0';
     if (skip_locked_memory_requested && !skip_locked_memory) {
@@ -11148,7 +11193,7 @@ static bool llama_hybrid_region_ring_planner_evaluate(
         model.memory_feasible =
             [&profile, &model, planner_layer_bytes, htp_session_guard,
              htp_limits, htp_memory_diag, single_gpu_bank,
-             pc_mmap_windowed](
+             pc_mmap_windowed, monolithic_gpg](
                     const llama_ring_planner::candidate & candidate) -> bool {
                 std::vector<llama_region_ring_region> regions;
                 if (!llama_ring_planner::make_regions(
@@ -11330,6 +11375,15 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                     LLAMA_REGION_RING_GPU_MEMORY_FRACTION,
                     LLAMA_REGION_RING_PHONE_MEMORY_FRACTION};
                 for (size_t i = 0; i < 3; ++i) {
+                    // Native CUDA may use OS/driver-managed shared memory.
+                    // Do not reject this exact ablation merely for exceeding
+                    // physical VRAM. CPU/Phone/HTP guards still apply when
+                    // the caller requests guarded estimates; allocation
+                    // failures remain real failures in all modes.
+                    if (monolithic_gpg &&
+                            i == (size_t) llama_region_ring_device::GPU) {
+                        continue;
+                    }
                     if (free_bytes[i] != 0 &&
                             usage[i] >
                                 (long double) free_bytes[i] *

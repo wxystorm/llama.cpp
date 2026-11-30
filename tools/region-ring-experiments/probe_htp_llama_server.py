@@ -106,6 +106,8 @@ def parse_args(argv=None):
                    help="Runtime ablation: retain both GPU banks but load later weights synchronously on demand")
     p.add_argument("--no-multi-cycle", action="store_true",
                    help="Runtime ablation: lock G36,P21,G7; each Prompt runs native Planner XC/XG/XP search (no replay); keep six GPU Bank windows, async prefetch and Drain-First")
+    p.add_argument("--monolithic-gpg", action="store_true",
+                   help="System ablation: exact G36,P21,G7, native -ngl all CUDA allocation, no explicit GPU banks or weight prefetch")
     p.add_argument("--no-dag-placement", action="store_true",
                    help="retain a previously selected no-DAG placement, then score dynamic XC/XG/XP per request using linear/no-DAG costs")
     p.add_argument("--memory-proportional-placement", action="store_true",
@@ -164,6 +166,17 @@ def parse_args(argv=None):
         p.error("--no-drain-first requires recorded per-Prompt Chunk replay")
     if args.no_async_prefetch and args.replay_chunks_from is None:
         p.error("--no-async-prefetch requires recorded per-Prompt Chunk replay")
+    if args.monolithic_gpg:
+        if (args.model_layers != 64 or
+                args.locked_layout != GPG_LOGICAL_LAYOUT or
+                not args.all50 or not args.per_request_chunks or
+                args.no_multi_cycle or args.no_drain_first or
+                args.no_async_prefetch or args.no_dag_placement or
+                args.memory_proportional_placement or
+                args.fixed_chunk is not None or
+                args.replay_chunks_from is not None):
+            p.error("--monolithic-gpg requires exact G36,P21,G7, --all50 "
+                    "--per-request-chunks and no other ablation/replay")
     if args.no_multi_cycle and args.replay_chunks_from is not None:
         p.error("--no-multi-cycle must choose native XC/XG/XP for each Prompt; remove --replay-chunks-from")
     if args.no_multi_cycle and (not args.all50 or not args.per_request_chunks):
@@ -384,7 +397,8 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
                             expected_sched_mode=None,
                             expect_sync_bank_demand=False,
                             expect_gpg_ablation=False,
-                            expected_fixed_chunk=None):
+                            expected_fixed_chunk=None,
+                            expect_monolithic_gpg=False):
     """Read only logs appended since the previous HTTP request finished."""
     with Path(log_path).open("rb") as stream:
         stream.seek(offset)
@@ -485,6 +499,15 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
             raise RuntimeError(
                 "w/o Multi-Cycle did not complete four asynchronous "
                 "Bank refills with the background worker")
+    if expect_monolithic_gpg:
+        if not re.search(
+                r"\[REGION_RING_MONOLITHIC_GPG\] mode=NATIVE_CUDA "
+                r"layout=G36,P21,G7 gpu_regions=2 phone_regions=1 "
+                r"gpu_banks=0 weight_stream=0 status=READY", data):
+            raise RuntimeError("Native CUDA GPG execution not confirmed")
+        if ("[REGION_RING_ABLATION] gpu_banks=" in data or
+                "[REGION_RING_GPU_BANK_MOVER_SUM]" in data):
+            raise RuntimeError("Native CUDA GPG unexpectedly used weight Banks")
     matches = list(REQUEST_PLAN_RE.finditer(data))
     if len(matches) != 1:
         raise RuntimeError(
@@ -515,7 +538,8 @@ def read_request_chunk_plan(log_path, offset, expected_tokens,
             min(expected_fixed_chunk, expected_tokens),) * 3:
         raise RuntimeError(
             "Fixed Chunk selected widths differ from declared target")
-    if expected_fixed_chunk is None and 2 * int(xg) > expected_tokens:
+    if (expected_fixed_chunk is None and not expect_monolithic_gpg and
+            2 * int(xg) > expected_tokens):
         raise RuntimeError(
             f"Two-Bank request has insufficient tokens: "
             f"XG={xg}, tokens={expected_tokens}")
@@ -619,6 +643,13 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
         base["logical_layout"] = GPG_LOGICAL_LAYOUT
         base["physical_layout"] = GPG_PHYSICAL_LAYOUT
         base["chunk_policy"] = "NATIVE_PER_REQUEST_LOCKED_CHUNK_SEARCH_APPLIED"
+    if getattr(args, "monolithic_gpg", False):
+        base["runtime_ablation"] = "MONOLITHIC_GPG_NATIVE_CUDA"
+        base["logical_layout"] = GPG_LOGICAL_LAYOUT
+        base["physical_layout"] = GPG_LOGICAL_LAYOUT
+        base["gpu_weight_policy"] = "NATIVE_CUDA_NGL_ALL"
+        base["gpu_banks"] = 0
+        base["driver_paging"] = "UNMODELED_MEASURE_ACTUAL"
     if getattr(args, "memory_proportional_placement", False):
         base["planner_ablation"] = "WO_PROFILE_GUIDED_PLACEMENT_G40_P24"
         base["placement_policy"] = "MEMORY_PROPORTIONAL_LOCKED"
@@ -977,6 +1008,11 @@ def main(argv=None):
         fake_args.skip_plan_memory_checks = True
     command = server_command(args.server_exe, args.model, args.rpc,
                              args.port, args.threads, no_mmap=args.no_mmap)
+    if args.monolithic_gpg:
+        # get_args validates the common locked HTP runner contract first;
+        # this separate probe owns the non-streamed experiment policy.
+        fake_args.streaming = "off"
+        command.extend(["-ngl", "all", "--fit", "off"])
     # Model initialization uses the long-Prompt anchor, while the opt-in
     # request hook selects new Chunk widths for each fresh HTTP Prefill.
     target_profile = args.out / "independent-profile" / "profile.csv"
@@ -1007,6 +1043,18 @@ def main(argv=None):
         assert env["LLAMA_REGION_RING_PC_MMAP_BUDGET"] == "1"
     else:
         assert env["LLAMA_REGION_RING_LOCKED_SHORT_CHUNKS"] == "1"
+    # Explicitly isolate this opt-in from the original Bank GPG ablation.
+    env.pop("LLAMA_REGION_RING_MONOLITHIC_GPG", None)
+    if args.monolithic_gpg:
+        env["LLAMA_REGION_RING_MONOLITHIC_GPG"] = "1"
+        env["LLAMA_HYBRID_REGION_RING_GPU_WEIGHT_STREAM"] = "0"
+        env["LLAMA_REGION_RING_GPU_BANK_PREFETCH"] = "0"
+        env["LLAMA_REGION_RING_GPU_BANK_SYNC_DEMAND"] = "0"
+        env["LLAMA_REGION_RING_DRAIN_FIRST_CYCLE"] = "1"
+        env["LLAMA_REGION_RING_RESOURCE_AWARE_CHUNK_SCHED"] = "1"
+        env.pop("LLAMA_REGION_RING_GPU_BANK_COUNT", None)
+        # Match ordinary -ngl all: cudaMalloc, not cudaMallocManaged.
+        env.pop("GGML_CUDA_ENABLE_UNIFIED_MEMORY", None)
     if args.no_drain_first:
         env["LLAMA_REGION_RING_DRAIN_FIRST_CYCLE"] = "0"
     if args.no_async_prefetch:
@@ -1093,6 +1141,13 @@ def main(argv=None):
               " layer_placement=IMMUTABLE"
               " runtime_allocators=UNCHANGED",
               flush=True)
+    if args.monolithic_gpg:
+        print("[SERVER_ABLATION] mode=MONOLITHIC_GPG_NATIVE_CUDA"
+              " logical=G36,P21,G7 physical=G36,P21,G7"
+              " gpu_regions=2 gpu_banks=0 weight_stream=0"
+              " ngl=all fit=off driver_paging=UNMODELED"
+              " native_chunk_search=PER_REQUEST_SCORED_AND_APPLIED",
+              flush=True)
     if args.no_multi_cycle:
         print("[SERVER_ABLATION] mode=WO_MULTI_CYCLE_GPG"
               " logical=" + GPG_LOGICAL_LAYOUT +
@@ -1162,6 +1217,14 @@ def main(argv=None):
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
             wait_for_ready(proc, args.port, args.startup_timeout)
+            if args.monolithic_gpg:
+                startup = log_path.read_text(encoding="utf-8", errors="replace")
+                if not re.search(
+                        r"\[REGION_RING_MONOLITHIC_GPG\] event=MODEL_PLACEMENT "
+                        r"layout=G36,P21,G7 gpu_layers=43 phone_layers=21 "
+                        r"canonical=CUDA weight_stream=0 gpu_banks=0 status=READY",
+                        startup):
+                    raise RuntimeError("Native CUDA GPG model placement not confirmed")
             if args.memory_proportional_placement:
                 startup = log_path.read_text(encoding="utf-8",
                                              errors="replace")
@@ -1239,12 +1302,12 @@ def main(argv=None):
                             "FIFO" if args.no_drain_first else
                             "DRAIN_FIRST" if
                             (args.no_async_prefetch or
-                             args.no_multi_cycle or
+                             args.no_multi_cycle or args.monolithic_gpg or
                              args.no_dag_placement or
                              args.memory_proportional_placement or
                              args.fixed_chunk is not None) else None,
                             args.no_async_prefetch, args.no_multi_cycle,
-                            args.fixed_chunk)
+                            args.fixed_chunk, args.monolithic_gpg)
                         if reference_chunks is not None and any(
                                 decision["plan_" + name] != ref["plan_" + name]
                                 for name in ("xc", "xg", "xp")):
@@ -1266,6 +1329,7 @@ def main(argv=None):
                             if args.no_dag_placement else
                             f"FIXED_{args.fixed_chunk}_NO_REQUEST_SEARCH"
                             if args.fixed_chunk is not None else
+                            "MONOLITHIC_GPG_NATIVE_CUDA" if args.monolithic_gpg else
                             "GPG_PER_REQUEST_NATIVE" if args.no_multi_cycle
                             else "REFERENCE_CHUNK_REPLAY" if reference_chunks is not None
                             else "PER_REQUEST_LOCKED" if args.per_request_chunks
@@ -1288,6 +1352,11 @@ def main(argv=None):
                             "scheduler_mode": "DRAIN_FIRST",
                             "prefetch_mode": "ASYNC_DOUBLE_BANK"}
                            if args.fixed_chunk is not None else {}),
+                        **({"logical_layout": GPG_LOGICAL_LAYOUT,
+                            "scheduler_mode": "DRAIN_FIRST",
+                            "prefetch_mode": "NATIVE_CUDA_NO_BANKS",
+                            "gpu_banks": 0}
+                           if args.monolithic_gpg else {}),
                         **({"logical_layout": GPG_LOGICAL_LAYOUT,
                             "scheduler_mode": "DRAIN_FIRST",
                             "prefetch_mode": "ASYNC_DOUBLE_BANK"}
