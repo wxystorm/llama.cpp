@@ -30,6 +30,7 @@
 #include "htp-ops.h"
 #include "htp_iface.h"
 #include "worker-pool.h"
+#include "matmul-ops.h"
 
 AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
     struct htp_context * ctx;
@@ -1234,6 +1235,9 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
         int      op_status = HTP_STATUS_OK;
         struct htp_k14_rsp_probe k14_probe = {0};
         uint32_t op_wakeup = n_ops / 2; // half-way throgh the batch
+        const bool ksplit_diag = req.pad == HTP_KSPLIT_DIAG_MAGIC;
+        bool ksplit_seen = false;
+        uint32_t ksplit_weight_stride = 0;
 
         hmx_queue_wakeup(ctx->hmx_queue);
 
@@ -1245,6 +1249,18 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
                 dspqueue_write_early_wakeup_noblock(queue, 0, 0);
             }
 
+            if (ksplit_diag &&
+                (ops[i].opcode == HTP_OP_MUL_MAT || ops[i].opcode == HTP_OP_MUL_MAT_ADD)) {
+                struct htp_mm_kernel_params mm;
+                memcpy(&mm, ops[i].kernel_params, sizeof(mm));
+                if (mm.kernel_type == HTP_MM_KERNEL_HMX_2D && mm.n_hmx &&
+                    (mm.n_prefetch == HTP_MM_KSPLIT_FP32 || mm.n_prefetch == HTP_MM_KSPLIT_FP16)) {
+                    ksplit_seen = true;
+                    if (ops[i].src[0] < n_tens) {
+                        ksplit_weight_stride = tens[ops[i].src[0]].nb[1];
+                    }
+                }
+            }
             profile_start(ctx->profiler, &prof);
 
             op_status = proc_op_req(octx, tens, i, &ops[i], &k14_probe, &sync_stats);
@@ -1288,7 +1304,14 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
             memset(rsp.n_traces, 0, sizeof(rsp.n_traces));
         }
 
-        if (ctx->profiler == HTP_PROF_DISABLED && k14_probe.present) {
+        if (ksplit_diag) {
+            const uint32_t magic = HTP_KSPLIT_DIAG_MAGIC;
+            memcpy(rsp.pad, &magic, sizeof(magic));
+            memcpy(rsp.pad + sizeof(magic), &ksplit_weight_stride, sizeof(ksplit_weight_stride));
+            if (!ksplit_seen && rsp.status == HTP_STATUS_OK) {
+                rsp.status = HTP_STATUS_KSPLIT_NO_OP;
+            }
+        } else if (ctx->profiler == HTP_PROF_DISABLED && k14_probe.present) {
             const uint32_t magic = 0x4b313444u; // ASCII 'K14D'
             memcpy(rsp.pad, &magic, sizeof(magic));
             memcpy(rsp.pad + sizeof(magic), &k14_probe.seq, sizeof(k14_probe.seq));
