@@ -462,6 +462,33 @@ static inline void htp_mm_hmx_vtcm_layout_build(
     L->total_bytes = off;
 }
 
+// Experimental K-split accumulation modes for the non-batched HMX 2D
+// path. Keep the wire struct unchanged: n_prefetch carries the mode,
+// src1_row_size carries kc*sizeof(float), vtcm_src2_size carries the
+// persistent accumulator size. All three are otherwise unused by this path.
+enum htp_mm_ksplit_mode {
+    HTP_MM_KSPLIT_FP32 = 1,
+    HTP_MM_KSPLIT_FP16 = 2,
+};
+
+static inline size_t htp_mm_ksplit_acc_bytes(int mode, size_t m, size_t region_n) {
+    return hex_align_up(m * region_n * (mode == HTP_MM_KSPLIT_FP32 ? sizeof(float) : sizeof(__fp16)),
+                        HTP_MM_HMX_TILE_SIZE);
+}
+
+static inline size_t htp_mm_ksplit_vtcm_size(int mode, int wtype, int kc,
+                                            size_t m, size_t nc, size_t region_n,
+                                            int act_threads, int aligned_tile_size) {
+    struct htp_mm_hmx_vtcm_layout L;
+    htp_mm_hmx_vtcm_layout_build(&L, HTP_MM_KERNEL_HMX_2D, wtype, kc, m, nc, 1,
+                                 false, true, act_threads, aligned_tile_size);
+    // The persistent prefix is never aliased by activation prep / weights.
+    // Keep the existing ping-pong scratch layout (including spare FP16
+    // output buffers in mode C) to simplify controlled comparisons.
+    return htp_mm_ksplit_acc_bytes(mode, m, region_n) +
+           (mode == HTP_MM_KSPLIT_FP16 ? HTP_MM_HMX_TILE_SIZE : 0) + L.total_bytes;
+}
+
 static inline void htp_mm_hvx_vtcm_layout_build(
     struct htp_mm_hvx_vtcm_layout * L,
     int kernel_type,
