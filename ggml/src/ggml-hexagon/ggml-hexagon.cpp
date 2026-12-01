@@ -3309,6 +3309,51 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         }
     }
 
+    // Opt-in native K-split for the isolated 32B FFN-down shape only.
+    // Explicit configuration, no fallback to the old path on an invalid tile.
+    const char * ksplit = std::getenv("GGML_HEXAGON_FFN_DOWN_KSPLIT");
+    if (ksplit && *ksplit && !is_matmul_id && !is_batched_val && pipeline_requested &&
+            ne00_padded == 25600 && ne01_padded == 5120 && ne11 == 192 &&
+            src0->ne[0] == 25600 && src0->ne[1] == 5120 &&
+            src1->type == GGML_TYPE_F32 &&
+            (wtype == GGML_TYPE_Q4_K || wtype == GGML_TYPE_Q6_K) &&
+            std::strstr(src0->name, ".ffn_down.weight") != nullptr) {
+        char mode_char = 0;
+        int kc = 0, nc = 0, at = 0, region_n = 0, consumed = 0;
+        if (std::sscanf(ksplit, "%c,%d,%d,%d,%d%n", &mode_char, &kc, &nc, &at, &region_n, &consumed) != 5 ||
+                ksplit[consumed] != '\0' || (mode_char != 'B' && mode_char != 'C') ||
+                kc <= 0 || kc >= ne00_padded || kc % QK_K || ne00_padded % kc ||
+                region_n <= 0 || region_n > ne01_padded || region_n % 32 || ne01_padded % region_n ||
+                nc <= 0 || nc > region_n || nc % 32 ||
+                at < 1 || at > n_threads) {
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,act_threads,region_n)\n", ksplit);
+        }
+        const int mode = mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
+        const size_t exact = htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n,
+                                                    at, aligned_tile_size);
+        if (exact > vtcm_budget) {
+            GGML_ABORT("FFN-down K-split exceeds VTCM: exact=%zu budget=%zu\n", exact, vtcm_budget);
+        }
+        kparams->kernel_type = HTP_MM_KERNEL_HMX_2D;
+        kparams->n_hmx = 1;
+        kparams->pipeline = 1;
+        kparams->m_chunk = ne11;
+        kparams->n_chunk = nc;
+        kparams->n_threads = n_threads;
+        kparams->n_act_threads = at;
+        kparams->tile_size = htp_mm_get_weight_tile_size(wtype);
+        kparams->aligned_tile_size = aligned_tile_size;
+        kparams->n_prefetch = mode;
+        kparams->src1_row_size = kc * sizeof(float);
+        kparams->vtcm_src2_size = htp_mm_ksplit_acc_bytes(mode, ne11, region_n);
+        kparams->vtcm_size = exact;
+        GGML_LOG_INFO("[HEX_FFN_DOWN_KSPLIT] backend=%s mode=%c type=%s K=%d M=%d N=%d kc=%d nc=%d region_n=%d"
+                      " act_threads=%d pipeline=1 acc_bytes=%d exact_bytes=%zu budget_bytes=%zu status=PASS\n",
+                      sess->name.c_str(), mode_char, ggml_type_name(src0->type), ne00_padded, ne11, ne01_padded,
+                      kc, nc, region_n, at, kparams->vtcm_src2_size, exact, vtcm_budget);
+        return true;
+    }
+
     // Opt-in, shape-limited diagnostic for the isolated Qwen3-32B FFN-down
     // benchmark. Use the real layout (A + max(B,C)), never the conservative
     // additive search estimate. Do not change the production search path.
