@@ -2458,22 +2458,49 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
         (wtype != HTP_TYPE_Q4_K && wtype != HTP_TYPE_Q6_K) ||
         p->tile_size != p->aligned_tile_size || p->tile_size != htp_mm_get_weight_tile_size(wtype) ||
         act_stride < k || act_stride % 32 || dst_stride < n || dst_stride % 32 ||
-        weight_stride != (int)htp_mm_get_tiled_row_stride(wtype, k) ||
         !hex_is_aligned(dst, VLEN) || !hex_is_aligned(activation, VLEN) ||
-        !p->pipeline || p->vtcm_src2_size <= 0 || p->vtcm_src2_size % (m*acc_elem)) return -1;
+        !p->pipeline || p->vtcm_src2_size <= 0 || p->vtcm_src2_size % (m*acc_elem)) {
+        FARF(ERROR, "native K-split invalid params: mode=%d M=%d K=%d N=%d mc=%d kc=%d nc=%d type=%d threads=%d act_threads=%d tile=%d aligned_tile=%d act_stride=%d dst_stride=%d pipeline=%d acc=%d",
+             mode, m, k, n, p->m_chunk, kc, nc, wtype, n_threads, act_threads,
+             p->tile_size, p->aligned_tile_size, act_stride, dst_stride, p->pipeline, p->vtcm_src2_size);
+        return -1;
+    }
+    // Q4_K/Q6_K HMX repack is [N/32][K/32][tile bytes].
+    // The host transmits a logical per-output-row stride (one 32nd of
+    // the stride between N tiles), not the legacy HVX tiled row stride
+    // computed with QK_Q4_0_TILED=256. Do not use that helper here.
+    const size_t expected_weight_stride = (size_t)(k / 32) * p->tile_size / 32;
+    if (weight_stride != (int)expected_weight_stride) {
+        FARF(ERROR, "native K-split weight stride mismatch: got=%d expected=%zu type=%d K=%d tile=%d",
+             weight_stride, expected_weight_stride, wtype, k, p->tile_size);
+        return -1;
+    }
     const int region_n = p->vtcm_src2_size / (m*acc_elem);
-    if (region_n < nc || region_n > n || region_n % 32 || n % region_n) return -1;
+    if (region_n < nc || region_n > n || region_n % 32 || n % region_n) {
+        FARF(ERROR, "native K-split invalid region: region_n=%d nc=%d N=%d acc=%d",
+             region_n, nc, n, p->vtcm_src2_size);
+        return -1;
+    }
     // The batch dispatcher may already have queued HMX WAKEUP/SUSPEND
     // signals. hmx_queue_pop skips these exactly as in the original path;
     // do not mistake pending signals for outstanding matmul jobs.
-    if (!dma_queue_empty(ctx->dma[0])) return -1;
+    if (!dma_queue_empty(ctx->dma[0])) {
+        FARF(ERROR, "native K-split DMA queue not empty at entry");
+        return -1;
+    }
 #if __HVX_ARCH__ < 75
-    if ((uint32_t)(2*(nc/32)) >= dma_queue_capacity(ctx->dma[0])) return -1;
+    if ((uint32_t)(2*(nc/32)) >= dma_queue_capacity(ctx->dma[0])) {
+        FARF(ERROR, "native K-split DMA queue too small");
+        return -1;
+    }
 #endif
     const size_t acc_bytes = htp_mm_ksplit_acc_bytes(mode, m, region_n);
     const size_t total = htp_mm_ksplit_vtcm_size(mode, wtype, kc, m, nc, region_n,
                                                 act_threads, p->aligned_tile_size);
-    if (total != (size_t)p->vtcm_size || total > ctx->vtcm_size) return -1;
+    if (total != (size_t)p->vtcm_size || total > ctx->vtcm_size) {
+        FARF(ERROR, "native K-split VTCM mismatch: dsp=%zu host=%d budget=%zu", total, p->vtcm_size, ctx->vtcm_size);
+        return -1;
+    }
 
     uint8_t *accum = (uint8_t *)ctx->vtcm_base;
     uint8_t *base = accum + acc_bytes;
@@ -2501,7 +2528,7 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
     const int kt = kc/32;
     const struct fastdiv_values kt_div = init_fastdiv_values(kt);
-    const size_t row_stride = htp_mm_get_tiled_row_stride(wtype, kc);
+    const size_t row_stride = (size_t)(kc / 32) * p->tile_size / 32;
     worker_callback_t dequant = wtype == HTP_TYPE_Q6_K ? dequantize_tiled_worker_loop_q6_k :
                                                             dequantize_tiled_worker_loop_q4_1;
     ksplit_hmx_job_t jobs[2];
