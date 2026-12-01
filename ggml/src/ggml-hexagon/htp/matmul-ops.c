@@ -2323,6 +2323,266 @@ static inline void hmx_matmul_job_init(hmx_matmul_job_t * job,
     job->n_dot_tiles = n_dot_tiles;
 }
 
+// --- Native K-split experimental epilogues ---
+// The accumulator is chunk-major: for an N chunk starting at column c,
+// its M*nc elements begin at accumulator + M*c, with the same tile order
+// as core_dot_chunk_fp16. FP32 mode stores two unpacked vectors per FP16
+// row-pair, in tile-major order; it never aliases the temporary HMX output.
+typedef struct {
+    const __fp16 *partial;
+    float *accum;
+    float *dst;
+    const float *residual;
+    int ntiles, nct, dst_stride, residual_stride;
+    bool first, last;
+    struct htp_thread_trace *traces;
+} ksplit_fp32_epilogue_t;
+
+static void ksplit_fp32_epilogue_worker(unsigned int n, unsigned int i, void *data) {
+    ksplit_fp32_epilogue_t *s = data;
+    struct htp_thread_trace *tr = s->traces ? &s->traces[i] : NULL;
+    const HVX_Vector one = hvx_vec_splat_f16(1.0);
+    const int tiles_per_task = hmx_ceil_div(s->ntiles, n);
+    const int begin = i * tiles_per_task;
+    const int end = hex_smin(s->ntiles, begin + tiles_per_task);
+    if (begin >= end) return;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
+    for (int ti = begin; ti < end; ++ti) {
+        const HVX_Vector *part = (const HVX_Vector *)(s->partial + (size_t)ti * 1024);
+        HVX_Vector *acc = (HVX_Vector *)(s->accum + (size_t)ti * 1024);
+        const int tile_row = ti / s->nct;
+        const int tile_col = ti % s->nct;
+        for (int p = 0; p < 16; ++p) {
+            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(part[p], one);
+            HVX_Vector lo = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+            HVX_Vector hi = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+            if (!s->first) {
+                lo = hvx_vec_add_f32_f32(acc[2*p], lo);
+                hi = hvx_vec_add_f32_f32(acc[2*p+1], hi);
+            }
+            if (s->last) {
+                // Final pass only: unpack into DDR row-major output and add
+                // the original FP32 residual exactly once.
+                const int r = tile_row*32 + 2*p;
+                const int c = tile_col*32;
+                if (s->residual) {
+                    lo = hvx_vec_add_f32_f32(lo, hvx_vmemu(s->residual + (size_t)r*s->residual_stride + c));
+                    hi = hvx_vec_add_f32_f32(hi, hvx_vmemu(s->residual + (size_t)(r+1)*s->residual_stride + c));
+                }
+                *(HVX_Vector *)(s->dst + (size_t)r*s->dst_stride + c) = lo;
+                *(HVX_Vector *)(s->dst + (size_t)(r+1)*s->dst_stride + c) = hi;
+            } else {
+                acc[2*p] = lo;
+                acc[2*p+1] = hi;
+            }
+        }
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
+}
+
+static void ksplit_fp32_epilogue(struct htp_context *ctx, const __fp16 *partial,
+                                float *accum, float *dst, const float *residual,
+                                int m, int nc, int dst_stride, int residual_stride,
+                                bool first, bool last, int n_threads) {
+    ksplit_fp32_epilogue_t s = {
+        .partial = partial, .accum = accum, .dst = dst, .residual = residual,
+        .ntiles = (m/32)*(nc/32), .nct = nc/32, .dst_stride = dst_stride,
+        .residual_stride = residual_stride, .first = first, .last = last,
+        .traces = ctx->trace,
+    };
+    const int tasks = hex_smin(s.ntiles, n_threads);
+    if (tasks <= 1) {
+        ksplit_fp32_epilogue_worker(1, 0, &s);
+    } else {
+        worker_pool_run_func(ctx->worker_pool, ksplit_fp32_epilogue_worker, &s, tasks);
+    }
+}
+
+typedef struct {
+    hmx_matmul_job_t mm;
+    const __fp16 *eye;
+    bool first;
+} ksplit_hmx_job_t;
+
+static void ksplit_hmx_worker(void *data) {
+    ksplit_hmx_job_t *j = data;
+    core_mma_chunk_fp16(j->mm.output, j->mm.activation, j->mm.weight,
+                        j->mm.scales, j->eye, j->mm.n_row_tiles,
+                        j->mm.n_col_tiles, j->mm.n_dot_tiles, j->first);
+}
+
+// Existing repack is [N/32][K/32][tile]. Gather just one K segment per
+// N tile group directly from the original packed weight; no model repack.
+// v75+ 24-bit DMA descriptors support the large row widths/strides here.
+// On older DSPs submit one contiguous DMA descriptor per N tile group.
+static bool ksplit_push_weight(dma_queue *q, uint8_t *raw, const uint8_t *weight,
+                               int n_start, int nc, int k_start, int kc, int k, int tile_size) {
+    const size_t src_stride = (size_t)(k/32)*tile_size;
+    const size_t row_bytes = (size_t)(kc/32)*tile_size;
+    const uint8_t *src = weight + (size_t)(n_start/32)*src_stride + (size_t)(k_start/32)*tile_size;
+#if __HVX_ARCH__ >= 75
+    return dma_queue_push(q, dma_make_ptr(raw, src), row_bytes, src_stride, row_bytes, nc/32);
+#else
+    if (dma_queue_depth(q) + nc/32 >= dma_queue_capacity(q)) return false;
+    for (int ct = 0; ct < nc/32; ++ct) {
+        if (!dma_queue_push(q, dma_make_ptr(raw + ct*row_bytes, src + ct*src_stride),
+                             tile_size, tile_size, tile_size, kc/32)) return false;
+    }
+    return true;
+#endif
+}
+
+static void ksplit_pop_weight(dma_queue *q, int nc) {
+#if __HVX_ARCH__ >= 75
+    (void)nc;
+    dma_queue_pop(q);
+#else
+    for (int ct = 0; ct < nc/32; ++ct) dma_queue_pop(q);
+#endif
+}
+
+static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *residual,
+                             const float *activation, const uint8_t *weight,
+                             int m, int k, int n, int act_stride, int weight_stride, int dst_stride,
+                             uint32_t residual_stride, int wtype, int n_threads,
+                             const struct htp_mm_kernel_params *p) {
+    const int mode = p->n_prefetch;
+    const int kc = p->src1_row_size / sizeof(float);
+    const int nc = p->n_chunk;
+    const int act_threads = p->n_act_threads;
+    const int acc_elem = mode == HTP_MM_KSPLIT_FP32 ? sizeof(float) : sizeof(__fp16);
+    if ((mode != HTP_MM_KSPLIT_FP32 && mode != HTP_MM_KSPLIT_FP16) ||
+        m != 192 || k != 25600 || n != 5120 || p->m_chunk != m ||
+        kc <= 0 || kc >= k || k % kc || kc % 256 || nc <= 0 || nc % 32 ||
+        act_threads <= 0 || act_threads > n_threads ||
+        (wtype != HTP_TYPE_Q4_K && wtype != HTP_TYPE_Q6_K) ||
+        p->tile_size != p->aligned_tile_size || p->tile_size != htp_mm_get_weight_tile_size(wtype) ||
+        act_stride < k || act_stride % 32 || dst_stride < n || dst_stride % 32 ||
+        weight_stride != (int)htp_mm_get_tiled_row_stride(wtype, k) ||
+        !hex_is_aligned(dst, VLEN) || !hex_is_aligned(activation, VLEN) ||
+        !p->pipeline || p->vtcm_src2_size <= 0 || p->vtcm_src2_size % (m*acc_elem)) return -1;
+    const int region_n = p->vtcm_src2_size / (m*acc_elem);
+    if (region_n < nc || region_n > n || region_n % 32 || n % region_n) return -1;
+    if (!dma_queue_empty(ctx->dma[0]) || !hmx_queue_empty(ctx->hmx_queue)) return -1;
+#if __HVX_ARCH__ < 75
+    if ((uint32_t)(2*(nc/32)) >= dma_queue_capacity(ctx->dma[0])) return -1;
+#endif
+    const size_t acc_bytes = htp_mm_ksplit_acc_bytes(mode, m, region_n);
+    const size_t total = htp_mm_ksplit_vtcm_size(mode, wtype, kc, m, nc, region_n,
+                                                act_threads, p->aligned_tile_size);
+    if (total != (size_t)p->vtcm_size || total > ctx->vtcm_size) return -1;
+
+    uint8_t *accum = (uint8_t *)ctx->vtcm_base;
+    uint8_t *base = accum + acc_bytes;
+    __fp16 *eye = NULL;
+    if (mode == HTP_MM_KSPLIT_FP16) {
+        // HMX weight tile layout: pair of K rows interleaved per column.
+        // Identity is symmetric; use the same row-pair packing as activation.
+        eye = (__fp16 *)base;
+        memset(eye, 0, HTP_MM_HMX_TILE_SIZE);
+        for (int r = 0; r < 32; ++r) {
+            eye[(r/2)*64 + 2*r + r%2] = (__fp16)1.0;
+        }
+        base += HTP_MM_HMX_TILE_SIZE;
+    }
+
+    struct htp_mm_hmx_vtcm_layout L;
+    htp_mm_hmx_vtcm_layout_build(&L, HTP_MM_KERNEL_HMX_2D, wtype, kc, m, nc, 1,
+                                 false, true, act_threads, p->aligned_tile_size);
+    uint8_t *raw[2] = {base + L.off_weight[0], base + L.off_weight[1]};
+    __fp16 *deq[2] = {(__fp16 *)(base + L.off_scratch[0]), (__fp16 *)(base + L.off_scratch[1])};
+    __fp16 *part[2] = {(__fp16 *)(base + L.off_dst[0]), (__fp16 *)(base + L.off_dst[1])};
+    __fp16 *act = (__fp16 *)(base + L.off_act);
+    float *act_scratch = (float *)(base + L.off_act_f32);
+    __fp16 *scales = (__fp16 *)(base + L.off_scales);
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    const int kt = kc/32;
+    const struct fastdiv_values kt_div = init_fastdiv_values(kt);
+    const size_t row_stride = htp_mm_get_tiled_row_stride(wtype, kc);
+    worker_callback_t dequant = wtype == HTP_TYPE_Q6_K ? dequantize_tiled_worker_loop_q6_k :
+                                                            dequantize_tiled_worker_loop_q4_1;
+    ksplit_hmx_job_t jobs[2];
+    const int nj = hmx_ceil_div(region_n, nc);
+
+    // N-region outer, K segment middle, N chunk inner. All M tokens are
+    // resident for each K segment. Every quantized weight tile is dequantized
+    // exactly once, regardless of region size. Regioning trades extra
+    // activation preparation for larger N chunks.
+    for (int region = 0; region < n; region += region_n) {
+        for (int ks = 0; ks < k; ks += kc) {
+            const bool first = ks == 0;
+            const bool last = ks + kc == k;
+            transfer_activation_chunk_threaded(ctx, act, activation + ks, m, kc, act_stride,
+                                                act_threads, kc, act_scratch, L.act_f32_bytes);
+
+            // Two outstanding weight DMA descriptors, as in baseline.
+            if (!ksplit_push_weight(ctx->dma[0], raw[0], weight, region,
+                                     hex_smin(nc, region_n), ks, kc, k, p->tile_size)) goto fail;
+            if (nj > 1 && !ksplit_push_weight(ctx->dma[0], raw[1], weight, region + nc,
+                                     hex_smin(nc, region_n-nc), ks, kc, k, p->tile_size)) goto fail;
+
+            for (int i = 0; i < nj; ++i) {
+                const int slot = i%2;
+                const int col = i*nc;
+                const int cols = hex_smin(nc, region_n-col);
+                ksplit_pop_weight(ctx->dma[0], cols);
+                dequantize_tiled_weight_chunk_to_fp16_tiles(ctx, deq[slot], raw[slot],
+                    cols, kc, row_stride, wtype, kt, kt_div, dequant, n_threads);
+                if (i+2 < nj) {
+                    const int next = (i+2)*nc;
+                    if (!ksplit_push_weight(ctx->dma[0], raw[slot], weight, region+next,
+                            hex_smin(nc, region_n-next), ks, kc, k, p->tile_size)) goto fail;
+                }
+                __fp16 *out = mode == HTP_MM_KSPLIT_FP16
+                    ? (__fp16 *)accum + (size_t)m*col : part[slot];
+                hmx_matmul_job_init(&jobs[slot].mm, out, act, deq[slot], scales, m/32, cols/32, kt);
+                jobs[slot].eye = eye;
+                jobs[slot].first = first;
+                if (mode == HTP_MM_KSPLIT_FP16) {
+                    if (!hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(ksplit_hmx_worker, &jobs[slot]))) goto fail;
+                } else {
+                    if (!hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(hmx_matmul_worker_fn, &jobs[slot].mm))) goto fail;
+                }
+                // Complete the preceding job while current HMX work runs.
+                // Its dequant/job/partial buffers are safe to reuse next.
+                if (i == 0) continue;
+                hmx_queue_pop(ctx->hmx_queue);
+                const int prev_col = (i-1)*nc;
+                const int prev_cols = hex_smin(nc, region_n-prev_col);
+                float *odst = dst + region + prev_col;
+                const float *res = residual ? residual + region + prev_col : NULL;
+                if (mode == HTP_MM_KSPLIT_FP32) {
+                    ksplit_fp32_epilogue(ctx, part[1-slot], (float *)accum + (size_t)m*prev_col,
+                        odst, res, m, prev_cols, dst_stride, residual_stride, first, last, n_threads);
+                } else if (last) {
+                    transfer_output_chunk_threaded(ctx, odst, res, (__fp16 *)accum + (size_t)m*prev_col,
+                        m, prev_cols, dst_stride, residual_stride, prev_cols, n_threads);
+                }
+            }
+            hmx_queue_pop(ctx->hmx_queue);
+            const int col = (nj-1)*nc;
+            const int cols = hex_smin(nc, region_n-col);
+            float *odst = dst + region + col;
+            const float *res = residual ? residual + region + col : NULL;
+            if (mode == HTP_MM_KSPLIT_FP32) {
+                ksplit_fp32_epilogue(ctx, part[(nj-1)%2], (float *)accum + (size_t)m*col,
+                    odst, res, m, cols, dst_stride, residual_stride, first, last, n_threads);
+            } else if (last) {
+                transfer_output_chunk_threaded(ctx, odst, res, (__fp16 *)accum + (size_t)m*col,
+                    m, cols, dst_stride, residual_stride, cols, n_threads);
+            }
+            // All queued work is complete before activation scratch is reused.
+        }
+    }
+    return 0;
+fail:
+    // Never return while stack-backed jobs or VTCM destinations are live.
+    while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
+    while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
+    FARF(ERROR, "native FFN-down K-split queue failure");
+    return -1;
+}
+
 static int hmx_mm_2d_f32(struct htp_context *ctx,
                                   float *restrict dst,
                                   const float *restrict src2,
@@ -3021,7 +3281,17 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
     int ret = -1;
     const int n_threads = MIN(kparams->n_threads, (int) octx->n_threads);
-    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_F16_BATCHED) {
+    if (kparams->kernel_type == HTP_MM_KERNEL_HMX_2D &&
+            (kparams->n_prefetch == HTP_MM_KSPLIT_FP32 || kparams->n_prefetch == HTP_MM_KSPLIT_FP16)) {
+        if (src2 && (ne20 != ne01 || (ne21 != 1 && ne21 != ne11) || ne22 != 1 || ne23 != 1)) {
+            FARF(ERROR, "native K-split unsupported residual shape");
+            return HTP_STATUS_INTERNAL_ERR;
+        }
+        ret = hmx_mm_ksplit_f32(octx->ctx, (float *)dst->data, src2_ptr,
+            (const float *)src1->data, (const uint8_t *)src0->data, m_total, k, n,
+            act_stride, (int)src0->nb[1], (int)(dst->nb[1]/sizeof(float)),
+            src2_stride, src0->type, n_threads, kparams);
+    } else if (kparams->kernel_type == HTP_MM_KERNEL_HMX_F16_BATCHED) {
         hmx_mm_f16_f32_batched_params_t batch_params = {
             .dst             = (float *) dst->data,
             .src2            = src2_ptr,
