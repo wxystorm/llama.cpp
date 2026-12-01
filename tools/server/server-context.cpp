@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cinttypes>
 #include <exception>
 #include <memory>
@@ -2137,6 +2138,18 @@ private:
         }
 
         res->generation_params = slot.task->params; // copy the parameters
+
+        // Diagnostic Region Ring traces are buffered by llama_context and
+        // flushed by llama_perf_context_print(), not slot.print_timings().
+        // Flush after slot timings are captured, before publishing completion,
+        // so resident-server diagnostics do not lose the buffered records.
+        // Normal (non-traced) requests retain the original path.
+        const char * task_trace = std::getenv("LLAMA_REGION_RING_TASK_TRACE");
+        const char * metrics_file = std::getenv("LLAMA_REGION_RING_METRICS_FILE");
+        if (task_trace != nullptr && task_trace[0] == '1' && task_trace[1] == '\0' &&
+                metrics_file != nullptr && *metrics_file != '\0') {
+            llama_perf_context_print(ctx_tgt);
+        }
 
         queue_results.send(std::move(res));
     }
