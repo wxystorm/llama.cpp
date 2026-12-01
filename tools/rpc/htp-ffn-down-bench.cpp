@@ -1,5 +1,7 @@
-// Isolated Qwen3-32B FFN-down + residual HTP diagnostic.
-// Usage: htp-ffn-down-bench q4_k|q6_k [tokens=192] [repeats=10]
+// Isolated Qwen3-32B projection HTP diagnostic (default: FFN-down + residual).
+// Usage: htp-ffn-down-bench q4_k|q6_k [tokens=192] [repeats=10] [role=ffn_down]
+// Roles match the real Qwen3-32B projection shapes; preserve fused residual
+// ADD for attn_output and ffn_down. No change to production kernels.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -26,17 +28,43 @@ static float random_value(uint32_t & state, float scale) {
     return (float(state >> 8) / 16777216.0f * 2.0f - 1.0f) * scale;
 }
 
+struct projection_case {
+    const char * role;
+    int64_t k;
+    int64_t n;
+    bool residual;
+};
+
+static constexpr projection_case projections[] = {
+    {"attn_q",       5120,  8192, false},
+    {"attn_k",       5120,  1024, false},
+    {"attn_v",       5120,  1024, false},
+    {"attn_output",  8192,  5120, true},
+    {"ffn_gate",     5120, 25600, false},
+    {"ffn_up",       5120, 25600, false},
+    {"ffn_down",    25600,  5120, true},
+};
+
 int main(int argc, char ** argv) {
     try {
-        if (argc < 2 || argc > 4 ||
+        if (argc < 2 || argc > 5 ||
                 (std::strcmp(argv[1], "q4_k") && std::strcmp(argv[1], "q6_k"))) {
-            std::fprintf(stderr, "usage: %s q4_k|q6_k [tokens=192] [repeats=10]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s q4_k|q6_k [tokens=192] [repeats=10] [attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down]\n", argv[0]);
             return 2;
         }
         const ggml_type type = std::strcmp(argv[1], "q4_k") == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K;
         const int64_t m = argc > 2 ? std::stoll(argv[2]) : 192;
         const int repeats = argc > 3 ? std::stoi(argv[3]) : 10;
-        constexpr int64_t k = 25600, n = 5120;
+        const char * role = argc > 4 ? argv[4] : "ffn_down";
+        const projection_case * p = nullptr;
+        for (const auto & candidate : projections) {
+            if (std::strcmp(candidate.role, role) == 0) { p = &candidate; break; }
+        }
+        check(p != nullptr, "unknown projection role");
+        const int64_t k = p->k, n = p->n;
+        const bool add_residual = p->residual;
+        std::fprintf(stderr, "[HTP_PROJ_BENCH] role=%s type=%s M=%lld K=%lld N=%lld residual=%d\n",
+                     role, argv[1], (long long)m, (long long)k, (long long)n, int(add_residual));
         check(m >= 1 && m <= 512 && repeats >= 1 && repeats <= 100, "invalid tokens/repeats");
 
         ggml_backend_load_all();
@@ -59,14 +87,16 @@ int main(int argc, char ** argv) {
         check(bool(wc) && bool(ctx), "metadata allocation failed");
         auto * w = ggml_new_tensor_2d(wc.get(), type, k, n);
         auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, m);
-        auto * r = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, m);
+        auto * r = add_residual ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, m) : nullptr;
         auto * mm = ggml_mul_mat(ctx.get(), w, x);
-        auto * y = ggml_add(ctx.get(), mm, r);
-        ggml_set_name(w, "blk.0.ffn_down.weight");
-        ggml_set_name(x, "ffn_swiglu-0");
-        ggml_set_name(r, "ffn_inp-0");
-        ggml_set_name(mm, "ffn_down-0");
-        ggml_set_name(y, "l_out-0");
+        auto * y = add_residual ? ggml_add(ctx.get(), mm, r) : mm;
+        ggml_set_name(w, (std::string("blk.0.") + role + ".weight").c_str());
+        ggml_set_name(x, std::strcmp(role, "ffn_down") == 0 ? "ffn_swiglu-0" : "projection_input-0");
+        ggml_set_name(mm, (std::string(role) + "-0").c_str());
+        if (add_residual) {
+            ggml_set_name(r, "ffn_inp-0");
+            ggml_set_name(y, "l_out-0");
+        }
 
         using buf_ptr = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
         buf_ptr wb(ggml_backend_alloc_ctx_tensors_from_buft(wc.get(), types[0]), ggml_backend_buffer_free);
@@ -74,7 +104,7 @@ int main(int argc, char ** argv) {
         ggml_backend_buffer_set_usage(wb.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         buf_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()), ggml_backend_buffer_free);
         check(bool(buf), "activation allocation failed");
-        check(ggml_backend_supports_op(backend.get(), mm) && ggml_backend_supports_op(backend.get(), y), "unsupported op");
+        check(ggml_backend_supports_op(backend.get(), mm) && (!add_residual || ggml_backend_supports_op(backend.get(), y)), "unsupported op");
 
         // Identical deterministic FP32 inputs across Q4_K and Q6_K.
         // Quantize one logical row at a time to avoid a 500 MiB float weight copy.
@@ -83,7 +113,7 @@ int main(int argc, char ** argv) {
         uint32_t state = 0x31415926u;
         const size_t row_bytes = ggml_row_size(type, k);
         std::vector<uint8_t> qw(ggml_nbytes(w));
-        std::vector<float> row(k), act(k*m), residual(n*m), out(n*m);
+        std::vector<float> row(k), act(k*m), residual(add_residual ? n*m : 0), out(n*m);
         for (int64_t i = 0; i < n; ++i) {
             for (float & v : row) { v = random_value(state, 0.03f); }
             check(ggml_quantize_chunk(type, row.data(), qw.data()+i*row_bytes, 0, 1, k, nullptr) == row_bytes,
@@ -94,12 +124,12 @@ int main(int argc, char ** argv) {
         // Whole GGUF-layout tensor upload triggers the same HTP repack as the phone runtime.
         ggml_backend_tensor_set(w, qw.data(), 0, qw.size());
         ggml_backend_tensor_set(x, act.data(), 0, act.size()*sizeof(float));
-        ggml_backend_tensor_set(r, residual.data(), 0, residual.size()*sizeof(float));
+        if (add_residual) { ggml_backend_tensor_set(r, residual.data(), 0, residual.size()*sizeof(float)); }
         ggml_backend_synchronize(backend.get());
 
         auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
         ggml_build_forward_expand(graph, y);
-        check(ggml_graph_n_nodes(graph) == 2, "expected MatMul + residual Add graph");
+        check(ggml_graph_n_nodes(graph) == (add_residual ? 2 : 1), "unexpected projection graph node count");
         std::vector<double> times;
         for (int i = -2; i < repeats; ++i) {
             std::fprintf(stderr, "[HTP_FFN_BENCH] phase=BEGIN type=%s iteration=%d warmup=%d\n", argv[1], i, i < 0);
@@ -121,7 +151,7 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < 128; ++i) {
             const int64_t a = (i*73 + 13) % m, b = (i*157 + 19) % n;
             to_float(qw.data()+b*row_bytes, row.data(), k);
-            double ref = residual[a*n+b];
+            double ref = add_residual ? residual[a*n+b] : 0.0;
             for (int64_t j = 0; j < k; ++j) { ref += double(row[j])*act[a*k+j]; }
             const double err = double(out[a*n+b])-ref;
             sse += err*err;
