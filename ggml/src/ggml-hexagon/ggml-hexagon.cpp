@@ -3309,7 +3309,44 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         }
     }
 
-    if (!use_grouped) {
+    // Opt-in, shape-limited diagnostic for the isolated Qwen3-32B FFN-down
+    // benchmark. Use the real layout (A + max(B,C)), never the conservative
+    // additive search estimate. Do not change the production search path.
+    const char * ffn_down_tile = std::getenv("GGML_HEXAGON_FFN_DOWN_TILE");
+    const bool diagnostic_tile =
+        ffn_down_tile != nullptr && *ffn_down_tile != '\0' &&
+        !is_matmul_id && !is_batched_val && pipeline_requested &&
+        ne00_padded == 25600 && ne01_padded == 5120 &&
+        ne11 == 192 && src0->ne[0] == 25600 && src0->ne[1] == 5120 &&
+        (wtype == GGML_TYPE_Q4_K || wtype == GGML_TYPE_Q6_K) &&
+        std::strstr(src0->name, ".ffn_down.weight") != nullptr;
+    if (diagnostic_tile) {
+        int mc = 0, nc = 0, act_threads = 0, consumed = 0;
+        if (std::sscanf(ffn_down_tile, "%d,%d,%d%n", &mc, &nc, &act_threads, &consumed) != 3 ||
+                ffn_down_tile[consumed] != '\0' ||
+                mc <= 0 || mc > ne11_padded || mc % HTP_MM_HMX_TILE_N_ROWS != 0 ||
+                nc <= 0 || nc > ne01_padded || nc % HTP_MM_HMX_TILE_N_COLS != 0 ||
+                act_threads < 1 || act_threads > n_threads) {
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_TILE='%s' (expected mc,nc,act_threads)\n",
+                       ffn_down_tile);
+        }
+        const size_t exact = htp_mm_hmx_get_2d_vtcm_size(
+            wtype, ne00_padded, mc, nc, true, act_threads, aligned_tile_size);
+        if (exact > vtcm_budget) {
+            GGML_ABORT("FFN-down diagnostic tile exceeds VTCM: exact=%zu budget=%zu\n",
+                       exact, vtcm_budget);
+        }
+        pipeline = true;
+        m_chunk = mc;
+        n_chunk = nc;
+        vtcm_size = exact;
+        act_threads_selected = act_threads;
+        GGML_LOG_INFO("[HEX_FFN_DOWN_TILE] backend=%s type=%s K=%d M=%d N=%d"
+                      " mc=%zu nc=%zu act_threads=%d pipeline=1 exact_bytes=%zu budget_bytes=%zu status=PASS\n",
+                      sess->name.c_str(), ggml_type_name(src0->type), ne00_padded,
+                      ne11, ne01_padded, m_chunk, n_chunk, act_threads_selected,
+                      vtcm_size, vtcm_budget);
+    } else if (!use_grouped) {
         // Keep the fast HMX pipeline for normal shapes. A large K dimension
         // can make its doubled weight/dequant buffers exceed the 8 MiB VTCM.
         // Retry with the existing non-pipelined HMX kernel before HVX: unlike
