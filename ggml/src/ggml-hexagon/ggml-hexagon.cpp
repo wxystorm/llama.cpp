@@ -118,6 +118,20 @@ static const char * status_to_str(uint32_t status) {
             return "VTCM-TOO-SMALL";
         case HTP_STATUS_INTERNAL_ERR:
             return "INTERNAL-ERROR";
+        case HTP_STATUS_KSPLIT_SHAPE:     return "KSPLIT-SHAPE";
+        case HTP_STATUS_KSPLIT_TILE:      return "KSPLIT-TILE";
+        case HTP_STATUS_KSPLIT_THREADS:   return "KSPLIT-THREADS";
+        case HTP_STATUS_KSPLIT_TYPE:      return "KSPLIT-TYPE";
+        case HTP_STATUS_KSPLIT_STRIDE:    return "KSPLIT-STRIDE";
+        case HTP_STATUS_KSPLIT_ALIGNMENT: return "KSPLIT-ALIGNMENT";
+        case HTP_STATUS_KSPLIT_REGION:    return "KSPLIT-REGION";
+        case HTP_STATUS_KSPLIT_DMA_ENTRY: return "KSPLIT-DMA-ENTRY";
+        case HTP_STATUS_KSPLIT_DMA_CAP:   return "KSPLIT-DMA-CAPACITY";
+        case HTP_STATUS_KSPLIT_LAYOUT:    return "KSPLIT-LAYOUT";
+        case HTP_STATUS_KSPLIT_BUDGET:    return "KSPLIT-BUDGET";
+        case HTP_STATUS_KSPLIT_QUEUE:     return "KSPLIT-QUEUE";
+        case HTP_STATUS_KSPLIT_RESIDUAL:  return "KSPLIT-RESIDUAL";
+        case HTP_STATUS_KSPLIT_NO_OP:     return "KSPLIT-NO-OP";
         default:
             return "UNKNOWN";
     }
@@ -2106,6 +2120,7 @@ struct ggml_hexagon_opqueue {
     std::queue<unsigned int>    done;           // completed batch ids
     std::vector<opvec>          op_cache;       // per batch op cache
     std::vector<uint64_t>       start_usec;     // per batch start time
+    std::vector<uint8_t>        ksplit_expected; // per-batch native diagnostic acknowledgement
 
     ggml_hexagon_opqueue(ggml_hexagon_session *sess, size_t batch_size, size_t depth) {
         size_t n_bufs    = HTP_OP_MAX_BUFS;
@@ -2127,6 +2142,7 @@ struct ggml_hexagon_opqueue {
 
         op_cache.resize(depth);
         start_usec.resize(depth, 0);
+        ksplit_expected.resize(depth, 0);
 
         // init done queue
         for (unsigned int i = 0; i < depth; i++) { done.push(i); }
@@ -2159,6 +2175,29 @@ struct ggml_hexagon_opqueue {
 
         op_cache[req.id]   = op_batch->ops;
         start_usec[req.id] = ggml_time_us();
+
+        req.pad = 0;
+        for (unsigned i = 0; i < req.n_ops; ++i) {
+            const auto & op = op_batch->h_ops[i];
+            if (op.opcode != HTP_OP_MUL_MAT && op.opcode != HTP_OP_MUL_MAT_ADD) continue;
+            htp_mm_kernel_params mm {};
+            memcpy(&mm, op.kernel_params, sizeof(mm));
+            if (mm.kernel_type != HTP_MM_KERNEL_HMX_2D || !mm.n_hmx ||
+                (mm.n_prefetch != HTP_MM_KSPLIT_FP32 && mm.n_prefetch != HTP_MM_KSPLIT_FP16)) continue;
+            req.pad = HTP_KSPLIT_DIAG_MAGIC;
+            const auto & w = op_batch->h_tens[op.src[0]];
+            const auto & x = op_batch->h_tens[op.src[1]];
+            const auto & y = op_batch->h_tens[op.dst[0]];
+            GGML_LOG_INFO("[HEX_KSPLIT_WIRE] batch=%u mode=%d K=%u M=%u N=%u"
+                          " weight_stride=%u weight_bytes=%u act_stride=%u dst_stride=%u"
+                          " kc=%d nc=%d threads=%d act_threads=%d acc=%d vtcm=%d magic=0x%08x\n",
+                          req.id, mm.n_prefetch, w.ne[0], x.ne[1], w.ne[1],
+                          w.nb[1], w.size, x.nb[1], y.nb[1],
+                          mm.src1_row_size / (int)sizeof(float), mm.n_chunk,
+                          mm.n_threads, mm.n_act_threads, mm.vtcm_src2_size, mm.vtcm_size,
+                          (unsigned) HTP_KSPLIT_DIAG_MAGIC);
+        }
+        ksplit_expected[req.id] = req.pad == HTP_KSPLIT_DIAG_MAGIC;
 
         const size_t b_size = sizeof(htp_buf_desc)  * req.n_bufs;
         const size_t t_size = sizeof(htp_tensor)    * req.n_tensors;
@@ -2217,6 +2256,24 @@ struct ggml_hexagon_opqueue {
         GGML_ASSERT(rsp.id < op_cache.size());
 
         done.push(rsp.id);
+
+        if (ksplit_expected[rsp.id]) {
+            uint32_t magic = 0, weight_stride = 0;
+            memcpy(&magic, rsp.pad, sizeof(magic));
+            memcpy(&weight_stride, rsp.pad + sizeof(magic), sizeof(weight_stride));
+            GGML_LOG_INFO("[HEX_KSPLIT_DSP_ACK] batch=%u magic=0x%08x expected=0x%08x"
+                          " weight_stride=%u status_code=%u status=%s\n",
+                          rsp.id, magic, (unsigned) HTP_KSPLIT_DIAG_MAGIC,
+                          weight_stride, rsp.status, status_to_str(rsp.status));
+            // The ordinary graph path currently only logs RPC failures.
+            // Fail fast here: never benchmark a stale DSP or a zero output.
+            if (magic != HTP_KSPLIT_DIAG_MAGIC) {
+                GGML_ABORT("native K-split DSP acknowledgement missing; check the deployed skel and ADSP_LIBRARY_PATH");
+            }
+            if (rsp.status != HTP_STATUS_OK) {
+                GGML_ABORT("native K-split DSP failure: %s (%u)", status_to_str(rsp.status), rsp.status);
+            }
+        }
 
         // The DSP optionally returns four K14 fingerprints in n_traces[]
         // when profiling is disabled. The magic/sequence are in rsp.pad.
