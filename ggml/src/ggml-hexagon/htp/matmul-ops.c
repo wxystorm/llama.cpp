@@ -2463,7 +2463,10 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
         !p->pipeline || p->vtcm_src2_size <= 0 || p->vtcm_src2_size % (m*acc_elem)) return -1;
     const int region_n = p->vtcm_src2_size / (m*acc_elem);
     if (region_n < nc || region_n > n || region_n % 32 || n % region_n) return -1;
-    if (!dma_queue_empty(ctx->dma[0]) || !hmx_queue_empty(ctx->hmx_queue)) return -1;
+    // The batch dispatcher may already have queued HMX WAKEUP/SUSPEND
+    // signals. hmx_queue_pop skips these exactly as in the original path;
+    // do not mistake pending signals for outstanding matmul jobs.
+    if (!dma_queue_empty(ctx->dma[0])) return -1;
 #if __HVX_ARCH__ < 75
     if ((uint32_t)(2*(nc/32)) >= dma_queue_capacity(ctx->dma[0])) return -1;
 #endif
