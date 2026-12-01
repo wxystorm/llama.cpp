@@ -11,7 +11,28 @@ enum htp_status {
     HTP_STATUS_NO_SUPPORT     = 3,
     HTP_STATUS_INVAL_PARAMS   = 4,
     HTP_STATUS_VTCM_TOO_SMALL = 5,
+
+    // Native K-split diagnostics: return the failing guard through the
+    // existing RPC status word (FARF is not always visible on Android).
+    HTP_STATUS_KSPLIT_SHAPE     = 101,
+    HTP_STATUS_KSPLIT_TILE      = 102,
+    HTP_STATUS_KSPLIT_THREADS   = 103,
+    HTP_STATUS_KSPLIT_TYPE      = 104,
+    HTP_STATUS_KSPLIT_STRIDE    = 105,
+    HTP_STATUS_KSPLIT_ALIGNMENT = 106,
+    HTP_STATUS_KSPLIT_REGION    = 107,
+    HTP_STATUS_KSPLIT_DMA_ENTRY = 108,
+    HTP_STATUS_KSPLIT_DMA_CAP   = 109,
+    HTP_STATUS_KSPLIT_LAYOUT    = 110,
+    HTP_STATUS_KSPLIT_BUDGET    = 111,
+    HTP_STATUS_KSPLIT_QUEUE     = 112,
+    HTP_STATUS_KSPLIT_RESIDUAL  = 113,
+    HTP_STATUS_KSPLIT_NO_OP     = 114,
 };
+
+// Use the previously unused request/response padding, not a new wire
+// structure. A stale DSP cannot acknowledge this revision.
+#define HTP_KSPLIT_DIAG_MAGIC 0x4b533203u
 
 // First set of values must match the ggml_type.
 // Duplicated here because we can't include full ggml.h in the htp build.
