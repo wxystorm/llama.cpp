@@ -100,6 +100,8 @@ def parse_args(argv=None):
                    help="call native locked XC/XG/XP Planner on each real HTTP prefill")
     p.add_argument("--replay-chunks-from", type=Path, default=None,
                    help="baseline requests.jsonl for FIFO/sync-prefetch ablations; incompatible with G-P-G dynamic Chunk search")
+    p.add_argument("--trace-tasks", action="store_true",
+                   help="diagnostic-only PC-clock Region/Chunk timeline in metrics.jsonl")
     p.add_argument("--diagnostic-prefix-replay", action="store_true",
                    help="Phone runtime A/B only: with --limit 1, accept a validated single-Prompt dynamic Full Cycle reference (or the complete 50-row reference)")
     p.add_argument("--no-drain-first", action="store_true",
@@ -979,6 +981,7 @@ def main(argv=None):
         "--batch", "2048", "--ubatch", "2048", "--n-predict", "1",
         "--threads", str(args.threads), "--min-context", "256",
         "--max-context", "2048", "--context-padding", "0",
+        *(["--trace-tasks"] if args.trace_tasks else []),
         *(["--no-mmap"] if args.no_mmap else []),
     ])
     if args.memory_proportional_placement:
