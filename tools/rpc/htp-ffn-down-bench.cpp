@@ -1,5 +1,7 @@
 // Isolated Qwen3-32B projection HTP diagnostic (default: FFN-down + residual).
-// Usage: htp-ffn-down-bench q4_k|q6_k [tokens=192] [repeats=10] [role=ffn_down]
+// Usage: htp-ffn-down-bench q4_k|q6_k [tokens=192] [repeats=10] [role=ffn_down] [kc=0]
+// kc=0 or full K preserves the original graph; smaller kc is an opt-in graph-level K-split diagnostic.
+// Split at quantization-block boundaries, use strided activation views, and accumulate in FP32.
 // Roles match the real Qwen3-32B projection shapes; preserve fused residual
 // ADD for attn_output and ffn_down. No change to production kernels.
 #include "ggml.h"
@@ -47,9 +49,9 @@ static constexpr projection_case projections[] = {
 
 int main(int argc, char ** argv) {
     try {
-        if (argc < 2 || argc > 5 ||
+        if (argc < 2 || argc > 6 ||
                 (std::strcmp(argv[1], "q4_k") && std::strcmp(argv[1], "q6_k"))) {
-            std::fprintf(stderr, "usage: %s q4_k|q6_k [tokens=192] [repeats=10] [attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s q4_k|q6_k [tokens=192] [repeats=10] [attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down] [kc=0]\n", argv[0]);
             return 2;
         }
         const ggml_type type = std::strcmp(argv[1], "q4_k") == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K;
@@ -66,6 +68,16 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "[HTP_PROJ_BENCH] role=%s type=%s M=%lld K=%lld N=%lld residual=%d\n",
                      role, argv[1], (long long)m, (long long)k, (long long)n, int(add_residual));
         check(m >= 1 && m <= 512 && repeats >= 1 && repeats <= 100, "invalid tokens/repeats");
+        const int64_t requested_kc = argc > 5 ? std::stoll(argv[5]) : 0;
+        const int64_t kc = requested_kc == 0 ? k : requested_kc;
+        check(kc > 0 && kc <= k && k % kc == 0 && kc % ggml_blck_size(type) == 0,
+              "kc must divide K and align to the quantization block size");
+        const int n_splits = int(k / kc);
+        check(n_splits <= 10, "at most 10 K segments in diagnostic");
+        check(n_splits == 1 || std::strcmp(role, "ffn_down") == 0, "K-split only supported for ffn_down diagnostic");
+        std::fprintf(stderr, "[HTP_KSPLIT_BENCH] phase=CONFIG role=%s type=%s M=%lld K=%lld N=%lld kc=%lld splits=%d act_stride_bytes=%lld accum=f32\n",
+                     role, argv[1], (long long)m, (long long)k, (long long)n,
+                     (long long)kc, n_splits, (long long)(k*sizeof(float)));
 
         ggml_backend_load_all();
         ggml_backend_dev_t dev = ggml_backend_dev_by_name("HTP0");
@@ -82,20 +94,42 @@ int main(int argc, char ** argv) {
         check(std::strstr(ggml_backend_buft_name(types[0]), "REPACK") != nullptr, "unexpected weight buffer type");
 
         using ctx_ptr = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
-        const ggml_init_params params = {64 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false), nullptr, true};
+        const ggml_init_params params = {256 * ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true};
         ctx_ptr wc(ggml_init(params), ggml_free), ctx(ggml_init(params), ggml_free);
         check(bool(wc) && bool(ctx), "metadata allocation failed");
-        auto * w = ggml_new_tensor_2d(wc.get(), type, k, n);
         auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, m);
         auto * r = add_residual ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, m) : nullptr;
-        auto * mm = ggml_mul_mat(ctx.get(), w, x);
-        auto * y = add_residual ? ggml_add(ctx.get(), mm, r) : mm;
-        ggml_set_name(w, (std::string("blk.0.") + role + ".weight").c_str());
         ggml_set_name(x, std::strcmp(role, "ffn_down") == 0 ? "ffn_swiglu-0" : "projection_input-0");
-        ggml_set_name(mm, (std::string(role) + "-0").c_str());
-        if (add_residual) {
-            ggml_set_name(r, "ffn_inp-0");
-            ggml_set_name(y, "l_out-0");
+        if (r) { ggml_set_name(r, "ffn_inp-0"); }
+
+        // One separately repacked weight tensor per K segment. The original
+        // quantized blocks are copied later, never re-quantized.
+        // Activation is a view of the full FP32 input; its row stride stays K.
+        std::vector<ggml_tensor *> weights;
+        std::vector<ggml_tensor *> compute_ops;
+        ggml_tensor * y = r;
+        for (int si = 0; si < n_splits; ++si) {
+            const std::string suffix = n_splits == 1 ? "" : ".ks" + std::to_string(si);
+            auto * w = ggml_new_tensor_2d(wc.get(), type, kc, n);
+            ggml_set_name(w, (std::string("blk.0.") + role + ".weight" + suffix).c_str());
+            weights.push_back(w);
+            auto * xi = x;
+            if (n_splits > 1) {
+                xi = ggml_view_2d(ctx.get(), x, kc, m, x->nb[1], size_t(si*kc)*sizeof(float));
+                ggml_set_name(xi, (std::string("ffn_swiglu-0") + suffix).c_str());
+            }
+            auto * mm = ggml_mul_mat(ctx.get(), w, xi);
+            ggml_set_name(mm, (std::string(role) + "-0" + suffix).c_str());
+            compute_ops.push_back(mm);
+            if (y) {
+                // Build the running sum before the next partial matmul to
+                // permit MUL_MAT+ADD fusion. Residual is added exactly once.
+                y = n_splits == 1 ? ggml_add(ctx.get(), mm, y) : ggml_add(ctx.get(), y, mm);
+                ggml_set_name(y, (std::string("l_out-0") + suffix).c_str());
+                compute_ops.push_back(y);
+            } else {
+                y = mm;
+            }
         }
 
         using buf_ptr = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
@@ -104,15 +138,17 @@ int main(int argc, char ** argv) {
         ggml_backend_buffer_set_usage(wb.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         buf_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()), ggml_backend_buffer_free);
         check(bool(buf), "activation allocation failed");
-        check(ggml_backend_supports_op(backend.get(), mm) && (!add_residual || ggml_backend_supports_op(backend.get(), y)), "unsupported op");
+        for (auto * op : compute_ops) {
+            check(ggml_backend_supports_op(backend.get(), op), "unsupported projection/accumulation op");
+        }
 
         // Identical deterministic FP32 inputs across Q4_K and Q6_K.
         // Quantize one logical row at a time to avoid a 500 MiB float weight copy.
         std::fprintf(stderr, "[HTP_FFN_BENCH] phase=SETUP type=%s M=%lld K=%lld N=%lld weight_bytes=%zu\n",
-                     argv[1], (long long)m, (long long)k, (long long)n, ggml_nbytes(w));
+                     argv[1], (long long)m, (long long)k, (long long)n, ggml_row_size(type, k)*size_t(n));
         uint32_t state = 0x31415926u;
         const size_t row_bytes = ggml_row_size(type, k);
-        std::vector<uint8_t> qw(ggml_nbytes(w));
+        std::vector<uint8_t> qw(row_bytes*size_t(n));
         std::vector<float> row(k), act(k*m), residual(add_residual ? n*m : 0), out(n*m);
         for (int64_t i = 0; i < n; ++i) {
             for (float & v : row) { v = random_value(state, 0.03f); }
@@ -121,15 +157,34 @@ int main(int argc, char ** argv) {
         }
         for (float & v : act) { v = random_value(state, 0.25f); }
         for (float & v : residual) { v = random_value(state, 0.1f); }
-        // Whole GGUF-layout tensor upload triggers the same HTP repack as the phone runtime.
-        ggml_backend_tensor_set(w, qw.data(), 0, qw.size());
+        // Preserve full-row quantization. Slice only on whole quant blocks.
+        // Upload each segment once outside the timed loop, like model load.
+        const size_t segment_row_bytes = ggml_row_size(type, kc);
+        check(segment_row_bytes*size_t(n_splits) == row_bytes, "K split byte mismatch");
+        if (n_splits == 1) {
+            ggml_backend_tensor_set(weights[0], qw.data(), 0, qw.size());
+        } else {
+            std::vector<uint8_t> part(segment_row_bytes*size_t(n));
+            for (int si = 0; si < n_splits; ++si) {
+                for (int64_t i = 0; i < n; ++i) {
+                    std::memcpy(part.data() + i*segment_row_bytes,
+                                qw.data() + i*row_bytes + si*segment_row_bytes, segment_row_bytes);
+                }
+                check(ggml_nbytes(weights[si]) == part.size(), "split tensor size mismatch");
+                ggml_backend_tensor_set(weights[si], part.data(), 0, part.size());
+            }
+        }
         ggml_backend_tensor_set(x, act.data(), 0, act.size()*sizeof(float));
         if (add_residual) { ggml_backend_tensor_set(r, residual.data(), 0, residual.size()*sizeof(float)); }
         ggml_backend_synchronize(backend.get());
 
-        auto * graph = ggml_new_graph_custom(ctx.get(), 16, false);
+        auto * graph = ggml_new_graph_custom(ctx.get(), 128, false);
         ggml_build_forward_expand(graph, y);
-        check(ggml_graph_n_nodes(graph) == (add_residual ? 2 : 1), "unexpected projection graph node count");
+        // Split graphs have one extra VIEW node per segment.
+        const int expected_nodes = int(compute_ops.size()) + (n_splits > 1 ? n_splits : 0);
+        check(ggml_graph_n_nodes(graph) == expected_nodes, "unexpected projection graph node count");
+        std::fprintf(stderr, "[HTP_KSPLIT_BENCH] phase=GRAPH splits=%d graph_nodes=%d compute_nodes=%zu\n",
+                     n_splits, ggml_graph_n_nodes(graph), compute_ops.size());
         std::vector<double> times;
         for (int i = -2; i < repeats; ++i) {
             std::fprintf(stderr, "[HTP_FFN_BENCH] phase=BEGIN type=%s iteration=%d warmup=%d\n", argv[1], i, i < 0);
@@ -154,6 +209,10 @@ int main(int argc, char ** argv) {
             double ref = add_residual ? residual[a*n+b] : 0.0;
             for (int64_t j = 0; j < k; ++j) { ref += double(row[j])*act[a*k+j]; }
             const double err = double(out[a*n+b])-ref;
+            if (std::strcmp(role, "ffn_down") == 0) {
+                std::fprintf(stderr, "[HTP_KSPLIT_SAMPLE] i=%d token=%lld col=%lld out=%.9g ref=%.12g\n",
+                             i, (long long)a, (long long)b, double(out[a*n+b]), ref);
+            }
             sse += err*err;
             signal += ref*ref;
         }
@@ -161,8 +220,8 @@ int main(int argc, char ** argv) {
         const size_t t = times.size()/2;
         const double median = times.size()%2 ? times[t] : (times[t-1]+times[t])/2;
         const double nmse = sse/std::max(signal, 1e-30);
-        std::fprintf(stderr, "[HTP_FFN_BENCH] phase=SUMMARY type=%s M=%lld K=%lld N=%lld repeats=%d min_ms=%.3f median_ms=%.3f max_ms=%.3f sample_nmse=%.8g status=%s\n",
-                     argv[1], (long long)m, (long long)k, (long long)n, repeats,
+        std::fprintf(stderr, "[HTP_FFN_BENCH] phase=SUMMARY type=%s M=%lld K=%lld N=%lld repeats=%d kc=%lld splits=%d min_ms=%.3f median_ms=%.3f max_ms=%.3f sample_nmse=%.8g status=%s\n",
+                     argv[1], (long long)m, (long long)k, (long long)n, repeats, (long long)kc, n_splits,
                      times.front(), median, times.back(), nmse, nmse <= 0.002 ? "PASS" : "FAIL");
         return nmse <= 0.002 ? 0 : 1;
     } catch (const std::exception & e) {
