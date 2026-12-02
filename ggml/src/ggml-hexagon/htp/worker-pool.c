@@ -36,8 +36,8 @@ typedef struct worker_pool_s {
     atomic_uint n_jobs;                          // number of current jobs
     atomic_bool killed;                          // threads need to exit
 
-    // Bounded MPMC FIFO for independent asynchronous batches.
-    struct worker_pool_async_job_s * async_jobs_ptr; // points to inline queue below
+    // Bounded FIFO for independent asynchronous batches.
+    struct worker_pool_async_job_s * async_jobs_ptr; // dynamically allocated queue storage
     uint32_t async_head, async_tail;
     atomic_flag async_lock;
 } worker_pool_t;
@@ -70,7 +70,7 @@ static void worker_pool_main(void * context) {
         if (pool->async_head != pool->async_tail) {
             async_job = ((worker_pool_async_job_t *)pool->async_jobs_ptr)[pool->async_head % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
             pool->async_head++;
-            have_async = true;
+            have_async = 1;
         }
         atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
         if (have_async) {
@@ -155,10 +155,13 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     me->killed    = 0;
     me->async_jobs_ptr = (worker_pool_async_job_t *) calloc(WORKER_POOL_ASYNC_QUEUE_CAPACITY, sizeof(worker_pool_async_job_t));
     if (me->async_jobs_ptr == NULL) {
-        free(me->stack[0]);
+        free(mem_blob);
         *context = NULL;
         return AEE_ENOMEMORY;
     }
+    me->async_head = 0;
+    me->async_tail = 0;
+    atomic_flag_clear(&me->async_lock);
     me->async_head = 0;
     me->async_tail = 0;
     atomic_flag_clear(&me->async_lock);
