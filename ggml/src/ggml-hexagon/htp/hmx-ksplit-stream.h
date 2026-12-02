@@ -11,6 +11,8 @@ typedef struct {
     uint8_t *raw;
     __fp16 *deq, *part, *act;
     hmx_matmul_job_t job;
+    tiled_dequantize_state_t deq_state;
+    int ki, col, cols;
 } hmx_stream_slot_t;
 
 static void stream_trace_start(struct htp_context *ctx, int id, unsigned info) {
@@ -76,6 +78,42 @@ static void stream_retire(struct htp_context *ctx, hmx_stream_slot_t *slot,
                          m, cols, dst_stride, residual_stride, ki==0, ki==nk-1, add_threads);
     stream_trace_stop(ctx, HTP_TRACE_EVT_D_ADD, j);
 }
+
+// Submit tiled dequantization to the producer lane without blocking the HTP
+// dispatch thread. The state lives in the weight slot until worker_pool_wait().
+static AEEResult stream_dequant_submit(struct htp_context *ctx, hmx_stream_slot_t *slot,
+                                       const uint8_t *raw, __fp16 *deq, int n_cols,
+                                       int k_block, size_t row_stride, int weight_type,
+                                       int n_k_tiles, struct fastdiv_values n_k_tiles_div,
+                                       worker_callback_t worker, int n_threads) {
+    tiled_dequantize_state_t *state = &slot->deq_state;
+    const size_t n_col_tiles = n_cols / HTP_MM_HMX_TILE_N_COLS;
+    const size_t n_tot_tiles = n_col_tiles * n_k_tiles;
+    const size_t tiles_per_task = n_threads == 1 ? n_tot_tiles : hmx_ceil_div(n_tot_tiles, n_threads);
+    state->n_tasks = (n_tot_tiles + tiles_per_task - 1) / tiles_per_task;
+    state->n_tot_tiles = n_tot_tiles;
+    state->n_tiles_per_task = tiles_per_task;
+    state->dst = deq;
+    state->src = raw;
+    state->n_cols = n_cols;
+    state->k_block = k_block;
+    state->row_stride = row_stride;
+    state->weight_type = weight_type;
+    state->n_k_tiles = n_k_tiles;
+    state->n_k_tiles_div = n_k_tiles_div;
+    state->traces = NULL; // D2 uses main-thread span events; avoid trace-slot sharing with the add lane.
+    state->ctx = ctx;
+    state->tile_size = htp_mm_get_weight_tile_size(weight_type);
+    state->aligned_tile_size = htp_mm_get_weight_aligned_tile_size(weight_type);
+    const int tasks = hex_smin((int)state->n_tasks, n_threads);
+    return worker_pool_run_func_async(ctx->worker_pool, worker, state, tasks);
+}
+
+static void stream_hmx_worker(void *arg) {
+    hmx_stream_slot_t *slot = (hmx_stream_slot_t *)arg;
+    hmx_matmul_worker_fn(&slot->job);
+}
+
 
 static int hmx_mm_stream_run(struct htp_context *ctx, float *dst, const float *residual,
                               const float *activation, const uint8_t *weight,
