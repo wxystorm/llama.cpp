@@ -587,7 +587,7 @@ static AEEResult stream_fifo_submit_activation(struct htp_context *ctx,
     state->n_chunks_per_task = chunks_per_task;
     state->n_tasks = (m + chunks_per_task - 1) / chunks_per_task;
     state->dst = slot->act;
-    state->src = activation + slot->ki * kc;
+    state->src = activation + slot->act_ki * kc;
     state->k_block = kc;
     state->k_stride = act_stride;
     state->k_valid = kc;
@@ -656,7 +656,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                                                        add_depth, tile_size);
     if (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS || add_depth < 1 || add_depth > 7 ||
         producer_threads + add > (int)ctx->n_threads || nj > 160 ||
-        total != (size_t)ctx->vtcm_size && total > ctx->vtcm_size) {
+        total > ctx->vtcm_size) {
         return HTP_STATUS_KSPLIT_THREADS;
     }
     if ((unsigned)(slots + 2) >= hmx_queue_capacity(ctx->hmx_queue)) return HTP_STATUS_KSPLIT_QUEUE;
@@ -725,7 +725,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
         }
 
         // Prepare the first activation group and queue the first dequant batches.
-        ring[0].ki = 0;
+        ring[0].act_ki = 0;
         if (stream_fifo_submit_activation(ctx, &ring[0], activation, m, kc,
                                           act_stride, at) != AEE_SUCCESS) goto fail;
         ring[0].act_submitted = 1;
@@ -748,7 +748,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                 hmx_stream_fifo_weight_slot_t *retired = (hmx_stream_fifo_weight_slot_t *)done.data;
                 if (done.func != stream_fifo_hmx_worker || retired == NULL) goto fail;
                 hmx_stream_fifo_partial_slot_t *partial = &partial_ring[retired->part_idx];
-                if (stream_fifo_submit_accum(ctx, partial, retired->job.dst,
+                if (stream_fifo_submit_accum(ctx, partial, retired->job.output,
                         accum + (size_t)m * retired->col, rdst + retired->col,
                         rres ? rres + retired->col : NULL, &next_k[retired->col / nc],
                         retired->ki, m, retired->cols, dst_stride, residual_stride,
@@ -766,7 +766,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                     worker_pool_async_batch_wait(&act_slot->act_batch);
                     act_slot->act_submitted = 0;
                 }
-                act_slot->ki = ki;
+                act_slot->act_ki = ki;
                 if (stream_fifo_submit_activation(ctx, act_slot, activation, m, kc,
                                                   act_stride, at) != AEE_SUCCESS) goto fail;
                 act_slot->act_submitted = 1;
