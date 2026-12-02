@@ -3411,8 +3411,8 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                 nc <= 0 || nc > region_n || nc % 32 || at < 1 || at > n_threads ||
                 (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
                             dq < 1 || dq > n_threads || add < 1 || add > n_threads ||
-                            (mode_char == 'E' && dq + add > n_threads)))) {
-            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P,kc,nc,at,region,slots,deq,add)\n", ksplit);
+                            (mode_char == 'E' && (std::max(at, dq) + add > n_threads))))) {
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E,kc,nc,at,region,slots,deq,add; E requires max(at,deq)+add<=n_threads)\n", ksplit);
         }
         const int mode = stream ? (mode_char == 'E' ? HTP_MM_KSPLIT_STREAM_ASYNC : HTP_MM_KSPLIT_STREAM) :
                          mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
