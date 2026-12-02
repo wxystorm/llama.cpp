@@ -85,22 +85,36 @@ static void worker_pool_main(void * context) {
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
         if (atomic_load(&pool->async_mode)) {
-            // Capture the wake generation before checking the FIFO. If a
-            // submit races with the empty check, futex_wait observes the
-            // changed generation and cannot lose the wakeup.
+            // Use the same HVX idle/poll policy as the legacy worker loop.
+            // The sequence is sampled before the FIFO check: if a submission
+            // races with the empty check, futex_wait sees the changed value.
             const unsigned int seqn = atomic_load(&pool->seqn);
             worker_pool_async_job_t job;
             if (worker_pool_async_pop(pool, &job)) {
                 job.func(job.n, job.i, job.data);
                 __atomic_sub_fetch(&job.batch->pending, 1u, __ATOMIC_RELEASE);
                 atomic_fetch_sub(&pool->async_pending, 1u);
+                poll_cnt = WORKER_POOL_POLL_COUNT;
                 continue;
             }
 
-            qurt_hvx_unlock();
-            if (atomic_load(&pool->killed)) break;
-            if (atomic_load(&pool->seqn) != seqn) continue;
-            qurt_futex_wait(&pool->seqn, seqn);
+            if (seqn != prev_seqn) {
+                prev_seqn = seqn;
+                poll_cnt = WORKER_POOL_POLL_COUNT;
+                continue;
+            }
+
+            if (poll_cnt > 1 && poll_cnt == WORKER_POOL_POLL_COUNT) {
+                qurt_hvx_unlock();
+            }
+            if (--poll_cnt) {
+                hex_pause();
+                continue;
+            }
+            if (!atomic_load(&pool->killed)) {
+                qurt_futex_wait(&pool->seqn, prev_seqn);
+            }
+            poll_cnt = WORKER_POOL_POLL_COUNT;
             continue;
         }
 
