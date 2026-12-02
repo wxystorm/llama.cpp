@@ -302,10 +302,16 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
 
-    if (ctx->accum_pool == NULL &&
-        worker_pool_init(&ctx->accum_pool, ctx->n_threads > 1 ? ctx->n_threads - 1 : 1) != AEE_SUCCESS) {
-        FARF(ERROR, "FFN-down async stream: unable to initialize accumulator worker pool");
-        return HTP_STATUS_KSPLIT_THREADS;
+    if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
+        worker_pool_release(&ctx->accum_pool);
+        ctx->accum_pool_threads = 0;
+    }
+    if (ctx->accum_pool == NULL) {
+        if (worker_pool_init(&ctx->accum_pool, add) != AEE_SUCCESS) {
+            FARF(ERROR, "FFN-down async stream: unable to initialize accumulator worker pool");
+            return HTP_STATUS_KSPLIT_THREADS;
+        }
+        ctx->accum_pool_threads = (uint32_t)add;
     }
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
