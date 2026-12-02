@@ -364,6 +364,7 @@ static const char * htp_event_name(uint16_t id) {
         case HTP_TRACE_EVT_D_PROBE_DMA_IN: return "D_PROBE_DMA_IN";
         case HTP_TRACE_EVT_D_PROBE_DMA_OUT: return "D_PROBE_DMA_OUT";
         case HTP_TRACE_EVT_D_PROBE_MIX: return "D_PROBE_MIX";
+        case HTP_TRACE_EVT_D_PROBE_HMX_WAIT: return "D_PROBE_HMX_WAIT";
         default:                           return "UNKNOWN";
     }
 }
