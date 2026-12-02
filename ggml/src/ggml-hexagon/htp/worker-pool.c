@@ -63,7 +63,7 @@ static void worker_pool_main(void * context) {
     while (!atomic_load(&pool->killed)) {
         // Asynchronous FIFO work has priority over the legacy single-batch path.
         worker_pool_async_job_t async_job;
-        bool have_async = false;
+        int have_async = 0;
         while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
             hex_pause();
         }
