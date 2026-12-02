@@ -24,6 +24,12 @@ typedef struct {
     void *            data;
 } worker_pool_job_t;
 
+// Completion token for one asynchronous batch. The caller owns this object and
+// must keep it alive until worker_pool_async_batch_wait() returns.
+typedef struct {
+    uint32_t pending;
+} worker_pool_async_batch_t;
+
 #define WORKER_THREAD_STACK_SZ  (2 * 16384)
 
 /// Maximum supported number of worker threads.
@@ -61,6 +67,16 @@ WORKERPOOL_API AEEResult worker_pool_run_func_async(worker_pool_context_t contex
                                                     void *                data,
                                                     unsigned int          n);
 WORKERPOOL_API AEEResult worker_pool_wait(worker_pool_context_t context);
+
+// Bounded FIFO API: multiple asynchronous batches may be outstanding on one pool.
+// Each batch invokes func(n, i, data) for i in [0,n). Queue capacity is fixed.
+WORKERPOOL_API AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
+                                                       worker_callback_t func,
+                                                       void *data,
+                                                       unsigned int n,
+                                                       worker_pool_async_batch_t *batch);
+WORKERPOOL_API int worker_pool_async_batch_done(const worker_pool_async_batch_t *batch);
+WORKERPOOL_API AEEResult worker_pool_async_batch_wait(worker_pool_async_batch_t *batch);
 
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);
 WORKERPOOL_API AEEResult worker_pool_get_thread_priority(worker_pool_context_t context, unsigned int * prio);
