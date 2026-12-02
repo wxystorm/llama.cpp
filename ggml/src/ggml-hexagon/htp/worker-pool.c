@@ -390,8 +390,13 @@ AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
 AEEResult worker_pool_set_async_limit(worker_pool_context_t context, unsigned int limit) {
     worker_pool_t *me = (worker_pool_t *) context;
     if (me == NULL || limit == 0 || limit > me->n_threads) return AEE_EBADPARM;
-    if (atomic_load(&me->async_active) != 0) return AEE_EBADSTATE;
-    atomic_store(&me->async_limit, limit);
+    while (atomic_flag_test_and_set_explicit(&me->async_lock, memory_order_acquire)) {
+        hex_pause();
+    }
+    const int busy = atomic_load(&me->async_active) != 0 || me->async_head != me->async_tail;
+    if (!busy) atomic_store(&me->async_limit, limit);
+    atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
+    if (busy) return AEE_EBADSTATE;
     atomic_fetch_add(&me->seqn, 1);
     qurt_futex_wake(&me->seqn, me->n_threads);
     return AEE_SUCCESS;
