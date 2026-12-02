@@ -225,6 +225,7 @@ enum htp_trace_event_id {
     HTP_TRACE_EVT_D_PROBE_DMA_IN      = 54,
     HTP_TRACE_EVT_D_PROBE_DMA_OUT     = 55,
     HTP_TRACE_EVT_D_PROBE_MIX         = 56,
+    HTP_TRACE_EVT_D_PROBE_HMX_WAIT   = 57,
 };
 
 struct htp_trace_desc {
