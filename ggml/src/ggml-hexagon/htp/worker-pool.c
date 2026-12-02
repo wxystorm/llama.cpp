@@ -245,6 +245,54 @@ AEEResult worker_pool_run_func(worker_pool_context_t context, worker_callback_t 
     return worker_pool_run_jobs(context, job, n);
 }
 
+// Submit one asynchronous batch. The caller must wait before reusing the pool
+// or any data referenced by the job descriptors. Unlike the synchronous API,
+// all jobs (including job 0) execute on pool worker threads.
+AEEResult worker_pool_run_jobs_async(worker_pool_context_t context, worker_pool_job_t * job, unsigned int n) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    if (NULL == me || NULL == job || n == 0) {
+        FARF(ERROR, "worker-pool: invalid async job request");
+        return AEE_EBADPARM;
+    }
+    if (n > me->n_threads) {
+        FARF(ERROR, "worker-pool: invalid async job count %u for n-threads %u", n, me->n_threads);
+        return AEE_EBADPARM;
+    }
+    if (atomic_load(&me->n_pending) != 0) {
+        FARF(ERROR, "worker-pool: async batch submitted while previous batch is active");
+        return AEE_EBADSTATE;
+    }
+
+    memcpy(me->job, job, sizeof(worker_pool_job_t) * n);
+    atomic_store(&me->next_job, 0);
+    atomic_store(&me->n_jobs, n);
+    atomic_store(&me->n_pending, n);
+
+    atomic_fetch_add(&me->seqn, 1);
+    qurt_futex_wake(&me->seqn, n);
+    return AEE_SUCCESS;
+}
+
+AEEResult worker_pool_run_func_async(worker_pool_context_t context, worker_callback_t func,
+                                     void * data, unsigned int n) {
+    if (func == NULL || n == 0) return AEE_EBADPARM;
+    worker_pool_job_t job[n];
+    for (unsigned int i = 0; i < n; ++i) {
+        job[i].func = func;
+        job[i].data = data;
+    }
+    return worker_pool_run_jobs_async(context, job, n);
+}
+
+AEEResult worker_pool_wait(worker_pool_context_t context) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    if (NULL == me) return AEE_EBADPARM;
+    while (atomic_load(&me->n_pending) != 0) {
+        hex_pause();
+    }
+    return AEE_SUCCESS;
+}
+
 AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio) {
     worker_pool_t * me = (worker_pool_t *) context;
 
