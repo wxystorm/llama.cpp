@@ -471,19 +471,22 @@ enum htp_mm_ksplit_mode {
     HTP_MM_KSPLIT_FP16 = 2,
     HTP_MM_KSPLIT_STREAM = 3,
     HTP_MM_KSPLIT_STREAM_ASYNC = 4,
+    HTP_MM_KSPLIT_STREAM_FIFO = 5,
 };
 
 static inline bool htp_mm_is_ksplit_mode(int mode) {
     return mode == HTP_MM_KSPLIT_FP32 || mode == HTP_MM_KSPLIT_FP16 ||
-           mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC;
+           mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC ||
+           mode == HTP_MM_KSPLIT_STREAM_FIFO;
 }
 
-// D/P/E: vtcm_src3_size is a packed experimental configuration, not a scratch size.
+// D/P/E/F: vtcm_src3_size is a packed experimental configuration, not a scratch size.
 #define HTP_MM_STREAM_MAX_SLOTS 8
 static inline unsigned htp_mm_stream_slots(unsigned cfg) { return cfg & 255u; }
 static inline unsigned htp_mm_stream_deq(unsigned cfg) { return (cfg >> 8) & 255u; }
 static inline unsigned htp_mm_stream_add(unsigned cfg) { return (cfg >> 16) & 255u; }
 static inline unsigned htp_mm_stream_probe(unsigned cfg) { return (cfg >> 24) & 1u; }
+static inline unsigned htp_mm_stream_add_depth(unsigned cfg) { return (cfg >> 24) & 7u; }
 static inline size_t htp_mm_stream_vtcm_size(size_t m, size_t kc, size_t nc, size_t region_n,
                                             size_t slots, size_t tile_size) {
     const size_t a = hex_align_up(m*kc*sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
@@ -504,6 +507,18 @@ static inline size_t htp_mm_stream_async_vtcm_size(size_t m, size_t kc, size_t n
     // One extra partial-output buffer lets HMX write the next result while
     // the accumulator lane consumes the previous result.
     return acc + HTP_MM_HMX_TILE_SIZE + slots*(a+w+q) + (slots+1)*o;
+}
+
+static inline size_t htp_mm_stream_fifo_vtcm_size(size_t m, size_t kc, size_t nc, size_t region_n,
+                                                 size_t slots, size_t add_depth, size_t tile_size) {
+    const size_t a = hex_align_up(m*kc*sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t w = hex_align_up(kc*nc*sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t q = hex_align_up((kc/32)*(nc/32)*tile_size, HTP_MM_HMX_TILE_SIZE);
+    const size_t o = hex_align_up(m*nc*sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t acc = hex_align_up(m*region_n*sizeof(float), HTP_MM_HMX_TILE_SIZE);
+    // Weight slots cover producer/HMX ownership; add_depth extra partial slots
+    // allow the accumulator FIFO to run ahead without overwriting HMX output.
+    return acc + HTP_MM_HMX_TILE_SIZE + slots*(a+w+q) + (slots+add_depth)*o;
 }
 
 static inline size_t htp_mm_ksplit_acc_bytes(int mode, size_t m, size_t region_n) {
