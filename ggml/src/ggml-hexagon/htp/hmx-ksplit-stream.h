@@ -303,11 +303,13 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
 
-    worker_pool_context_t accum_pool = ctx->accum_pool;
-    if (accum_pool == NULL) {
-        FARF(ERROR, "FFN-down async stream: accumulator worker pool unavailable");
+    if (ctx->accum_pool == NULL &&
+        worker_pool_init(&ctx->accum_pool, ctx->n_threads) != AEE_SUCCESS) {
+        FARF(ERROR, "FFN-down async stream: unable to initialize accumulator worker pool");
         return HTP_STATUS_KSPLIT_THREADS;
     }
+    worker_pool_context_t accum_pool = ctx->accum_pool;
+    if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
 
     float *accum = (float *)ctx->vtcm_base;
     uint8_t *p = (uint8_t *)ctx->vtcm_base + acc_bytes;
