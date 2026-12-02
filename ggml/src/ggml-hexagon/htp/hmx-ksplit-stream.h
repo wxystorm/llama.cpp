@@ -656,9 +656,10 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                                                        add_depth, tile_size);
     if (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS || add_depth < 1 || add_depth > 7 ||
         producer_threads + add > (int)ctx->n_threads || nj > 160 ||
-        total > ctx->vtcm_size) {
+        nj > 160) {
         return HTP_STATUS_KSPLIT_THREADS;
     }
+    if (total > ctx->vtcm_size) return HTP_STATUS_KSPLIT_BUDGET;
     if ((unsigned)(slots + 2) >= hmx_queue_capacity(ctx->hmx_queue)) return HTP_STATUS_KSPLIT_QUEUE;
 #if __HVX_ARCH__ >= 75
     if ((unsigned)(slots + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
@@ -770,7 +771,6 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                 if (stream_fifo_submit_activation(ctx, act_slot, activation, m, kc,
                                                   act_stride, at) != AEE_SUCCESS) goto fail;
                 act_slot->act_submitted = 1;
-                act_slot->act_ki = ki;
             }
 
             if (j >= slots) {
@@ -825,7 +825,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
             hmx_stream_fifo_weight_slot_t *retired = (hmx_stream_fifo_weight_slot_t *)done.data;
             if (done.func != stream_fifo_hmx_worker || retired == NULL) goto fail;
             hmx_stream_fifo_partial_slot_t *partial = &partial_ring[retired->part_idx];
-            if (stream_fifo_submit_accum(ctx, partial, retired->job.dst,
+            if (stream_fifo_submit_accum(ctx, partial, retired->job.output,
                     accum + (size_t)m * retired->col, rdst + retired->col,
                     rres ? rres + retired->col : NULL, &next_k[retired->col / nc],
                     retired->ki, m, retired->cols, dst_stride, residual_stride,
