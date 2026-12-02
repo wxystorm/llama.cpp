@@ -77,7 +77,12 @@ WORKERPOOL_API int worker_pool_done(worker_pool_context_t context);
 WORKERPOOL_API AEEResult worker_pool_wait(worker_pool_context_t context);
 
 // Submit independent batches to the bounded FIFO. Multiple batches may remain
-// in flight concurrently; each batch has its own completion token.
+// in flight concurrently; each batch has its own completion token. The queue
+// holds at most WORKER_POOL_ASYNC_QUEUE_CAPACITY waiting jobs (running jobs are
+// not counted against this capacity). A full queue returns AEE_EBADSTATE;
+// retry after polling or waiting for an existing batch. Keep batch and data
+// storage alive until worker_pool_batch_done(batch) becomes true. Jobs from
+// different batches may execute and complete out of order.
 WORKERPOOL_API AEEResult worker_pool_submit_jobs_async(worker_pool_context_t context,
                                                         worker_pool_job_t * jobs,
                                                         unsigned int n,
