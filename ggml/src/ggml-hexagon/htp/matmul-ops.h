@@ -462,10 +462,10 @@ static inline void htp_mm_hmx_vtcm_layout_build(
     L->total_bytes = off;
 }
 
-// Experimental K-split accumulation modes for the non-batched HMX 2D
-// path. Keep the wire struct unchanged: n_prefetch carries the mode,
-// src1_row_size carries kc*sizeof(float), vtcm_src2_size carries the
-// persistent accumulator size. All three are otherwise unused by this path.
+// Experimental K-split modes for the non-batched HMX 2D path. Keep the wire
+// struct unchanged: n_prefetch carries the mode, src1_row_size carries
+// kc*sizeof(float), vtcm_src2_size carries the persistent accumulator size,
+// and vtcm_src3_size carries D/P/E stream configuration.
 enum htp_mm_ksplit_mode {
     HTP_MM_KSPLIT_FP32 = 1,
     HTP_MM_KSPLIT_FP16 = 2,
@@ -478,7 +478,7 @@ static inline bool htp_mm_is_ksplit_mode(int mode) {
            mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC;
 }
 
-// D/P only: vtcm_src3_size is a packed experimental configuration, not a scratch size.
+// D/P/E: vtcm_src3_size is a packed experimental configuration, not a scratch size.
 #define HTP_MM_STREAM_MAX_SLOTS 8
 static inline unsigned htp_mm_stream_slots(unsigned cfg) { return cfg & 255u; }
 static inline unsigned htp_mm_stream_deq(unsigned cfg) { return (cfg >> 8) & 255u; }
