@@ -304,7 +304,7 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
 #endif
 
     if (ctx->accum_pool == NULL &&
-        worker_pool_init(&ctx->accum_pool, ctx->n_threads) != AEE_SUCCESS) {
+        worker_pool_init(&ctx->accum_pool, ctx->n_threads > 1 ? ctx->n_threads - 1 : 1) != AEE_SUCCESS) {
         FARF(ERROR, "FFN-down async stream: unable to initialize accumulator worker pool");
         return HTP_STATUS_KSPLIT_THREADS;
     }
