@@ -402,7 +402,10 @@ AEEResult worker_pool_set_async_limit(worker_pool_context_t context, unsigned in
         hex_pause();
     }
     const int busy = atomic_load(&me->async_active) != 0 || me->async_head != me->async_tail;
-    if (!busy) atomic_store(&me->async_limit, limit);
+    if (!busy) {
+        atomic_store(&me->async_limit, limit);
+        atomic_store(&me->async_enabled, 0);
+    }
     atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
     if (busy) return AEE_EBADSTATE;
     atomic_fetch_add(&me->seqn, 1);
@@ -419,12 +422,6 @@ AEEResult worker_pool_async_batch_wait(worker_pool_async_batch_t *batch) {
     while (__atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) != 0) {
         hex_pause();
     }
-
-    worker_pool_t *me = NULL;
-    // Batch tokens are intentionally independent of pool lifetime. The pool
-    // disables the FIFO fast-path only through worker_pool_set_async_limit()
-    // after the caller has waited for every outstanding batch.
-    (void)me;
     return AEE_SUCCESS;
 }
 
