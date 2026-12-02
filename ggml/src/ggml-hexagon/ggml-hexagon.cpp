@@ -3401,7 +3401,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                               &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &consumed)
                 : std::sscanf(ksplit, "%c,%d,%d,%d,%d%n",
                               &mode_char, &kc, &nc, &at, &region_n, &consumed);
-        if (parsed != (fifo ? 9 : stream ? 8 : 5) || ksplit[consumed] != '\\0' ||
+        if (parsed != (fifo ? 9 : stream ? 8 : 5) || ksplit[consumed] != '\0' ||
                 (!stream && mode_char != 'B' && mode_char != 'C') ||
                 (stream && mode_char != 'D' && mode_char != 'P' && mode_char != 'E' && mode_char != 'F') ||
                 kc <= 0 || kc >= ne00_padded || kc % (stream ? 32 : QK_K) || ne00_padded % kc ||
@@ -3411,7 +3411,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                             dq < 1 || dq > n_threads || add < 1 || add > n_threads ||
                             ((mode_char == 'E' || fifo) && (std::max(at, dq) + add > n_threads)) ||
                             (fifo && (add_depth < 1 || add_depth > 7))))) {
-            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E or F,kc,nc,at,region,slots,deq,add[,add_depth])\\n", ksplit);
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E or F,kc,nc,at,region,slots,deq,add[,add_depth])\n", ksplit);
         }
         const int mode = fifo ? HTP_MM_KSPLIT_STREAM_FIFO :
                          stream ? (mode_char == 'E' ? HTP_MM_KSPLIT_STREAM_ASYNC : HTP_MM_KSPLIT_STREAM) :
@@ -3440,7 +3440,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         if (stream) {
             kparams->vtcm_src3_size = slots | (dq << 8) | (add << 16) |
                                       (fifo ? (add_depth << 24) : ((mode_char == 'P') << 24));
-            GGML_LOG_INFO("[HEX_STREAM_CONFIG] mode=%c slots=%d deq_threads=%d add_threads=%d add_depth=%d act_threads=%d exact_bytes=%zu\\n",
+            GGML_LOG_INFO("[HEX_STREAM_CONFIG] mode=%c slots=%d deq_threads=%d add_threads=%d add_depth=%d act_threads=%d exact_bytes=%zu\n",
                           mode_char, slots, dq, add, add_depth, at, exact);
         }
         kparams->vtcm_size = exact;
