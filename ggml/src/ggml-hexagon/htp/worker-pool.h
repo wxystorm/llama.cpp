@@ -54,6 +54,14 @@ WORKERPOOL_API AEEResult worker_pool_run_func(worker_pool_context_t context,
                                               void *                data,
                                               unsigned int          n);
 
+// Asynchronous batch API. One outstanding batch per pool; all n jobs run on pool workers.
+WORKERPOOL_API AEEResult worker_pool_run_jobs_async(worker_pool_context_t context, worker_pool_job_t * job, unsigned int n);
+WORKERPOOL_API AEEResult worker_pool_run_func_async(worker_pool_context_t context,
+                                                    worker_callback_t     func,
+                                                    void *                data,
+                                                    unsigned int          n);
+WORKERPOOL_API AEEResult worker_pool_wait(worker_pool_context_t context);
+
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);
 WORKERPOOL_API AEEResult worker_pool_get_thread_priority(worker_pool_context_t context, unsigned int * prio);
 WORKERPOOL_API AEEResult worker_pool_retrieve_thread_id(worker_pool_context_t context, unsigned int * tids);
