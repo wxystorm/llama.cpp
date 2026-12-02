@@ -101,7 +101,7 @@ static AEEResult stream_dequant_submit(struct htp_context *ctx, hmx_stream_slot_
     state->weight_type = weight_type;
     state->n_k_tiles = n_k_tiles;
     state->n_k_tiles_div = n_k_tiles_div;
-    state->traces = NULL; // D2 uses main-thread span events; avoid trace-slot sharing with the add lane.
+    state->traces = ctx->trace; // Producer lane owns trace slots [0, producer_threads).
     state->ctx = ctx;
     state->tile_size = htp_mm_get_weight_tile_size(weight_type);
     state->aligned_tile_size = htp_mm_get_weight_aligned_tile_size(weight_type);
@@ -336,8 +336,7 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
     ksplit_fp32_epilogue_t add_state;
     bool add_busy = false;
     bool deq_busy = false;
-    unsigned add_info = 0;
-    unsigned deq_info = 0;
+    
 
     for (int region = 0; region < n; region += region_n) {
         float *rdst = dst + region;
@@ -360,9 +359,7 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
             // The oldest HMX job owns this weight slot. Pop it before
             // reusing raw/dequantized weight storage.
             if (j >= slots) {
-                stream_trace_start(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j - slots);
                 const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
-                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j - slots);
                 retired = (hmx_stream_slot_t *)done.data;
                 if (done.func != stream_hmx_worker || retired == NULL) goto fail;
             }
@@ -384,13 +381,8 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
 
             // Start current dequantization asynchronously. While it runs, the
             // previous partial can be accumulated by the independent HVX pool.
-            deq_info = j;
-            stream_trace_start(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
             if (stream_dequant_submit(ctx, slot, slot->raw, slot->deq, cols, kc,
-                                      row_stride, wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) {
-                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
-                goto fail;
-            }
+                                      row_stride, wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) goto fail;
             deq_busy = true;
 
             if (retired != NULL) {
@@ -398,7 +390,6 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
                 // D2 version. Wait for it while the current dequant continues.
                 if (add_busy) {
                     worker_pool_wait(accum_pool);
-                    stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
                     add_busy = false;
                 }
 
@@ -412,20 +403,14 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
                 add_state.residual_stride = residual_stride;
                 add_state.first = retired->ki == 0;
                 add_state.last = retired->ki == nk - 1;
-                add_state.traces = NULL; // Separate lane: do not share producer trace slots.
+                add_state.traces = &ctx->trace[producer_threads]; // Accumulator lane has disjoint trace slots.
 
-                add_info = j - slots;
-                stream_trace_start(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
-                if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) {
-                    stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
-                    goto fail;
-                }
+                if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) goto fail;
                 add_busy = true;
             }
 
             worker_pool_wait(ctx->worker_pool);
             deq_busy = false;
-            stream_trace_stop(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
 
             // The extra partial slot means the newly submitted accumulator
             // reads a different buffer from the one HMX is about to write.
@@ -452,15 +437,12 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
 
         // Drain the final HMX jobs and their corresponding asynchronous adds.
         for (int j = hex_smax(0, count - slots); j < count; ++j) {
-            stream_trace_start(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j);
             const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
-            stream_trace_stop(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j);
             hmx_stream_slot_t *retired = (hmx_stream_slot_t *)done.data;
             if (done.func != stream_hmx_worker || retired == NULL) goto fail;
 
             if (add_busy) {
                 worker_pool_wait(accum_pool);
-                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
                 add_busy = false;
             }
 
@@ -474,20 +456,14 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
             add_state.residual_stride = residual_stride;
             add_state.first = retired->ki == 0;
             add_state.last = retired->ki == nk - 1;
-            add_state.traces = NULL;
+            add_state.traces = &ctx->trace[producer_threads];
 
-            add_info = j;
-            stream_trace_start(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
-            if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) {
-                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
-                goto fail;
-            }
+            if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) goto fail;
             add_busy = true;
         }
 
         if (add_busy) {
             worker_pool_wait(accum_pool);
-            stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
             add_busy = false;
         }
     }
@@ -496,14 +472,8 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
     return 0;
 
 fail:
-    if (deq_busy) {
-        worker_pool_wait(ctx->worker_pool);
-        stream_trace_stop(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
-    }
-    if (add_busy) {
-        worker_pool_wait(accum_pool);
-        stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
-    }
+    if (deq_busy) worker_pool_wait(ctx->worker_pool);
+    if (add_busy) worker_pool_wait(accum_pool);
     while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
     while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
     worker_pool_release(&accum_pool);
