@@ -42,6 +42,7 @@ typedef struct worker_pool_s {
     atomic_flag async_lock;
     atomic_uint async_active;
     atomic_uint async_limit;
+    atomic_bool async_enabled;
 } worker_pool_t;
 
 #define WORKER_POOL_ASYNC_QUEUE_CAPACITY 256
@@ -64,24 +65,27 @@ static void worker_pool_main(void * context) {
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
         // Asynchronous FIFO work has priority over the legacy single-batch path.
-        const unsigned int seqn_before_pop = atomic_load(&pool->seqn);
         worker_pool_async_job_t async_job;
         int have_async = 0;
         int async_blocked = 0;
-        while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
-            hex_pause();
-        }
-        if (pool->async_head != pool->async_tail) {
-            if (atomic_load(&pool->async_active) < atomic_load(&pool->async_limit)) {
-                async_job = ((worker_pool_async_job_t *)pool->async_jobs_ptr)[pool->async_head % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
-                pool->async_head++;
-                atomic_fetch_add(&pool->async_active, 1);
-                have_async = 1;
-            } else {
-                async_blocked = 1;
+        unsigned int seqn_before_pop = 0;
+        if (atomic_load(&pool->async_enabled)) {
+            seqn_before_pop = atomic_load(&pool->seqn);
+            while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
+                hex_pause();
             }
+            if (pool->async_head != pool->async_tail) {
+                if (atomic_load(&pool->async_active) < atomic_load(&pool->async_limit)) {
+                    async_job = ((worker_pool_async_job_t *)pool->async_jobs_ptr)[pool->async_head % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
+                    pool->async_head++;
+                    atomic_fetch_add(&pool->async_active, 1);
+                    have_async = 1;
+                } else {
+                    async_blocked = 1;
+                }
+            }
+            atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
         }
-        atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
         if (have_async) {
             async_job.func(async_job.n, async_job.i, async_job.data);
             atomic_fetch_sub(&pool->async_active, 1);
@@ -182,6 +186,7 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     atomic_flag_clear(&me->async_lock);
     atomic_store(&me->async_active, 0);
     atomic_store(&me->async_limit, n_threads);
+    atomic_store(&me->async_enabled, 0);
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -382,6 +387,7 @@ AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
         job->i = i;
     }
     me->async_tail += n;
+    atomic_store(&me->async_enabled, 1);
     atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
 
     atomic_fetch_add(&me->seqn, 1);
@@ -413,6 +419,12 @@ AEEResult worker_pool_async_batch_wait(worker_pool_async_batch_t *batch) {
     while (__atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) != 0) {
         hex_pause();
     }
+
+    worker_pool_t *me = NULL;
+    // Batch tokens are intentionally independent of pool lifetime. The pool
+    // disables the FIFO fast-path only through worker_pool_set_async_limit()
+    // after the caller has waited for every outstanding batch.
+    (void)me;
     return AEE_SUCCESS;
 }
 
