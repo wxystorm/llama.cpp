@@ -22,6 +22,14 @@ typedef struct {
     unsigned int           id;
 } worker_context_t;
 
+typedef struct {
+    worker_callback_t func;
+    void * data;
+    worker_pool_batch_t * batch;
+    unsigned int n;
+    unsigned int i;
+} worker_pool_async_job_t;
+
 // internal structure kept in thread-local storage per instance of worker pool
 typedef struct worker_pool_s {
     worker_pool_job_t job[MAX_NUM_WORKERS];      // list of job descriptors
@@ -35,7 +43,33 @@ typedef struct worker_pool_s {
     atomic_uint n_pending;                       // number of pending jobs
     atomic_uint n_jobs;                          // number of current jobs
     atomic_bool killed;                          // threads need to exit
+
+    // Dedicated multi-batch FIFO mode. It is enabled only by init_async().
+    atomic_bool async_mode;
+    atomic_uint async_pending;
+    atomic_flag async_lock;
+    uint32_t async_head;
+    uint32_t async_tail;
+    worker_pool_async_job_t async_queue[WORKER_POOL_ASYNC_QUEUE_CAPACITY];
 } worker_pool_t;
+
+static int worker_pool_async_pop(worker_pool_t * pool, worker_pool_async_job_t * job) {
+    while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
+        hex_pause();
+    }
+
+    const uint32_t head = pool->async_head;
+    const uint32_t tail = pool->async_tail;
+    if (head == tail) {
+        atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
+        return 0;
+    }
+
+    *job = pool->async_queue[head & (WORKER_POOL_ASYNC_QUEUE_CAPACITY - 1)];
+    pool->async_head = head + 1;
+    atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
+    return 1;
+}
 
 static void worker_pool_main(void * context) {
     worker_context_t * me   = (worker_context_t *) context;
@@ -46,6 +80,26 @@ static void worker_pool_main(void * context) {
     unsigned int prev_seqn = 0;
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
+        if (atomic_load(&pool->async_mode)) {
+            // Capture the wake generation before checking the FIFO. If a
+            // submit races with the empty check, futex_wait observes the
+            // changed generation and cannot lose the wakeup.
+            const unsigned int seqn = atomic_load(&pool->seqn);
+            worker_pool_async_job_t job;
+            if (worker_pool_async_pop(pool, &job)) {
+                job.func(job.n, job.i, job.data);
+                __atomic_sub_fetch(&job.batch->pending, 1u, __ATOMIC_RELEASE);
+                atomic_fetch_sub(&pool->async_pending, 1u);
+                continue;
+            }
+
+            qurt_hvx_unlock();
+            if (atomic_load(&pool->killed)) break;
+            if (atomic_load(&pool->seqn) != seqn) continue;
+            qurt_futex_wait(&pool->seqn, seqn);
+            continue;
+        }
+
         unsigned int seqn = atomic_load(&pool->seqn);
         if (seqn == prev_seqn) {
             // drop HVX context while spinning
@@ -64,23 +118,21 @@ static void worker_pool_main(void * context) {
         prev_seqn = seqn;
         poll_cnt  = WORKER_POOL_POLL_COUNT;
 
-        // New job
+        // Legacy single-batch job dispatch.
         unsigned int n = atomic_load(&pool->n_jobs);
         unsigned int i = atomic_fetch_add(&pool->next_job, 1);
         if (i >= n) {
-            // Spurious wakeup
             continue;
         }
 
         pool->job[i].func(n, i, pool->job[i].data);
-
         atomic_fetch_sub(&pool->n_pending, 1);
     }
 
     FARF(HIGH, "worker-pool: thread %u stopped", me->id);
 }
 
-AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint32_t n_threads, uint32_t stack_size) {
+static AEEResult worker_pool_init_internal(worker_pool_context_t * context, uint32_t n_threads, uint32_t stack_size, int async_mode) {
     int err = 0;
 
     if (NULL == context) {
@@ -120,6 +172,11 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     me->next_job  = 0;
     me->seqn      = 0;
     me->killed    = 0;
+    me->async_mode = async_mode != 0;
+    me->async_pending = 0;
+    me->async_head = 0;
+    me->async_tail = 0;
+    atomic_flag_clear(&me->async_lock);
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -164,8 +221,16 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     return AEE_SUCCESS;
 }
 
+AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint32_t n_threads, uint32_t stack_size) {
+    return worker_pool_init_internal(context, n_threads, stack_size, 0);
+}
+
 AEEResult worker_pool_init(worker_pool_context_t * context, uint32_t n_threads) {
     return worker_pool_init_with_stack_size(context, n_threads, WORKER_THREAD_STACK_SZ);
+}
+
+AEEResult worker_pool_init_async(worker_pool_context_t * context, uint32_t n_threads) {
+    return worker_pool_init_internal(context, n_threads, WORKER_THREAD_STACK_SZ, 1);
 }
 
 // clean up worker pool
@@ -175,6 +240,13 @@ void worker_pool_release(worker_pool_context_t * context) {
     // if no worker pool exists, return error.
     if (NULL == me) {
         return;
+    }
+
+    if (atomic_load(&me->async_mode)) {
+        // Drain accepted work before destroying worker state or batch tokens.
+        while (atomic_load(&me->async_pending) != 0) {
+            hex_pause();
+        }
     }
 
     atomic_store(&me->killed, 1);
@@ -203,6 +275,10 @@ AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t 
     if (NULL == me) {
         FARF(ERROR, "worker-pool: invalid context");
         return AEE_EBADPARM;
+    }
+    if (atomic_load(&me->async_mode)) {
+        FARF(ERROR, "worker-pool: legacy run_jobs used on multi-batch async pool");
+        return AEE_EBADSTATE;
     }
 
     if (n > me->n_threads) {
@@ -254,6 +330,10 @@ AEEResult worker_pool_run_jobs_async(worker_pool_context_t context, worker_pool_
         FARF(ERROR, "worker-pool: invalid async job request");
         return AEE_EBADPARM;
     }
+    if (atomic_load(&me->async_mode)) {
+        FARF(ERROR, "worker-pool: legacy single-batch API used on multi-batch async pool");
+        return AEE_EBADSTATE;
+    }
     if (n > me->n_threads) {
         FARF(ERROR, "worker-pool: invalid async job count %u for n-threads %u", n, me->n_threads);
         return AEE_EBADPARM;
@@ -287,16 +367,104 @@ AEEResult worker_pool_run_func_async(worker_pool_context_t context, worker_callb
 // Read-only completion query for the existing one-batch asynchronous API.
 int worker_pool_done(worker_pool_context_t context) {
     worker_pool_t *me = (worker_pool_t *)context;
-    return me != NULL && atomic_load(&me->n_pending) == 0;
+    if (me == NULL) return 1;
+    return atomic_load(&me->async_mode)
+        ? atomic_load(&me->async_pending) == 0
+        : atomic_load(&me->n_pending) == 0;
 }
 
 AEEResult worker_pool_wait(worker_pool_context_t context) {
     worker_pool_t * me = (worker_pool_t *) context;
     if (NULL == me) return AEE_EBADPARM;
-    while (atomic_load(&me->n_pending) != 0) {
-        hex_pause();
+    if (atomic_load(&me->async_mode)) {
+        while (atomic_load(&me->async_pending) != 0) hex_pause();
+    } else {
+        while (atomic_load(&me->n_pending) != 0) hex_pause();
     }
     return AEE_SUCCESS;
+}
+
+static AEEResult worker_pool_submit_async(worker_pool_context_t context,
+                                          worker_pool_job_t * jobs,
+                                          worker_callback_t func,
+                                          void * data,
+                                          unsigned int n,
+                                          worker_pool_batch_t * batch) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    if (me == NULL || batch == NULL || n == 0 ||
+        n > WORKER_POOL_ASYNC_QUEUE_CAPACITY ||
+        (jobs == NULL && func == NULL) ||
+        !atomic_load(&me->async_mode)) {
+        return AEE_EBADPARM;
+    }
+
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&batch->pending, &expected, n, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        FARF(ERROR, "worker-pool: batch token is already in use");
+        return AEE_EBADSTATE;
+    }
+
+    while (atomic_flag_test_and_set_explicit(&me->async_lock, memory_order_acquire)) {
+        hex_pause();
+    }
+
+    const uint32_t used = me->async_tail - me->async_head;
+    if (used + n > WORKER_POOL_ASYNC_QUEUE_CAPACITY) {
+        atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
+        __atomic_store_n(&batch->pending, 0u, __ATOMIC_RELEASE);
+        return AEE_EBADSTATE;
+    }
+
+    for (unsigned int i = 0; i < n; ++i) {
+        worker_pool_async_job_t * entry =
+            &me->async_queue[(me->async_tail + i) & (WORKER_POOL_ASYNC_QUEUE_CAPACITY - 1)];
+        entry->func = jobs ? jobs[i].func : func;
+        entry->data = jobs ? jobs[i].data : data;
+        entry->batch = batch;
+        entry->n = n;
+        entry->i = i;
+    }
+
+    me->async_tail += n;
+    atomic_fetch_add(&me->async_pending, n);
+    atomic_fetch_add(&me->seqn, 1);
+    atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
+
+    qurt_futex_wake(&me->seqn, me->n_threads);
+    return AEE_SUCCESS;
+}
+
+AEEResult worker_pool_submit_jobs_async(worker_pool_context_t context,
+                                        worker_pool_job_t * jobs,
+                                        unsigned int n,
+                                        worker_pool_batch_t * batch) {
+    if (jobs == NULL) return AEE_EBADPARM;
+    return worker_pool_submit_async(context, jobs, NULL, NULL, n, batch);
+}
+
+AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
+                                        worker_callback_t func,
+                                        void * data,
+                                        unsigned int n,
+                                        worker_pool_batch_t * batch) {
+    return worker_pool_submit_async(context, NULL, func, data, n, batch);
+}
+
+int worker_pool_batch_done(const worker_pool_batch_t * batch) {
+    return batch == NULL || __atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) == 0;
+}
+
+AEEResult worker_pool_batch_wait(worker_pool_batch_t * batch) {
+    if (batch == NULL) return AEE_EBADPARM;
+    while (__atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) != 0) hex_pause();
+    return AEE_SUCCESS;
+}
+
+unsigned int worker_pool_async_pending(worker_pool_context_t context) {
+    worker_pool_t * me = (worker_pool_t *) context;
+    return me == NULL || !atomic_load(&me->async_mode)
+        ? 0 : atomic_load(&me->async_pending);
 }
 
 AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio) {
