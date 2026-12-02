@@ -1,9 +1,8 @@
-// Opt-in FFN-down experiment. Included after existing K-split helpers.
-// No production-path change. One producer uses the existing synchronous HVX
-// worker pool; HMX has its own queue. Never submit nested worker_pool calls.
-// All slots have independent raw/FP16/partial storage. Activation slots are
-// keyed by K-group; retire before reuse. Direct DDR HVX activation preparation
-// avoids interfering with the outstanding weight DMA queue.
+// Opt-in FFN-down experiments. D/P preserve the original synchronous HVX
+// producer; E uses asynchronous dequant and a separate accumulator worker pool.
+// HMX retains its own queue. Each worker pool permits one outstanding batch.
+// Weight and partial-output slots have independent lifetimes; activation slots
+// are keyed by K-group and are not reused until their HMX consumers retire.
 #ifndef HMX_KSPLIT_STREAM_H
 #define HMX_KSPLIT_STREAM_H
 
