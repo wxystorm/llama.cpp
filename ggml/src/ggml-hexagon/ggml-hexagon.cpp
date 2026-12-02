@@ -3390,13 +3390,17 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
             std::strstr(src0->name, ".ffn_down.weight") != nullptr) {
         char mode_char = 0;
         int kc = 0, nc = 0, at = 0, region_n = 0, consumed = 0;
-        int slots = 0, dq = 0, add = 0;
-        const bool stream = *ksplit == 'D' || *ksplit == 'P' || *ksplit == 'E';
-        const int parsed = stream
-            ? std::sscanf(ksplit, "%c,%d,%d,%d,%d,%d,%d,%d%n",
-                          &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &consumed)
-            : std::sscanf(ksplit, "%c,%d,%d,%d,%d%n",
-                          &mode_char, &kc, &nc, &at, &region_n, &consumed);
+        int slots = 0, dq = 0, add = 0, add_depth = 0;
+        const bool fifo = *ksplit == 'F';
+        const bool stream = *ksplit == 'D' || *ksplit == 'P' || *ksplit == 'E' || fifo;
+        const int parsed = fifo
+            ? std::sscanf(ksplit, "%c,%d,%d,%d,%d,%d,%d,%d,%d%n",
+                          &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &add_depth, &consumed)
+            : stream
+                ? std::sscanf(ksplit, "%c,%d,%d,%d,%d,%d,%d,%d%n",
+                              &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &consumed)
+                : std::sscanf(ksplit, "%c,%d,%d,%d,%d%n",
+                              &mode_char, &kc, &nc, &at, &region_n, &consumed);
         if (parsed != (stream ? 8 : 5) || ksplit[consumed] != '\0' ||
                 (!stream && mode_char != 'B' && mode_char != 'C') ||
                 (stream && mode_char != 'D' && mode_char != 'P' && mode_char != 'E') ||
@@ -3405,15 +3409,19 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                 nc <= 0 || nc > region_n || nc % 32 || at < 1 || at > n_threads ||
                 (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
                             dq < 1 || dq > n_threads || add < 1 || add > n_threads ||
-                            (mode_char == 'E' && (std::max(at, dq) + add > n_threads))))) {
+                            ((mode_char == 'E' || fifo) && (std::max(at, dq) + add > n_threads)) ||
+                            (fifo && (add_depth < 1 || add_depth > 7))))) {
             GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E,kc,nc,at,region,slots,deq,add; E requires max(at,deq)+add<=n_threads)\n", ksplit);
         }
-        const int mode = stream ? (mode_char == 'E' ? HTP_MM_KSPLIT_STREAM_ASYNC : HTP_MM_KSPLIT_STREAM) :
+        const int mode = fifo ? HTP_MM_KSPLIT_STREAM_FIFO :
+                         stream ? (mode_char == 'E' ? HTP_MM_KSPLIT_STREAM_ASYNC : HTP_MM_KSPLIT_STREAM) :
                          mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
-        const size_t exact = mode == HTP_MM_KSPLIT_STREAM_ASYNC
-            ? htp_mm_stream_async_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
-            : stream ? htp_mm_stream_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
-                     : htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n, at, aligned_tile_size);
+        const size_t exact = fifo
+            ? htp_mm_stream_fifo_vtcm_size(ne11, kc, nc, region_n, slots, add_depth, aligned_tile_size)
+            : mode == HTP_MM_KSPLIT_STREAM_ASYNC
+                ? htp_mm_stream_async_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
+                : stream ? htp_mm_stream_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
+                         : htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n, at, aligned_tile_size);
         if (exact > vtcm_budget) {
             GGML_ABORT("FFN-down K-split exceeds VTCM: exact=%zu budget=%zu\n", exact, vtcm_budget);
         }
@@ -3430,9 +3438,10 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         kparams->src1_row_size = kc * sizeof(float);
         kparams->vtcm_src2_size = htp_mm_ksplit_acc_bytes(mode, ne11, region_n);
         if (stream) {
-            kparams->vtcm_src3_size = slots | (dq << 8) | (add << 16) | ((mode_char == 'P') << 24);
-            GGML_LOG_INFO("[HEX_STREAM_CONFIG] mode=%c slots=%d deq_threads=%d add_threads=%d act_threads=%d exact_bytes=%zu\\n",
-                          mode_char, slots, dq, add, at, exact);
+            kparams->vtcm_src3_size = slots | (dq << 8) | (add << 16) |
+                                      (fifo ? (add_depth << 24) : ((mode_char == 'P') << 24));
+            GGML_LOG_INFO("[HEX_STREAM_CONFIG] mode=%c slots=%d deq_threads=%d add_threads=%d add_depth=%d act_threads=%d exact_bytes=%zu\\n",
+                          mode_char, slots, dq, add, add_depth, at, exact);
         }
         kparams->vtcm_size = exact;
         GGML_LOG_INFO("[HEX_FFN_DOWN_KSPLIT] backend=%s mode=%c type=%s K=%d M=%d N=%d kc=%d nc=%d region_n=%d"
