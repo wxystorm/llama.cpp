@@ -446,6 +446,15 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         return err;
     }
 
+    // A second persistent pool is reserved for the opt-in asynchronous
+    // accumulator lane. It is idle for all existing execution paths.
+    ctx->accum_pool = NULL;
+    err = worker_pool_init(&ctx->accum_pool, n_hvx);
+    if (err != AEE_SUCCESS) {
+        FARF(ERROR, "Unable to create optional accumulator worker pool (D2 disabled)");
+        ctx->accum_pool = NULL;
+    }
+
     FARF(HIGH, "session %u started: n-hvx %u vtcm-size %zu vtcm-rctx %u n-threads %u thread-id %d thread-prio %d \n",
          sess_id, hw_nhvx, ctx->vtcm_size, ctx->vtcm_rctx, ctx->n_threads, ctx->thread_id, ctx->thread_prio);
 
@@ -474,6 +483,10 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
     if (ctx->worker_pool) {
         // Release worker pool
         worker_pool_release(&ctx->worker_pool);
+    }
+
+    if (ctx->accum_pool) {
+        worker_pool_release(&ctx->accum_pool);
     }
 
     for (int i = 0; i < ctx->n_threads; i++) {
