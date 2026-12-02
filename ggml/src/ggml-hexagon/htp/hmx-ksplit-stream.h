@@ -14,10 +14,10 @@ typedef struct {
 } hmx_stream_slot_t;
 
 static void stream_trace_start(struct htp_context *ctx, int id, unsigned info) {
-    htp_trace_event_start(ctx->trace ? &ctx->trace[0] : NULL, id, info & 0x7fff);
+    htp_trace_event_start(&ctx->trace[0], id, info & 0x7fff);
 }
 static void stream_trace_stop(struct htp_context *ctx, int id, unsigned info) {
-    htp_trace_event_stop(ctx->trace ? &ctx->trace[0] : NULL, id, info & 0x7fff);
+    htp_trace_event_stop(&ctx->trace[0], id, info & 0x7fff);
 }
 
 #define HTP_STREAM_PROBE_REPS 16
