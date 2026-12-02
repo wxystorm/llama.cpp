@@ -828,7 +828,9 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                                 scales, m / 32, cols / 32, kt);
             if (!hmx_queue_push(ctx->hmx_queue,
                                 hmx_queue_make_desc(stream_fifo_hmx_worker, slot))) goto fail;
-            if (j == 0) FARF(HIGH, "D3 FIFO first HMX job submitted");
+            if (j == 0) {
+                FARF(HIGH, "D3 FIFO first HMX job submitted");
+            }
 
             // The raw buffer is free after dequantization, even while HMX reads
             // the independent FP16 buffer. Prefetch the next job for this slot.
