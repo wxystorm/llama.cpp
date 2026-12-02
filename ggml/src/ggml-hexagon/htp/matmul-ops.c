@@ -2398,6 +2398,13 @@ static void ksplit_fp32_epilogue(struct htp_context *ctx, const __fp16 *partial,
     }
 }
 
+static AEEResult ksplit_fp32_epilogue_submit(worker_pool_context_t pool,
+                                             ksplit_fp32_epilogue_t *s,
+                                             int n_threads) {
+    const int tasks = hex_smin(s->ntiles, n_threads);
+    return worker_pool_run_func_async(pool, ksplit_fp32_epilogue_worker, s, tasks);
+}
+
 typedef struct {
     hmx_matmul_job_t mm;
     const __fp16 *eye;
