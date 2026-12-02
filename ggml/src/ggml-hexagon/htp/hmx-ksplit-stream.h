@@ -316,6 +316,12 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
 
+    // DMA may overlap activation preparation in D2. Its queue normally shares
+    // trace[0] with producer worker 0, so disable only DMA event recording for
+    // this operator to keep the per-lane trace records race-free.
+    struct htp_thread_trace *saved_dma_trace = ctx->dma[0]->trace;
+    ctx->dma[0]->trace = NULL;
+
     float *accum = (float *)ctx->vtcm_base;
     uint8_t *p = (uint8_t *)ctx->vtcm_base + acc_bytes;
     __fp16 *scales = (__fp16 *)p;
@@ -475,6 +481,7 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
         }
     }
 
+    ctx->dma[0]->trace = saved_dma_trace;
     return 0;
 
 fail:
@@ -482,6 +489,7 @@ fail:
     if (add_busy) worker_pool_wait(accum_pool);
     while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
     while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
+    ctx->dma[0]->trace = saved_dma_trace;
     FARF(ERROR, "FFN-down async stream queue failure");
     return HTP_STATUS_KSPLIT_QUEUE;
 }
