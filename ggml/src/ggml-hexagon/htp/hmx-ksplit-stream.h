@@ -502,6 +502,7 @@ typedef struct {
     uint8_t *raw;
     __fp16 *deq;
     __fp16 *act;
+    __fp16 *part;
     hmx_matmul_job_t job;
     tiled_dequantize_state_t deq_state;
     activation_transfer_task_state_t act_state;
@@ -748,7 +749,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
                 hmx_stream_fifo_weight_slot_t *retired = (hmx_stream_fifo_weight_slot_t *)done.data;
                 if (done.func != stream_fifo_hmx_worker || retired == NULL) goto fail;
                 hmx_stream_fifo_partial_slot_t *partial = &partial_ring[retired->part_idx];
-                if (stream_fifo_submit_accum(ctx, partial, retired->job.output,
+                if (stream_fifo_submit_accum(ctx, partial, retired->part,
                         accum + (size_t)m * retired->col, rdst + retired->col,
                         rres ? rres + retired->col : NULL, &next_k[retired->col / nc],
                         retired->ki, m, retired->cols, dst_stride, residual_stride,
@@ -802,7 +803,8 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
             slot->col = col;
             slot->cols = cols;
             slot->part_idx = part_idx;
-            hmx_matmul_job_init(&slot->job, partial->data, act_slot->act, slot->deq,
+            slot->part = partial->data;
+            hmx_matmul_job_init(&slot->job, slot->part, act_slot->act, slot->deq,
                                 scales, m / 32, cols / 32, kt);
             if (!hmx_queue_push(ctx->hmx_queue,
                                 hmx_queue_make_desc(stream_fifo_hmx_worker, slot))) goto fail;
