@@ -3391,7 +3391,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         char mode_char = 0;
         int kc = 0, nc = 0, at = 0, region_n = 0, consumed = 0;
         int slots = 0, dq = 0, add = 0;
-        const bool stream = *ksplit == 'D' || *ksplit == 'P';
+        const bool stream = *ksplit == 'D' || *ksplit == 'P' || *ksplit == 'E';
         const int parsed = stream
             ? std::sscanf(ksplit, "%c,%d,%d,%d,%d,%d,%d,%d%n",
                           &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &consumed)
@@ -3399,18 +3399,21 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                           &mode_char, &kc, &nc, &at, &region_n, &consumed);
         if (parsed != (stream ? 8 : 5) || ksplit[consumed] != '\0' ||
                 (!stream && mode_char != 'B' && mode_char != 'C') ||
+                (stream && mode_char != 'D' && mode_char != 'P' && mode_char != 'E') ||
                 kc <= 0 || kc >= ne00_padded || kc % (stream ? 32 : QK_K) || ne00_padded % kc ||
                 region_n <= 0 || region_n > ne01_padded || region_n % 32 || ne01_padded % region_n ||
                 nc <= 0 || nc > region_n || nc % 32 || at < 1 || at > n_threads ||
                 (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
-                            dq < 1 || dq > n_threads || add < 1 || add > n_threads))) {
+                            dq < 1 || dq > n_threads || add < 1 || add > n_threads ||
+                            (mode_char == 'E' && dq + add > n_threads)))) {
             GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P,kc,nc,at,region,slots,deq,add)\n", ksplit);
         }
-        const int mode = stream ? HTP_MM_KSPLIT_STREAM :
+        const int mode = stream ? (mode_char == 'E' ? HTP_MM_KSPLIT_STREAM_ASYNC : HTP_MM_KSPLIT_STREAM) :
                          mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
-        const size_t exact = stream
-            ? htp_mm_stream_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
-            : htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n, at, aligned_tile_size);
+        const size_t exact = mode == HTP_MM_KSPLIT_STREAM_ASYNC
+            ? htp_mm_stream_async_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
+            : stream ? htp_mm_stream_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
+                     : htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n, at, aligned_tile_size);
         if (exact > vtcm_budget) {
             GGML_ABORT("FFN-down K-split exceeds VTCM: exact=%zu budget=%zu\n", exact, vtcm_budget);
         }
