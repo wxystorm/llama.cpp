@@ -1,5 +1,6 @@
 // Opt-in FFN-down experiments. D/P preserve the original synchronous HVX
 // producer; E uses asynchronous dequant and a separate accumulator worker pool.
+// F uses coordinator-owned bounded rings, with one active batch per HVX lane.
 // HMX retains its own queue. Each worker pool permits one outstanding batch.
 // Weight and partial-output slots have independent lifetimes; activation slots
 // are keyed by K-group and are not reused until their HMX consumers retire.
@@ -496,152 +497,28 @@ fail:
 
 
 
-// D3 FIFO slots. Producer batches and accumulator batches are independent
-// asynchronous FIFO submissions; each batch owns its state until completion.
-typedef struct {
-    uint8_t *raw;
-    __fp16 *deq;
-    __fp16 *act;
-    __fp16 *part;
-    hmx_matmul_job_t job;
-    tiled_dequantize_state_t deq_state;
-    activation_transfer_task_state_t act_state;
-    worker_pool_async_batch_t deq_batch;
-    worker_pool_async_batch_t act_batch;
-    int deq_submitted;
-    int act_submitted;
-    int act_ki;
-    int ki, col, cols, part_idx;
-} hmx_stream_fifo_weight_slot_t;
+// D3-S: retain the proven E-mode worker pool and move queued work to the
+// coordinator. A queue entry is represented by its monotonically increasing
+// job index. Only the coordinator mutates ownership counters or descriptors.
+// No new futex protocol, per-worker spin lock, or K dependency busy-wait.
+//
+// Weight ring: raw can be reused after dequant, FP16 W after HMX retirement.
+// Partial ring: HMX reserves a slot at issue and releases it after add.
+// Global FIFO retirement/accumulation preserves per-column K order.
 
-typedef struct {
-    ksplit_fp32_epilogue_t epilogue;
-    worker_pool_async_batch_t batch;
-    uint32_t remaining;
-    uint32_t *next_k;
-    uint32_t expected_k;
-    uint32_t *abort_flag;
-    int busy;
-} hmx_stream_fifo_accum_slot_t;
-
-typedef struct {
-    __fp16 *data;
-    hmx_stream_fifo_accum_slot_t accum;
-} hmx_stream_fifo_partial_slot_t;
-
-static void stream_fifo_hmx_worker(void *arg) {
-    hmx_stream_fifo_weight_slot_t *slot = (hmx_stream_fifo_weight_slot_t *)arg;
-    hmx_matmul_worker_fn(&slot->job);
-}
-
-static void stream_fifo_accum_worker(unsigned int n, unsigned int i, void *arg) {
-    hmx_stream_fifo_accum_slot_t *slot = (hmx_stream_fifo_accum_slot_t *)arg;
-    // The dispatcher enforces the K dependency before submission. Never
-    // occupy an accumulator worker while waiting for another queued batch.
-    if (__atomic_load_n(slot->abort_flag, __ATOMIC_ACQUIRE) != 0) return;
-
-    ksplit_fp32_epilogue_worker(n, i, &slot->epilogue);
-    if (__atomic_sub_fetch(&slot->remaining, 1u, __ATOMIC_ACQ_REL) == 0) {
-        __atomic_store_n(slot->next_k, slot->expected_k + 1u, __ATOMIC_RELEASE);
+static bool stream_fifo_dma_ready(dma_queue *q, int cols) {
+#if __HVX_ARCH__ >= 75
+    (void)cols;
+    const unsigned int need = 1;
+#else
+    const unsigned int need = cols / 32;
+#endif
+    if (dma_queue_depth(q) < need) return false;
+    for (unsigned int i = 0; i < need; ++i) {
+        const volatile dma_descriptor_2d *d = &q->desc[(q->pop_idx + i) & q->idx_mask];
+        if (!d->done) return false;
     }
-}
-
-static AEEResult stream_fifo_submit_dequant(struct htp_context *ctx,
-                                             hmx_stream_fifo_weight_slot_t *slot,
-                                             int n_cols, int kc, size_t row_stride,
-                                             int wtype, int n_k_tiles,
-                                             struct fastdiv_values n_k_tiles_div,
-                                             worker_callback_t worker, int n_threads) {
-    tiled_dequantize_state_t *state = &slot->deq_state;
-    const size_t n_col_tiles = n_cols / HTP_MM_HMX_TILE_N_COLS;
-    const size_t n_tot_tiles = n_col_tiles * n_k_tiles;
-    const size_t tiles_per_task = n_threads == 1 ? n_tot_tiles : hmx_ceil_div(n_tot_tiles, n_threads);
-    state->n_tasks = (n_tot_tiles + tiles_per_task - 1) / tiles_per_task;
-    state->n_tot_tiles = n_tot_tiles;
-    state->n_tiles_per_task = tiles_per_task;
-    state->dst = slot->deq;
-    state->src = slot->raw;
-    state->n_cols = n_cols;
-    state->k_block = kc;
-    state->row_stride = row_stride;
-    state->weight_type = wtype;
-    state->n_k_tiles = n_k_tiles;
-    state->n_k_tiles_div = n_k_tiles_div;
-    state->traces = NULL; // Multiple batches may execute concurrently on this pool.
-    state->ctx = ctx;
-    state->tile_size = htp_mm_get_weight_tile_size(wtype);
-    state->aligned_tile_size = htp_mm_get_weight_aligned_tile_size(wtype);
-    const int tasks = hex_smin((int)state->n_tasks, n_threads);
-    __atomic_store_n(&slot->deq_batch.pending, 0u, __ATOMIC_RELEASE);
-    return worker_pool_submit_func_async(ctx->worker_pool, worker, state, tasks, &slot->deq_batch);
-}
-
-static AEEResult stream_fifo_submit_activation(struct htp_context *ctx,
-                                                hmx_stream_fifo_weight_slot_t *slot,
-                                                const float *activation, int m, int kc,
-                                                int act_stride, int act_threads) {
-    activation_transfer_task_state_t *state = &slot->act_state;
-    const size_t chunks_per_task = act_threads == 1 ? (size_t)m : 32;
-    state->n_tot_chunks = m;
-    state->n_chunks_per_task = chunks_per_task;
-    state->n_tasks = (m + chunks_per_task - 1) / chunks_per_task;
-    state->dst = slot->act;
-    state->src = activation + slot->act_ki * kc;
-    state->k_block = kc;
-    state->k_stride = act_stride;
-    state->k_valid = kc;
-    state->traces = NULL;
-    state->ctx = ctx;
-    state->vtcm_f32_act = NULL;
-    state->vtcm_f32_act_bytes_per_thread = 0;
-    state->dma_step_rows = 2;
-    state->dma_step_rows_shift = 1;
-    const int tasks = hex_smin(act_threads, (int)state->n_tasks);
-    __atomic_store_n(&slot->act_batch.pending, 0u, __ATOMIC_RELEASE);
-    return worker_pool_submit_func_async(ctx->worker_pool, transfer_activation_chunk_worker_fn,
-                                         state, tasks, &slot->act_batch);
-}
-
-static AEEResult stream_fifo_submit_accum(struct htp_context *ctx,
-                                           hmx_stream_fifo_partial_slot_t *partial,
-                                           const __fp16 *part, float *accum,
-                                           float *dst, const float *residual,
-                                           uint32_t *next_k, uint32_t ki,
-                                           hmx_stream_fifo_partial_slot_t *previous,
-                                           int m, int nc, int dst_stride,
-                                           uint32_t residual_stride,
-                                           bool first, bool last, int add_threads,
-                                           uint32_t *abort_flag) {
-    hmx_stream_fifo_accum_slot_t *slot = &partial->accum;
-    if (slot->busy) return AEE_EBADSTATE;
-    if (__atomic_load_n(next_k, __ATOMIC_ACQUIRE) != ki) {
-        // Only the preceding K partial for this output column is a dependency.
-        // A reused slot implies its preceding batch has already completed.
-        if (previous == NULL || !previous->accum.busy ||
-            previous->accum.next_k != next_k ||
-            previous->accum.expected_k + 1u != ki) {
-            FARF(ERROR, "D3 K dependency missing: expected=%u ready=%u", ki,
-                 __atomic_load_n(next_k, __ATOMIC_ACQUIRE));
-            return AEE_EBADSTATE;
-        }
-        worker_pool_async_batch_wait(&previous->accum.batch);
-        if (__atomic_load_n(next_k, __ATOMIC_ACQUIRE) != ki) return AEE_EBADSTATE;
-    }
-    slot->epilogue = (ksplit_fp32_epilogue_t) {
-        .partial = part, .accum = accum, .dst = dst, .residual = residual,
-        .ntiles = (m / 32) * (nc / 32), .nct = nc / 32,
-        .dst_stride = dst_stride, .residual_stride = residual_stride,
-        .first = first, .last = last, .traces = NULL,
-    };
-    slot->remaining = (uint32_t)add_threads;
-    slot->next_k = next_k;
-    slot->expected_k = ki;
-    slot->abort_flag = abort_flag;
-    __atomic_store_n(&slot->batch.pending, 0u, __ATOMIC_RELEASE);
-    const AEEResult ret = worker_pool_submit_func_async(ctx->accum_pool,
-        stream_fifo_accum_worker, slot, add_threads, &slot->batch);
-    if (ret == AEE_SUCCESS) slot->busy = 1;
-    return ret;
+    return true;
 }
 
 static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const float *residual,
@@ -666,10 +543,9 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
     const size_t w_bytes = hex_align_up((size_t)kc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
     const size_t o_bytes = hex_align_up((size_t)m * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
     const size_t acc_bytes = htp_mm_ksplit_acc_bytes(HTP_MM_KSPLIT_STREAM_FIFO, m, region_n);
-    const size_t total = htp_mm_stream_fifo_vtcm_size(m, kc, nc, region_n, slots,
-                                                       add_depth, tile_size);
+    const size_t total = htp_mm_stream_fifo_vtcm_size(m, kc, nc, region_n, slots, add_depth, tile_size);
     if (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS || add_depth < 1 || add_depth > 7 ||
-        producer_threads + add > (int)ctx->n_threads || nj > 160) {
+        at < 1 || dq < 1 || add < 1 || producer_threads + add > (int)ctx->n_threads) {
         return HTP_STATUS_KSPLIT_THREADS;
     }
     if (total > ctx->vtcm_size) return HTP_STATUS_KSPLIT_BUDGET;
@@ -680,212 +556,217 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
 
+    // ERROR severity intentionally survives the release FARF macro. These
+    // diagnostic messages are not kernel errors unless labeled stall/failure.
+    FARF(ERROR, "D3S enter slots=%d parts=%d jobs=%d dq=%d add=%d", slots, part_slots, count, dq, add);
     if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
         worker_pool_release(&ctx->accum_pool);
         ctx->accum_pool_threads = 0;
     }
     if (ctx->accum_pool == NULL) {
         if (worker_pool_init(&ctx->accum_pool, add) != AEE_SUCCESS) {
-            FARF(ERROR, "FFN-down D3: unable to initialize accumulator FIFO workers");
+            FARF(ERROR, "D3S accumulator pool initialization failed");
             return HTP_STATUS_KSPLIT_THREADS;
         }
         ctx->accum_pool_threads = (uint32_t)add;
     }
-    if (worker_pool_set_async_limit(ctx->worker_pool, producer_threads) != AEE_SUCCESS) {
-        return HTP_STATUS_KSPLIT_THREADS;
-    }
+    worker_pool_context_t accum_pool = ctx->accum_pool;
+    if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
+    FARF(ERROR, "D3S pool ready");
+
+    // Same trace ownership as E: producer and accumulator have disjoint
+    // logical trace lanes. The coordinator does not share DMA trace[0].
+    struct htp_thread_trace *saved_dma_trace = ctx->dma[0]->trace;
+    ctx->dma[0]->trace = NULL;
 
     float *accum = (float *)ctx->vtcm_base;
     uint8_t *p = (uint8_t *)ctx->vtcm_base + acc_bytes;
     __fp16 *scales = (__fp16 *)p;
     p += HTP_MM_HMX_TILE_SIZE;
-
-    hmx_stream_fifo_weight_slot_t ring[HTP_MM_STREAM_MAX_SLOTS];
-    hmx_stream_fifo_partial_slot_t partial_ring[HTP_MM_STREAM_MAX_SLOTS + 7];
+    hmx_stream_slot_t ring[HTP_MM_STREAM_MAX_SLOTS];
+    __fp16 *part_ring[HTP_MM_STREAM_MAX_SLOTS + 7];
     memset(ring, 0, sizeof(ring));
-    memset(partial_ring, 0, sizeof(partial_ring));
     for (int i = 0; i < slots; ++i) {
         ring[i].act = (__fp16 *)p; p += a_bytes;
         ring[i].raw = p; p += q_bytes;
         ring[i].deq = (__fp16 *)p; p += w_bytes;
-        ring[i].act_ki = -1;
     }
     for (int i = 0; i < part_slots; ++i) {
-        partial_ring[i].data = (__fp16 *)p;
-        p += o_bytes;
+        part_ring[i] = (__fp16 *)p; p += o_bytes;
     }
 
     hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
     worker_callback_t dequant = wtype == HTP_TYPE_Q6_K
-        ? dequantize_tiled_worker_loop_q6_k
-        : dequantize_tiled_worker_loop_q4_1;
-    uint32_t abort_flag = 0;
-    // Keep dependency storage alive on error paths until all callbacks drain.
-    uint32_t next_k[160];
+        ? dequantize_tiled_worker_loop_q6_k : dequantize_tiled_worker_loop_q4_1;
+
+    // Each lane has precisely one submitted batch; queued descriptors are
+    // implicit in the ring counters. States remain live until completion.
+    enum { PROD_IDLE, PROD_ACT, PROD_DEQ } producer = PROD_IDLE;
+    bool add_busy = false;
+    activation_transfer_task_state_t act_state;
+    ksplit_fp32_epilogue_t add_state;
 
     for (int region = 0; region < n; region += region_n) {
         float *rdst = dst + region;
         const float *rres = residual ? residual + region : NULL;
-        for (int c = 0; c < nj; ++c) __atomic_store_n(&next_k[c], 0u, __ATOMIC_RELAXED);
-        for (int i = 0; i < slots; ++i) ring[i].act_ki = -1;
-        FARF(HIGH, "D3 FIFO region=%d begin slots=%d parts=%d dq=%d add=%d", region, slots, part_slots, dq, add);
+        int prefetched = 0, prepared = 0, issued = 0, retired = 0, added = 0;
+        int act_ready_ki = -1;
+        uint32_t idle_polls = 0;
+        uint64_t idle_since = 0;
+        bool stall_reported = false;
 
-        // Prime the raw-weight DMA ring.
-        const int initial = hex_smin(slots, count);
-        for (int j = 0; j < initial; ++j) {
-            const int col = (j % nj) * nc;
-            const int cols = hex_smin(nc, region_n - col);
-            if (!ksplit_push_weight(ctx->dma[0], ring[j].raw, weight,
-                                    region + col, cols, (j / nj) * kc,
-                                    kc, k, tile_size)) goto fail;
-        }
+        while (added < count) {
+            bool progress = false;
 
-        // Prepare the first activation group and queue the first dequant batches.
-        ring[0].act_ki = 0;
-        if (stream_fifo_submit_activation(ctx, &ring[0], activation, m, kc,
-                                          act_stride, at) != AEE_SUCCESS) goto fail;
-        ring[0].act_submitted = 1;
-        FARF(HIGH, "D3 FIFO initial activation submitted");
-        for (int j = 0; j < initial; ++j) {
-            const int col = (j % nj) * nc;
-            const int cols = hex_smin(nc, region_n - col);
-            ksplit_pop_weight(ctx->dma[0], cols);
-            ring[j].ki = j / nj;
-            ring[j].col = col;
-            ring[j].cols = cols;
-            if (stream_fifo_submit_dequant(ctx, &ring[j], cols, kc, row_stride,
-                                           wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) goto fail;
-            ring[j].deq_submitted = 1;
-        }
-        FARF(HIGH, "D3 FIFO initial dequant batches submitted");
-
-        for (int j = 0; j < count; ++j) {
-            hmx_stream_fifo_weight_slot_t *slot = &ring[j % slots];
-            if (j >= slots) {
-                const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
-                hmx_stream_fifo_weight_slot_t *retired = (hmx_stream_fifo_weight_slot_t *)done.data;
-                if (done.func != stream_fifo_hmx_worker || retired == NULL) goto fail;
-                hmx_stream_fifo_partial_slot_t *partial = &partial_ring[retired->part_idx];
-                const int prev_job = (retired->ki - 1) * nj + retired->col / nc;
-                hmx_stream_fifo_partial_slot_t *previous = retired->ki > 0
-                    ? &partial_ring[prev_job % part_slots] : NULL;
-                if (stream_fifo_submit_accum(ctx, partial, retired->part,
-                        accum + (size_t)m * retired->col, rdst + retired->col,
-                        rres ? rres + retired->col : NULL, &next_k[retired->col / nc],
-                        retired->ki, previous, m, retired->cols, dst_stride, residual_stride,
-                        retired->ki == 0, retired->ki == nk - 1, add, &abort_flag) != AEE_SUCCESS) goto fail;
-            }
-
-            const int ki = j / nj;
-            const int col = (j % nj) * nc;
-            const int cols = hex_smin(nc, region_n - col);
-
-            // Activation is prepared once per K group and shared by all N chunks.
-            hmx_stream_fifo_weight_slot_t *act_slot = &ring[ki % slots];
-            if (j % nj == 0 && act_slot->act_ki != ki) {
-                if (act_slot->act_submitted) {
-                    worker_pool_async_batch_wait(&act_slot->act_batch);
-                    act_slot->act_submitted = 0;
+            // Harvest completed HVX batches without blocking either lane.
+            if (producer != PROD_IDLE && worker_pool_done(ctx->worker_pool)) {
+                if (producer == PROD_ACT) {
+                    act_ready_ki = prepared / nj;
+                } else {
+                    ++prepared;
                 }
-                act_slot->act_ki = ki;
-                if (stream_fifo_submit_activation(ctx, act_slot, activation, m, kc,
-                                                  act_stride, at) != AEE_SUCCESS) goto fail;
-                act_slot->act_submitted = 1;
+                producer = PROD_IDLE;
+                progress = true;
+            }
+            if (add_busy && worker_pool_done(accum_pool)) {
+                ++added;
+                add_busy = false;
+                progress = true;
             }
 
-            if (j >= slots) {
-                ksplit_pop_weight(ctx->dma[0], cols);
-                slot->ki = ki;
-                slot->col = col;
-                slot->cols = cols;
-                if (stream_fifo_submit_dequant(ctx, slot, cols, kc, row_stride,
-                                               wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) goto fail;
-                slot->deq_submitted = 1;
+            // Retire completed HMX descriptors only; never block on a queue
+            // item while another ready stage could be submitted.
+            while (retired < issued && !hmx_queue_empty(ctx->hmx_queue)) {
+                struct hmx_queue *q = ctx->hmx_queue;
+                if (!atomic_load(&q->desc[q->idx_pop].done)) break;
+                const struct hmx_queue_desc done = hmx_queue_pop_one(q);
+                const uint32_t sig = (uint32_t)done.func;
+                if (sig <= HMX_QUEUE_KILL) {
+                    progress = true;
+                    continue;
+                }
+                if (done.func != stream_hmx_worker || done.data != &ring[retired % slots]) goto fail;
+                ++retired;
+                progress = true;
             }
 
-            if (slot->deq_submitted) {
-                worker_pool_async_batch_wait(&slot->deq_batch);
-                slot->deq_submitted = 0;
-            }
-            if (j % nj == 0 && act_slot->act_submitted) {
-                worker_pool_async_batch_wait(&act_slot->act_batch);
-                act_slot->act_submitted = 0;
-            }
-
-            const int part_idx = j % part_slots;
-            hmx_stream_fifo_partial_slot_t *partial = &partial_ring[part_idx];
-            if (partial->accum.busy) {
-                worker_pool_async_batch_wait(&partial->accum.batch);
-                partial->accum.busy = 0;
-            }
-
-            slot->ki = ki;
-            slot->col = col;
-            slot->cols = cols;
-            slot->part_idx = part_idx;
-            slot->part = partial->data;
-            hmx_matmul_job_init(&slot->job, slot->part, act_slot->act, slot->deq,
-                                scales, m / 32, cols / 32, kt);
-            if (!hmx_queue_push(ctx->hmx_queue,
-                                hmx_queue_make_desc(stream_fifo_hmx_worker, slot))) goto fail;
-            if (j == 0) {
-                FARF(HIGH, "D3 FIFO first HMX job submitted");
+            // A completed HMX partial is a queued add task. The accumulator
+            // consumes these strictly in order, with no worker-side dependency.
+            if (!add_busy && added < retired) {
+                const int ki = added / nj;
+                const int col = (added % nj) * nc;
+                const int cols = hex_smin(nc, region_n - col);
+                add_state = (ksplit_fp32_epilogue_t) {
+                    .partial = part_ring[added % part_slots],
+                    .accum = accum + (size_t)m * col,
+                    .dst = rdst + col,
+                    .residual = rres ? rres + col : NULL,
+                    .ntiles = (m / 32) * (cols / 32), .nct = cols / 32,
+                    .dst_stride = dst_stride, .residual_stride = residual_stride,
+                    .first = ki == 0, .last = ki == nk - 1,
+                    .traces = &ctx->trace[producer_threads],
+                };
+                if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) goto fail;
+                add_busy = true;
+                progress = true;
             }
 
-            // The raw buffer is free after dequantization, even while HMX reads
-            // the independent FP16 buffer. Prefetch the next job for this slot.
-            if (j + slots < count) {
-                const int next = j + slots;
-                const int next_col = (next % nj) * nc;
-                if (!ksplit_push_weight(ctx->dma[0], slot->raw, weight,
-                        region + next_col, hex_smin(nc, region_n - next_col),
-                        (next / nj) * kc, kc, k, tile_size)) goto fail;
+            // Issue all ready FP16 weight blocks while partial storage exists.
+            while (issued < prepared && issued - added < part_slots) {
+                const int ki = issued / nj;
+                const int col = (issued % nj) * nc;
+                const int cols = hex_smin(nc, region_n - col);
+                hmx_stream_slot_t *slot = &ring[issued % slots];
+                slot->part = part_ring[issued % part_slots];
+                hmx_matmul_job_init(&slot->job, slot->part, ring[ki % slots].act,
+                                    slot->deq, scales, m / 32, cols / 32, kt);
+                if (!hmx_queue_push(ctx->hmx_queue, hmx_queue_make_desc(stream_hmx_worker, slot))) goto fail;
+                if (issued == 0) {
+                    FARF(ERROR, "D3S first HMX submitted region=%d", region);
+                }
+                ++issued;
+                progress = true;
             }
-        }
 
-        // Drain HMX in FIFO order and submit every final partial to the add lane.
-        for (int j = hex_smax(0, count - slots); j < count; ++j) {
-            const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
-            hmx_stream_fifo_weight_slot_t *retired = (hmx_stream_fifo_weight_slot_t *)done.data;
-            if (done.func != stream_fifo_hmx_worker || retired == NULL) goto fail;
-            hmx_stream_fifo_partial_slot_t *partial = &partial_ring[retired->part_idx];
-            const int prev_job = (retired->ki - 1) * nj + retired->col / nc;
-            hmx_stream_fifo_partial_slot_t *previous = retired->ki > 0
-                ? &partial_ring[prev_job % part_slots] : NULL;
-            if (stream_fifo_submit_accum(ctx, partial, retired->part,
-                    accum + (size_t)m * retired->col, rdst + retired->col,
-                    rres ? rres + retired->col : NULL, &next_k[retired->col / nc],
-                    retired->ki, previous, m, retired->cols, dst_stride, residual_stride,
-                    retired->ki == 0, retired->ki == nk - 1, add, &abort_flag) != AEE_SUCCESS) goto fail;
-        }
+            // Raw storage is independent of W storage. Refill raw slots as
+            // soon as the previous dequant has completed.
+            while (prefetched < count && prefetched - prepared < slots) {
+                const int col = (prefetched % nj) * nc;
+                const int cols = hex_smin(nc, region_n - col);
+                if (!ksplit_push_weight(ctx->dma[0], ring[prefetched % slots].raw, weight,
+                        region + col, cols, (prefetched / nj) * kc, kc, k, tile_size)) goto fail;
+                ++prefetched;
+                progress = true;
+            }
 
-        for (int i = 0; i < part_slots; ++i) {
-            if (partial_ring[i].accum.busy) {
-                worker_pool_async_batch_wait(&partial_ring[i].accum.batch);
-                partial_ring[i].accum.busy = 0;
+            // Submit producer work as early as possible, independent of the
+            // add backlog. Reuse an activation slot only after every HMX
+            // consumer of its previous K group has retired.
+            if (producer == PROD_IDLE && prepared < count && prepared - retired < slots) {
+                const int ki = prepared / nj;
+                const int col = (prepared % nj) * nc;
+                const int cols = hex_smin(nc, region_n - col);
+                if (act_ready_ki != ki) {
+                    if (ki < slots || retired >= (ki - slots + 1) * nj) {
+                        const size_t chunks = at == 1 ? (size_t)m : 32;
+                        act_state = (activation_transfer_task_state_t) {
+                            .dst = ring[ki % slots].act, .src = activation + ki * kc,
+                            .n_tasks = (m + chunks - 1) / chunks,
+                            .n_tot_chunks = m, .n_chunks_per_task = chunks,
+                            .k_block = kc, .k_stride = act_stride, .k_valid = kc,
+                            .traces = ctx->trace, .ctx = ctx,
+                            .vtcm_f32_act = NULL, .vtcm_f32_act_bytes_per_thread = 0,
+                            .dma_step_rows = 2, .dma_step_rows_shift = 1,
+                        };
+                        const int tasks = hex_smin(at, (int)act_state.n_tasks);
+                        if (worker_pool_run_func_async(ctx->worker_pool, transfer_activation_chunk_worker_fn,
+                                                       &act_state, tasks) != AEE_SUCCESS) goto fail;
+                        producer = PROD_ACT;
+                        progress = true;
+                    }
+                } else if (prepared < prefetched && stream_fifo_dma_ready(ctx->dma[0], cols)) {
+                    hmx_stream_slot_t *slot = &ring[prepared % slots];
+                    ksplit_pop_weight(ctx->dma[0], cols);
+                    if (stream_dequant_submit(ctx, slot, slot->raw, slot->deq, cols, kc, row_stride,
+                                              wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) goto fail;
+                    producer = PROD_DEQ;
+                    progress = true;
+                }
+            }
+
+            if (progress) {
+                idle_polls = 0;
+                stall_reported = false;
+            } else {
+                // Poll DMA with the same memory barrier used by dma_queue_pop.
+                if (!dma_queue_empty(ctx->dma[0])) {
+                    (void)dmpoll();
+                }
+                if (idle_polls == 0) idle_since = HAP_perf_get_qtimer_count();
+                ++idle_polls;
+                if (!stall_reported && (idle_polls & 1023u) == 0 &&
+                    HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - idle_since) >= 250000u) {
+                    FARF(ERROR, "D3S stall region=%d raw=%d deq=%d issue=%d retire=%d add=%d producer=%d act_ki=%d add_busy=%d",
+                         region, prefetched, prepared, issued, retired, added, (int)producer, act_ready_ki, (int)add_busy);
+                    stall_reported = true;
+                }
+                hex_pause();
             }
         }
     }
-
-    worker_pool_set_async_limit(ctx->worker_pool, ctx->n_threads);
-    worker_pool_set_async_limit(ctx->accum_pool, add);
-    FARF(HIGH, "D3 FIFO complete");
+    ctx->dma[0]->trace = saved_dma_trace;
+    FARF(ERROR, "D3S complete");
     return 0;
 
 fail:
-    __atomic_store_n(&abort_flag, 1u, __ATOMIC_RELEASE);
-    for (int i = 0; i < slots; ++i) {
-        if (ring[i].deq_submitted) worker_pool_async_batch_wait(&ring[i].deq_batch);
-        if (ring[i].act_submitted) worker_pool_async_batch_wait(&ring[i].act_batch);
-    }
-    for (int i = 0; i < part_slots; ++i) {
-        if (partial_ring[i].accum.busy) worker_pool_async_batch_wait(&partial_ring[i].accum.batch);
-    }
+    // Preserve descriptor and stack lifetimes on failure; never return while
+    // a worker is still reading them or HMX/DMA still own VTCM.
+    if (producer != PROD_IDLE) worker_pool_wait(ctx->worker_pool);
+    if (add_busy) worker_pool_wait(accum_pool);
     while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
     while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
-    worker_pool_set_async_limit(ctx->worker_pool, ctx->n_threads);
-    worker_pool_set_async_limit(ctx->accum_pool, add);
-    FARF(ERROR, "FFN-down D3 FIFO queue failure");
+    ctx->dma[0]->trace = saved_dma_trace;
+    FARF(ERROR, "D3S queue failure");
     return HTP_STATUS_KSPLIT_QUEUE;
 }
 

@@ -32,7 +32,7 @@ enum htp_status {
 
 // Use the previously unused request/response padding, not a new wire
 // structure. A stale DSP cannot acknowledge this revision.
-#define HTP_KSPLIT_DIAG_MAGIC 0x4b533206u
+#define HTP_KSPLIT_DIAG_MAGIC 0x4b533207u
 
 // First set of values must match the ggml_type.
 // Duplicated here because we can't include full ggml.h in the htp build.

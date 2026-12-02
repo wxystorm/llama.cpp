@@ -35,26 +35,7 @@ typedef struct worker_pool_s {
     atomic_uint n_pending;                       // number of pending jobs
     atomic_uint n_jobs;                          // number of current jobs
     atomic_bool killed;                          // threads need to exit
-
-    // Bounded FIFO for independent asynchronous batches.
-    struct worker_pool_async_job_s * async_jobs_ptr; // dynamically allocated queue storage
-    uint32_t async_head, async_tail;
-    atomic_flag async_lock;
-    atomic_uint async_active;
-    atomic_uint async_limit;
-    atomic_bool async_enabled;
-    atomic_uint async_done_seq; // Completion notification for the dispatcher, not workers.
 } worker_pool_t;
-
-#define WORKER_POOL_ASYNC_QUEUE_CAPACITY 256
-
-typedef struct worker_pool_async_job_s {
-    worker_callback_t func;
-    void *data;
-    worker_pool_async_batch_t *batch;
-    unsigned int n;
-    unsigned int i;
-} worker_pool_async_job_t;
 
 static void worker_pool_main(void * context) {
     worker_context_t * me   = (worker_context_t *) context;
@@ -65,48 +46,7 @@ static void worker_pool_main(void * context) {
     unsigned int prev_seqn = 0;
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
-        // Sample the notification before testing the queue predicate. A
-        // publication after the sample changes seqn, preventing a lost wake.
-        const unsigned int seqn = atomic_load(&pool->seqn);
-        if (atomic_load(&pool->async_enabled)) {
-            worker_pool_async_job_t job;
-            int have_job = 0;
-            // Fixed eligible worker IDs keep the producer lane within its
-            // assigned HVX width, even across many queued batches.
-            if (me->id < atomic_load(&pool->async_limit)) {
-                while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
-                    hex_pause();
-                }
-                if (atomic_load(&pool->async_enabled) &&
-                    me->id < atomic_load(&pool->async_limit) &&
-                    pool->async_head != pool->async_tail) {
-                    job = pool->async_jobs_ptr[pool->async_head % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
-                    pool->async_head++;
-                    atomic_fetch_add(&pool->async_active, 1);
-                    have_job = 1;
-                }
-                atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
-            }
-            if (have_job) {
-                job.func(job.n, job.i, job.data);
-                atomic_fetch_sub(&pool->async_active, 1);
-                // Once pending reaches zero, the caller can reuse the token.
-                // Do not dereference job.batch again after this decrement.
-                if (__atomic_sub_fetch(&job.batch->pending, 1u, __ATOMIC_ACQ_REL) == 0) {
-                    atomic_fetch_add(&pool->async_done_seq, 1);
-                    qurt_futex_wake(&pool->async_done_seq, 1);
-                }
-                continue;
-            }
-            // No FIFO work for this worker. Do not interpret FIFO notifications
-            // as a legacy batch. Drop any retained HVX context before sleeping.
-            prev_seqn = seqn;
-            poll_cnt = WORKER_POOL_POLL_COUNT;
-            qurt_hvx_unlock();
-            if (!atomic_load(&pool->killed)) qurt_futex_wait(&pool->seqn, seqn);
-            continue;
-        }
-
+        unsigned int seqn = atomic_load(&pool->seqn);
         if (seqn == prev_seqn) {
             // drop HVX context while spinning
             if (poll_cnt > 1 && poll_cnt == WORKER_POOL_POLL_COUNT) {
@@ -116,7 +56,7 @@ static void worker_pool_main(void * context) {
                 hex_pause();
                 continue;
             }
-            if (!atomic_load(&pool->killed)) qurt_futex_wait(&pool->seqn, prev_seqn);
+            qurt_futex_wait(&pool->seqn, prev_seqn);
             poll_cnt = WORKER_POOL_POLL_COUNT;
             continue;
         }
@@ -180,19 +120,6 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     me->next_job  = 0;
     me->seqn      = 0;
     me->killed    = 0;
-    me->async_jobs_ptr = (worker_pool_async_job_t *) calloc(WORKER_POOL_ASYNC_QUEUE_CAPACITY, sizeof(worker_pool_async_job_t));
-    if (me->async_jobs_ptr == NULL) {
-        free(mem_blob);
-        *context = NULL;
-        return AEE_ENOMEMORY;
-    }
-    me->async_head = 0;
-    me->async_tail = 0;
-    atomic_flag_clear(&me->async_lock);
-    atomic_store(&me->async_active, 0);
-    atomic_store(&me->async_limit, n_threads);
-    atomic_store(&me->async_enabled, 0);
-    atomic_store(&me->async_done_seq, 0);
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -261,8 +188,6 @@ void worker_pool_release(worker_pool_context_t * context) {
             (void) qurt_thread_join(me->thread[i], &status);
         }
     }
-
-    free(me->async_jobs_ptr);
 
     // free allocated memory (were allocated as a single buffer starting at stack[0])
     if (me->stack[0]) {
@@ -359,90 +284,10 @@ AEEResult worker_pool_run_func_async(worker_pool_context_t context, worker_callb
     return worker_pool_run_jobs_async(context, job, n);
 }
 
-
-// Submit one batch to the bounded FIFO. Multiple batches may be queued while
-// earlier batches execute. Queue publication is protected by a short spin lock.
-AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
-                                        worker_callback_t func,
-                                        void *data,
-                                        unsigned int n,
-                                        worker_pool_async_batch_t *batch) {
-    worker_pool_t *me = (worker_pool_t *) context;
-    if (me == NULL || func == NULL || batch == NULL || n == 0 || n > me->n_threads) {
-        FARF(ERROR, "worker-pool: invalid async FIFO submission");
-        return AEE_EBADPARM;
-    }
-
-    while (atomic_flag_test_and_set_explicit(&me->async_lock, memory_order_acquire)) {
-        hex_pause();
-    }
-    const uint32_t used = me->async_tail - me->async_head;
-    if (used + n > WORKER_POOL_ASYNC_QUEUE_CAPACITY) {
-        atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
-        return AEE_EBADSTATE;
-    }
-
-    if (__atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) != 0 || atomic_load(&me->n_pending) != 0) {
-        atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
-        return AEE_EBADSTATE;
-    }
-    batch->pool = context;
-    __atomic_store_n(&batch->pending, n, __ATOMIC_RELEASE);
-    worker_pool_async_job_t *queue = (worker_pool_async_job_t *) me->async_jobs_ptr;
-    for (unsigned int i = 0; i < n; ++i) {
-        worker_pool_async_job_t *job = &queue[(me->async_tail + i) % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
-        job->func = func;
-        job->data = data;
-        job->batch = batch;
-        job->n = n;
-        job->i = i;
-    }
-    me->async_tail += n;
-    atomic_store(&me->async_enabled, 1);
-    atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
-
-    atomic_fetch_add(&me->seqn, 1);
-    // A subset of pool workers is eligible; waking only n arbitrary sleepers
-    // could wake exclusively ineligible workers.
-    qurt_futex_wake(&me->seqn, me->n_threads);
-    return AEE_SUCCESS;
-}
-
-AEEResult worker_pool_set_async_limit(worker_pool_context_t context, unsigned int limit) {
-    worker_pool_t *me = (worker_pool_t *) context;
-    if (me == NULL || limit == 0 || limit > me->n_threads) return AEE_EBADPARM;
-    while (atomic_flag_test_and_set_explicit(&me->async_lock, memory_order_acquire)) {
-        hex_pause();
-    }
-    const int busy = atomic_load(&me->async_active) != 0 || me->async_head != me->async_tail;
-    if (!busy) {
-        atomic_store(&me->async_limit, limit);
-        atomic_store(&me->async_enabled, 0);
-    }
-    atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
-    if (busy) return AEE_EBADSTATE;
-    atomic_fetch_add(&me->seqn, 1);
-    qurt_futex_wake(&me->seqn, me->n_threads);
-    return AEE_SUCCESS;
-}
-
-int worker_pool_async_batch_done(const worker_pool_async_batch_t *batch) {
-    return batch == NULL || __atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) == 0;
-}
-
-AEEResult worker_pool_async_batch_wait(worker_pool_async_batch_t *batch) {
-    if (batch == NULL) return AEE_EBADPARM;
-    if (__atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) == 0) return AEE_SUCCESS;
-    worker_pool_t *me = (worker_pool_t *)batch->pool;
-    if (me == NULL) return AEE_EBADPARM;
-    // The dispatcher must not reserve a vector context or spin on a CPU
-    // while the HVX workers that will complete this token are runnable.
-    qurt_hvx_unlock();
-    for (;;) {
-        const unsigned int seq = atomic_load(&me->async_done_seq);
-        if (__atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) == 0) return AEE_SUCCESS;
-        qurt_futex_wait(&me->async_done_seq, seq);
-    }
+// Read-only completion query for the existing one-batch asynchronous API.
+int worker_pool_done(worker_pool_context_t context) {
+    worker_pool_t *me = (worker_pool_t *)context;
+    return me != NULL && atomic_load(&me->n_pending) == 0;
 }
 
 AEEResult worker_pool_wait(worker_pool_context_t context) {
