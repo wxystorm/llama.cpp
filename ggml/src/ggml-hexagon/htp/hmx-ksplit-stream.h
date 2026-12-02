@@ -21,10 +21,17 @@ static void stream_trace_stop(struct htp_context *ctx, int id, unsigned info) {
 }
 
 #define HTP_STREAM_PROBE_REPS 16
-typedef struct { hmx_matmul_job_t job; } hmx_stream_probe_job_t;
+typedef struct {
+    hmx_matmul_job_t job;
+    struct htp_context *ctx;
+    uint16_t info;
+} hmx_stream_probe_job_t;
 static void stream_probe_hmx_worker(void *arg) {
     hmx_stream_probe_job_t *p = arg;
+    struct htp_thread_trace *tr = &p->ctx->trace[HTP_MAX_NTHREADS];
+    htp_trace_event_start(tr, HTP_TRACE_EVT_D_PROBE_HMX, p->info);
     for (int i = 0; i < HTP_STREAM_PROBE_REPS; ++i) hmx_matmul_worker_fn(&p->job);
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_D_PROBE_HMX, p->info);
 }
 
 static bool stream_probe_dma(struct htp_context *ctx, const float *activation, float *dst) {
@@ -118,7 +125,7 @@ static int hmx_mm_stream_run(struct htp_context *ctx, float *dst, const float *r
     worker_callback_t dequant = wtype == HTP_TYPE_Q6_K ? dequantize_tiled_worker_loop_q6_k :
                                                          dequantize_tiled_worker_loop_q4_1;
 
-    hmx_stream_probe_job_t probe;
+    hmx_stream_probe_job_t probe = { .ctx = ctx, .info = 1 };
     if (htp_mm_stream_probe(cfg)) {
         // P uses real repacked weights and real HVX/HMX kernels. All inputs
         // are resident for isolated HMX/dequant/add tests. No probe result
@@ -134,10 +141,10 @@ static int hmx_mm_stream_run(struct htp_context *ctx, float *dst, const float *r
             dequantize_tiled_weight_chunk_to_fp16_tiles(ctx,ring[0].deq,ring[0].raw,nc,kc,row_stride,wtype,kt,kt_div,dequant,dq);
         stream_trace_stop(ctx, HTP_TRACE_EVT_D_PROBE_DEQ, HTP_STREAM_PROBE_REPS);
         hmx_matmul_job_init(&probe.job,ring[0].part,ring[0].act,ring[0].deq,scales,m/32,nc/32,kt);
-        stream_trace_start(ctx, HTP_TRACE_EVT_D_PROBE_HMX, HTP_STREAM_PROBE_REPS);
+        stream_trace_start(ctx, HTP_TRACE_EVT_D_PROBE_HMX_WAIT, 1);
         if (!hmx_queue_push(ctx->hmx_queue,hmx_queue_make_desc(stream_probe_hmx_worker,&probe))) goto fail;
         hmx_queue_pop(ctx->hmx_queue);
-        stream_trace_stop(ctx, HTP_TRACE_EVT_D_PROBE_HMX, HTP_STREAM_PROBE_REPS);
+        stream_trace_stop(ctx, HTP_TRACE_EVT_D_PROBE_HMX_WAIT, 1);
         ksplit_fp32_epilogue(ctx,ring[0].part,accum,dst,NULL,m,nc,dst_stride,0,true,false,add);
         stream_trace_start(ctx, HTP_TRACE_EVT_D_PROBE_ADD, HTP_STREAM_PROBE_REPS);
         for(int r=0;r<HTP_STREAM_PROBE_REPS;++r)
@@ -147,6 +154,7 @@ static int hmx_mm_stream_run(struct htp_context *ctx, float *dst, const float *r
         // Independent VTCM regions, same VTCM hardware. The two HVX tasks
         // are interleaved by one producer, not two competing worker pools.
         memcpy(ring[1].part,ring[0].part,o_bytes);
+        probe.info = 2;
         stream_trace_start(ctx, HTP_TRACE_EVT_D_PROBE_MIX, HTP_STREAM_PROBE_REPS);
         if (!hmx_queue_push(ctx->hmx_queue,hmx_queue_make_desc(stream_probe_hmx_worker,&probe))) goto fail;
         stream_trace_start(ctx, HTP_TRACE_EVT_D_PROBE_DEQ, HTP_STREAM_PROBE_REPS);
