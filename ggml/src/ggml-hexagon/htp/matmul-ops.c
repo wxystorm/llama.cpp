@@ -2459,8 +2459,9 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     const int kc = p->src1_row_size / sizeof(float);
     const int nc = p->n_chunk;
     const int act_threads = p->n_act_threads;
-    const bool stream = mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC;
-    const bool async_stream = mode == HTP_MM_KSPLIT_STREAM_ASYNC;
+    const bool fifo_stream = mode == HTP_MM_KSPLIT_STREAM_FIFO;
+    const bool stream = mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC || fifo_stream;
+    const bool async_stream = mode == HTP_MM_KSPLIT_STREAM_ASYNC || fifo_stream;
     const int acc_elem = mode == HTP_MM_KSPLIT_FP16 ? sizeof(__fp16) : sizeof(float);
     if (!htp_mm_is_ksplit_mode(mode) ||
         m != 192 || k != 25600 || n != 5120 || p->m_chunk != m) {
@@ -2509,17 +2510,21 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     const size_t acc_bytes = htp_mm_ksplit_acc_bytes(mode, m, region_n);
     const unsigned cfg = (unsigned)p->vtcm_src3_size;
     const unsigned slots = htp_mm_stream_slots(cfg);
+    const unsigned add_depth = htp_mm_stream_add_depth(cfg);
     if (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
                    htp_mm_stream_deq(cfg) < 1 || htp_mm_stream_deq(cfg) > (unsigned)n_threads ||
                    htp_mm_stream_add(cfg) < 1 || htp_mm_stream_add(cfg) > (unsigned)n_threads ||
                    (async_stream && hex_smax(act_threads, (int)htp_mm_stream_deq(cfg)) +
-                                    (int)htp_mm_stream_add(cfg) > n_threads))) {
+                                    (int)htp_mm_stream_add(cfg) > n_threads) ||
+                   (fifo_stream && (add_depth < 1 || add_depth > 7)))) {
         return HTP_STATUS_KSPLIT_THREADS;
     }
-    const size_t total = async_stream
-        ? htp_mm_stream_async_vtcm_size(m, kc, nc, region_n, slots, p->aligned_tile_size)
-        : stream ? htp_mm_stream_vtcm_size(m, kc, nc, region_n, slots, p->aligned_tile_size)
-                 : htp_mm_ksplit_vtcm_size(mode, wtype, kc, m, nc, region_n, act_threads, p->aligned_tile_size);
+    const size_t total = fifo_stream
+        ? htp_mm_stream_fifo_vtcm_size(m, kc, nc, region_n, slots, add_depth, p->aligned_tile_size)
+        : mode == HTP_MM_KSPLIT_STREAM_ASYNC
+            ? htp_mm_stream_async_vtcm_size(m, kc, nc, region_n, slots, p->aligned_tile_size)
+            : stream ? htp_mm_stream_vtcm_size(m, kc, nc, region_n, slots, p->aligned_tile_size)
+                     : htp_mm_ksplit_vtcm_size(mode, wtype, kc, m, nc, region_n, act_threads, p->aligned_tile_size);
     if (total != (size_t)p->vtcm_size) {
         FARF(ERROR, "native K-split VTCM layout mismatch: dsp=%zu host=%d", total, p->vtcm_size);
         return HTP_STATUS_KSPLIT_LAYOUT;
@@ -2530,6 +2535,11 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     }
 
     if (stream) {
+        if (fifo_stream) {
+            return hmx_mm_stream_fifo_run(ctx, dst, residual, activation, weight, m, k, n,
+                                          act_stride, dst_stride, residual_stride, wtype, kc, nc, region_n,
+                                          act_threads, p->tile_size, cfg);
+        }
         if (async_stream) {
             return hmx_mm_stream_async_run(ctx, dst, residual, activation, weight, m, k, n,
                                            act_stride, dst_stride, residual_stride, wtype, kc, nc, region_n,
