@@ -448,6 +448,7 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
 
     // The optional D2 accumulator pool is created lazily on first use.
     ctx->accum_pool = NULL;
+    ctx->accum_pool_threads = 0;
 
     FARF(HIGH, "session %u started: n-hvx %u vtcm-size %zu vtcm-rctx %u n-threads %u thread-id %d thread-prio %d \n",
          sess_id, hw_nhvx, ctx->vtcm_size, ctx->vtcm_rctx, ctx->n_threads, ctx->thread_id, ctx->thread_prio);
@@ -481,6 +482,7 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
 
     if (ctx->accum_pool) {
         worker_pool_release(&ctx->accum_pool);
+        ctx->accum_pool_threads = 0;
     }
 
     for (int i = 0; i < ctx->n_threads; i++) {
