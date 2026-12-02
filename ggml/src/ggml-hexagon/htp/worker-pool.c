@@ -162,9 +162,6 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     me->async_head = 0;
     me->async_tail = 0;
     atomic_flag_clear(&me->async_lock);
-    me->async_head = 0;
-    me->async_tail = 0;
-    atomic_flag_clear(&me->async_lock);
 
     // launch the workers
     qurt_thread_attr_t attr;
