@@ -256,4 +256,259 @@ fail:
     FARF(ERROR,"FFN-down stream queue failure");
     return HTP_STATUS_KSPLIT_QUEUE;
 }
+
+
+// E mode: asynchronous HVX producer and accumulator lanes.
+// The producer remains the HTP dispatch thread and uses ctx->worker_pool for
+// activation conversion / asynchronous dequantization. A dedicated worker pool
+// executes FP32 accumulation. HMX remains on its existing queue thread.
+// One extra partial-output slot allows HMX to write while the previous partial
+// is consumed by the accumulator lane.
+static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const float *residual,
+                                   const float *activation, const uint8_t *weight,
+                                   int m, int k, int n, int act_stride, int dst_stride,
+                                   uint32_t residual_stride, int wtype, int kc, int nc,
+                                   int region_n, int at, int tile_size, unsigned cfg) {
+    const int slots = htp_mm_stream_slots(cfg);
+    const int dq = htp_mm_stream_deq(cfg);
+    const int add = htp_mm_stream_add(cfg);
+    const int producer_threads = hex_smax(at, dq);
+    if (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
+        dq < 1 || add < 1 || producer_threads + add > (int)ctx->n_threads) {
+        return HTP_STATUS_KSPLIT_THREADS;
+    }
+
+    const int part_slots = slots + 1;
+    const int nk = k / kc;
+    const int nj = hmx_ceil_div(region_n, nc);
+    const int count = nk * nj;
+    const int kt = kc / 32;
+    const size_t row_stride = (size_t)kt * tile_size / 32;
+    const struct fastdiv_values kt_div = init_fastdiv_values(kt);
+    const size_t a_bytes = hex_align_up((size_t)m * kc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t q_bytes = hex_align_up((size_t)(kc / 32) * (nc / 32) * tile_size, HTP_MM_HMX_TILE_SIZE);
+    const size_t w_bytes = hex_align_up((size_t)kc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t o_bytes = hex_align_up((size_t)m * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t acc_bytes = htp_mm_ksplit_acc_bytes(HTP_MM_KSPLIT_STREAM_ASYNC, m, region_n);
+    const size_t total = htp_mm_stream_async_vtcm_size(m, kc, nc, region_n, slots, tile_size);
+
+    if (total > ctx->vtcm_size) {
+        FARF(ERROR, "FFN-down async stream VTCM budget: need=%zu available=%zu", total, ctx->vtcm_size);
+        return HTP_STATUS_KSPLIT_BUDGET;
+    }
+    if ((unsigned)(slots + 2) >= hmx_queue_capacity(ctx->hmx_queue)) return HTP_STATUS_KSPLIT_QUEUE;
+#if __HVX_ARCH__ >= 75
+    if ((unsigned)(slots + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
+#else
+    if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
+#endif
+
+    worker_pool_context_t accum_pool = NULL;
+    if (worker_pool_init(&accum_pool, add) != AEE_SUCCESS) {
+        FARF(ERROR, "FFN-down async stream: unable to create accumulator worker pool");
+        return HTP_STATUS_KSPLIT_THREADS;
+    }
+
+    float *accum = (float *)ctx->vtcm_base;
+    uint8_t *p = (uint8_t *)ctx->vtcm_base + acc_bytes;
+    __fp16 *scales = (__fp16 *)p;
+    p += HTP_MM_HMX_TILE_SIZE;
+
+    hmx_stream_slot_t ring[HTP_MM_STREAM_MAX_SLOTS];
+    __fp16 *part_ring[HTP_MM_STREAM_MAX_SLOTS + 1];
+    for (int i = 0; i < slots; ++i) {
+        ring[i].act = (__fp16 *)p; p += a_bytes;
+        ring[i].raw = p; p += q_bytes;
+        ring[i].deq = (__fp16 *)p; p += w_bytes;
+        ring[i].part = NULL;
+        ring[i].ki = ring[i].col = ring[i].cols = 0;
+    }
+    for (int i = 0; i < part_slots; ++i) {
+        part_ring[i] = (__fp16 *)p;
+        p += o_bytes;
+    }
+
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    worker_callback_t dequant = wtype == HTP_TYPE_Q6_K
+        ? dequantize_tiled_worker_loop_q6_k
+        : dequantize_tiled_worker_loop_q4_1;
+
+    ksplit_fp32_epilogue_t add_state;
+    bool add_busy = false;
+    bool deq_busy = false;
+    unsigned add_info = 0;
+    unsigned deq_info = 0;
+
+    for (int region = 0; region < n; region += region_n) {
+        float *rdst = dst + region;
+        const float *rres = residual ? residual + region : NULL;
+
+        // Prime the DMA ring. Each descriptor fills the raw buffer belonging
+        // to the corresponding weight slot.
+        for (int j = 0; j < hex_smin(slots, count); ++j) {
+            const int col = (j % nj) * nc;
+            const int cols = hex_smin(nc, region_n - col);
+            if (!ksplit_push_weight(ctx->dma[0], ring[j].raw, weight,
+                                    region + col, cols, (j / nj) * kc,
+                                    kc, k, tile_size)) goto fail;
+        }
+
+        for (int j = 0; j < count; ++j) {
+            hmx_stream_slot_t *slot = &ring[j % slots];
+            hmx_stream_slot_t *retired = NULL;
+
+            // The oldest HMX job owns this weight slot. Pop it before
+            // reusing raw/dequantized weight storage.
+            if (j >= slots) {
+                stream_trace_start(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j - slots);
+                const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
+                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j - slots);
+                retired = (hmx_stream_slot_t *)done.data;
+                if (done.func != stream_hmx_worker || retired == NULL) goto fail;
+            }
+
+            const int ki = j / nj;
+            const int col = (j % nj) * nc;
+            const int cols = hex_smin(nc, region_n - col);
+            __fp16 *act = ring[ki % slots].act;
+
+            // Activation is prepared once per K group and reused for all N
+            // chunks in that group. This synchronous producer work can overlap
+            // an outstanding accumulator batch on the separate pool.
+            if (j % nj == 0) {
+                transfer_activation_chunk_threaded(ctx, act, activation + ki * kc,
+                                                   m, kc, act_stride, at, kc, NULL, 0);
+            }
+
+            ksplit_pop_weight(ctx->dma[0], cols);
+
+            // Start current dequantization asynchronously. While it runs, the
+            // previous partial can be accumulated by the independent HVX pool.
+            deq_info = j;
+            stream_trace_start(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
+            if (stream_dequant_submit(ctx, slot, slot->raw, slot->deq, cols, kc,
+                                      row_stride, wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) {
+                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
+                goto fail;
+            }
+            deq_busy = true;
+
+            if (retired != NULL) {
+                // Only one accumulation batch is outstanding in this first
+                // D2 version. Wait for it while the current dequant continues.
+                if (add_busy) {
+                    worker_pool_wait(accum_pool);
+                    stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+                    add_busy = false;
+                }
+
+                add_state.partial = retired->part;
+                add_state.accum = accum + (size_t)m * retired->col;
+                add_state.dst = rdst + retired->col;
+                add_state.residual = rres ? rres + retired->col : NULL;
+                add_state.ntiles = (m / 32) * (retired->cols / 32);
+                add_state.nct = retired->cols / 32;
+                add_state.dst_stride = dst_stride;
+                add_state.residual_stride = residual_stride;
+                add_state.first = retired->ki == 0;
+                add_state.last = retired->ki == nk - 1;
+                add_state.traces = NULL; // Separate lane: do not share producer trace slots.
+
+                add_info = j - slots;
+                stream_trace_start(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+                if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) {
+                    stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+                    goto fail;
+                }
+                add_busy = true;
+            }
+
+            worker_pool_wait(ctx->worker_pool);
+            deq_busy = false;
+            stream_trace_stop(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
+
+            // The extra partial slot means the newly submitted accumulator
+            // reads a different buffer from the one HMX is about to write.
+            slot->part = part_ring[j % part_slots];
+            slot->ki = ki;
+            slot->col = col;
+            slot->cols = cols;
+            hmx_matmul_job_init(&slot->job, slot->part, act, slot->deq, scales,
+                                m / 32, cols / 32, kt);
+            if (!hmx_queue_push(ctx->hmx_queue,
+                                hmx_queue_make_desc(stream_hmx_worker, slot))) goto fail;
+
+            // The raw buffer is no longer needed after dequantization. Prefetch
+            // the next K/N job into it while HMX consumes the FP16 buffer.
+            if (j + slots < count) {
+                const int next = j + slots;
+                const int next_col = (next % nj) * nc;
+                if (!ksplit_push_weight(ctx->dma[0], slot->raw, weight,
+                                        region + next_col,
+                                        hex_smin(nc, region_n - next_col),
+                                        (next / nj) * kc, kc, k, tile_size)) goto fail;
+            }
+        }
+
+        // Drain the final HMX jobs and their corresponding asynchronous adds.
+        for (int j = hex_smax(0, count - slots); j < count; ++j) {
+            stream_trace_start(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j);
+            const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
+            stream_trace_stop(ctx, HTP_TRACE_EVT_D2_HMX_WAIT, j);
+            hmx_stream_slot_t *retired = (hmx_stream_slot_t *)done.data;
+            if (done.func != stream_hmx_worker || retired == NULL) goto fail;
+
+            if (add_busy) {
+                worker_pool_wait(accum_pool);
+                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+                add_busy = false;
+            }
+
+            add_state.partial = retired->part;
+            add_state.accum = accum + (size_t)m * retired->col;
+            add_state.dst = rdst + retired->col;
+            add_state.residual = rres ? rres + retired->col : NULL;
+            add_state.ntiles = (m / 32) * (retired->cols / 32);
+            add_state.nct = retired->cols / 32;
+            add_state.dst_stride = dst_stride;
+            add_state.residual_stride = residual_stride;
+            add_state.first = retired->ki == 0;
+            add_state.last = retired->ki == nk - 1;
+            add_state.traces = NULL;
+
+            add_info = j;
+            stream_trace_start(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+            if (ksplit_fp32_epilogue_submit(accum_pool, &add_state, add) != AEE_SUCCESS) {
+                stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+                goto fail;
+            }
+            add_busy = true;
+        }
+
+        if (add_busy) {
+            worker_pool_wait(accum_pool);
+            stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+            add_busy = false;
+        }
+    }
+
+    worker_pool_release(&accum_pool);
+    return 0;
+
+fail:
+    if (deq_busy) {
+        worker_pool_wait(ctx->worker_pool);
+        stream_trace_stop(ctx, HTP_TRACE_EVT_D2_DEQ_WAIT, deq_info);
+    }
+    if (add_busy) {
+        worker_pool_wait(accum_pool);
+        stream_trace_stop(ctx, HTP_TRACE_EVT_D2_ADD_WAIT, add_info);
+    }
+    while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
+    while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
+    worker_pool_release(&accum_pool);
+    FARF(ERROR, "FFN-down async stream queue failure");
+    return HTP_STATUS_KSPLIT_QUEUE;
+}
+
 #endif
