@@ -40,6 +40,8 @@ typedef struct worker_pool_s {
     struct worker_pool_async_job_s * async_jobs_ptr; // dynamically allocated queue storage
     uint32_t async_head, async_tail;
     atomic_flag async_lock;
+    atomic_uint async_active;
+    atomic_uint async_limit;
 } worker_pool_t;
 
 #define WORKER_POOL_ASYNC_QUEUE_CAPACITY 256
@@ -62,20 +64,34 @@ static void worker_pool_main(void * context) {
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
         // Asynchronous FIFO work has priority over the legacy single-batch path.
+        const unsigned int seqn_before_pop = atomic_load(&pool->seqn);
         worker_pool_async_job_t async_job;
         int have_async = 0;
+        int async_blocked = 0;
         while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
             hex_pause();
         }
         if (pool->async_head != pool->async_tail) {
-            async_job = ((worker_pool_async_job_t *)pool->async_jobs_ptr)[pool->async_head % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
-            pool->async_head++;
-            have_async = 1;
+            if (atomic_load(&pool->async_active) < atomic_load(&pool->async_limit)) {
+                async_job = ((worker_pool_async_job_t *)pool->async_jobs_ptr)[pool->async_head % WORKER_POOL_ASYNC_QUEUE_CAPACITY];
+                pool->async_head++;
+                atomic_fetch_add(&pool->async_active, 1);
+                have_async = 1;
+            } else {
+                async_blocked = 1;
+            }
         }
         atomic_flag_clear_explicit(&pool->async_lock, memory_order_release);
         if (have_async) {
             async_job.func(async_job.n, async_job.i, async_job.data);
+            atomic_fetch_sub(&pool->async_active, 1);
             __atomic_sub_fetch(&async_job.batch->pending, 1u, __ATOMIC_RELEASE);
+            atomic_fetch_add(&pool->seqn, 1);
+            qurt_futex_wake(&pool->seqn, pool->n_threads);
+            continue;
+        }
+        if (async_blocked) {
+            qurt_futex_wait(&pool->seqn, seqn_before_pop);
             continue;
         }
 
@@ -162,6 +178,8 @@ AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context, uint
     me->async_head = 0;
     me->async_tail = 0;
     atomic_flag_clear(&me->async_lock);
+    atomic_store(&me->async_active, 0);
+    atomic_store(&me->async_limit, n_threads);
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -366,6 +384,16 @@ AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
 
     atomic_fetch_add(&me->seqn, 1);
     qurt_futex_wake(&me->seqn, n);
+    return AEE_SUCCESS;
+}
+
+AEEResult worker_pool_set_async_limit(worker_pool_context_t context, unsigned int limit) {
+    worker_pool_t *me = (worker_pool_t *) context;
+    if (me == NULL || limit == 0 || limit > me->n_threads) return AEE_EBADPARM;
+    if (atomic_load(&me->async_active) != 0) return AEE_EBADSTATE;
+    atomic_store(&me->async_limit, limit);
+    atomic_fetch_add(&me->seqn, 1);
+    qurt_futex_wake(&me->seqn, me->n_threads);
     return AEE_SUCCESS;
 }
 
