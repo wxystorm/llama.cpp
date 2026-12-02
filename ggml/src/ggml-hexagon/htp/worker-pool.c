@@ -88,9 +88,11 @@ static void worker_pool_main(void * context) {
             __atomic_sub_fetch(&async_job.batch->pending, 1u, __ATOMIC_RELEASE);
             atomic_fetch_add(&pool->seqn, 1);
             qurt_futex_wake(&pool->seqn, pool->n_threads);
+            poll_cnt = WORKER_POOL_POLL_COUNT;
             continue;
         }
         if (async_blocked) {
+            poll_cnt = WORKER_POOL_POLL_COUNT;
             qurt_futex_wait(&pool->seqn, seqn_before_pop);
             continue;
         }
