@@ -14,6 +14,10 @@
 
 #define LOWEST_USABLE_QURT_PRIO (254)
 
+#if (WORKER_POOL_ASYNC_QUEUE_CAPACITY & (WORKER_POOL_ASYNC_QUEUE_CAPACITY - 1)) != 0
+#error "WORKER_POOL_ASYNC_QUEUE_CAPACITY must be a power of two"
+#endif
+
 struct worker_pool_s;
 
 // internal structure kept in thread-local storage per instance of worker pool
@@ -393,10 +397,10 @@ static AEEResult worker_pool_submit_async(worker_pool_context_t context,
     worker_pool_t * me = (worker_pool_t *) context;
     if (me == NULL || batch == NULL || n == 0 ||
         n > WORKER_POOL_ASYNC_QUEUE_CAPACITY ||
-        (jobs == NULL && func == NULL) ||
-        !atomic_load(&me->async_mode)) {
+        (jobs == NULL && func == NULL)) {
         return AEE_EBADPARM;
     }
+    if (!atomic_load(&me->async_mode)) return AEE_EBADSTATE;
 
     if (jobs != NULL) {
         for (unsigned int i = 0; i < n; ++i) {
