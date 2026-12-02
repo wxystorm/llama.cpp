@@ -28,6 +28,7 @@ typedef struct {
 // must keep it alive until worker_pool_async_batch_wait() returns.
 typedef struct {
     uint32_t pending;
+    worker_pool_context_t pool;
 } worker_pool_async_batch_t;
 
 #define WORKER_THREAD_STACK_SZ  (2 * 16384)
