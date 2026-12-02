@@ -24,6 +24,15 @@ typedef struct {
     void *            data;
 } worker_pool_job_t;
 
+// Completion token for one asynchronous batch. Initialize with
+// WORKER_POOL_BATCH_INIT and keep alive until pending reaches zero.
+typedef struct {
+    volatile uint32_t pending;
+} worker_pool_batch_t;
+
+#define WORKER_POOL_BATCH_INIT { 0 }
+#define WORKER_POOL_ASYNC_QUEUE_CAPACITY 128
+
 #define WORKER_THREAD_STACK_SZ  (2 * 16384)
 
 /// Maximum supported number of worker threads.
@@ -37,6 +46,10 @@ typedef struct {
 
 // Initialize worker pool.
 WORKERPOOL_API AEEResult worker_pool_init(worker_pool_context_t * context, uint32_t n_threads);
+
+// Initialize a pool dedicated to multi-batch asynchronous submissions.
+// Legacy synchronous and single-batch APIs are intentionally disabled on it.
+WORKERPOOL_API AEEResult worker_pool_init_async(worker_pool_context_t * context, uint32_t n_threads);
 
 // Initialize worker pool with custom stack size
 WORKERPOOL_API AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context,
@@ -62,6 +75,21 @@ WORKERPOOL_API AEEResult worker_pool_run_func_async(worker_pool_context_t contex
                                                     unsigned int          n);
 WORKERPOOL_API int worker_pool_done(worker_pool_context_t context);
 WORKERPOOL_API AEEResult worker_pool_wait(worker_pool_context_t context);
+
+// Submit independent batches to the bounded FIFO. Multiple batches may remain
+// in flight concurrently; each batch has its own completion token.
+WORKERPOOL_API AEEResult worker_pool_submit_jobs_async(worker_pool_context_t context,
+                                                        worker_pool_job_t * jobs,
+                                                        unsigned int n,
+                                                        worker_pool_batch_t * batch);
+WORKERPOOL_API AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
+                                                        worker_callback_t func,
+                                                        void * data,
+                                                        unsigned int n,
+                                                        worker_pool_batch_t * batch);
+WORKERPOOL_API int worker_pool_batch_done(const worker_pool_batch_t * batch);
+WORKERPOOL_API AEEResult worker_pool_batch_wait(worker_pool_batch_t * batch);
+WORKERPOOL_API unsigned int worker_pool_async_pending(worker_pool_context_t context);
 
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);
 WORKERPOOL_API AEEResult worker_pool_get_thread_priority(worker_pool_context_t context, unsigned int * prio);
