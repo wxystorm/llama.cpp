@@ -135,7 +135,7 @@ static void worker_pool_main(void * context) {
 static AEEResult worker_pool_init_internal(worker_pool_context_t * context, uint32_t n_threads, uint32_t stack_size, int async_mode) {
     int err = 0;
 
-    if (NULL == context) {
+    if (NULL == context || n_threads == 0 || n_threads > MAX_NUM_WORKERS || stack_size == 0) {
         FARF(ERROR, "NULL context passed to worker_pool_init().");
         return AEE_EBADPARM;
     }
@@ -367,7 +367,7 @@ AEEResult worker_pool_run_func_async(worker_pool_context_t context, worker_callb
 // Read-only completion query for the existing one-batch asynchronous API.
 int worker_pool_done(worker_pool_context_t context) {
     worker_pool_t *me = (worker_pool_t *)context;
-    if (me == NULL) return 1;
+    if (me == NULL) return 0;
     return atomic_load(&me->async_mode)
         ? atomic_load(&me->async_pending) == 0
         : atomic_load(&me->n_pending) == 0;
@@ -396,6 +396,12 @@ static AEEResult worker_pool_submit_async(worker_pool_context_t context,
         (jobs == NULL && func == NULL) ||
         !atomic_load(&me->async_mode)) {
         return AEE_EBADPARM;
+    }
+
+    if (jobs != NULL) {
+        for (unsigned int i = 0; i < n; ++i) {
+            if (jobs[i].func == NULL) return AEE_EBADPARM;
+        }
     }
 
     uint32_t expected = 0;
@@ -452,7 +458,7 @@ AEEResult worker_pool_submit_func_async(worker_pool_context_t context,
 }
 
 int worker_pool_batch_done(const worker_pool_batch_t * batch) {
-    return batch == NULL || __atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) == 0;
+    return batch != NULL && __atomic_load_n(&batch->pending, __ATOMIC_ACQUIRE) == 0;
 }
 
 AEEResult worker_pool_batch_wait(worker_pool_batch_t * batch) {
