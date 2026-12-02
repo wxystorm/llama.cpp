@@ -303,9 +303,9 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
 
-    worker_pool_context_t accum_pool = NULL;
-    if (worker_pool_init(&accum_pool, add) != AEE_SUCCESS) {
-        FARF(ERROR, "FFN-down async stream: unable to create accumulator worker pool");
+    worker_pool_context_t accum_pool = ctx->accum_pool;
+    if (accum_pool == NULL) {
+        FARF(ERROR, "FFN-down async stream: accumulator worker pool unavailable");
         return HTP_STATUS_KSPLIT_THREADS;
     }
 
@@ -468,7 +468,6 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
         }
     }
 
-    worker_pool_release(&accum_pool);
     return 0;
 
 fail:
@@ -476,7 +475,6 @@ fail:
     if (add_busy) worker_pool_wait(accum_pool);
     while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
     while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
-    worker_pool_release(&accum_pool);
     FARF(ERROR, "FFN-down async stream queue failure");
     return HTP_STATUS_KSPLIT_QUEUE;
 }
