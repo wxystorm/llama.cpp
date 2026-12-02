@@ -1254,7 +1254,7 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
                 struct htp_mm_kernel_params mm;
                 memcpy(&mm, ops[i].kernel_params, sizeof(mm));
                 if (mm.kernel_type == HTP_MM_KERNEL_HMX_2D && mm.n_hmx &&
-                    (mm.n_prefetch == HTP_MM_KSPLIT_FP32 || mm.n_prefetch == HTP_MM_KSPLIT_FP16)) {
+                    htp_mm_is_ksplit_mode(mm.n_prefetch)) {
                     ksplit_seen = true;
                     if (ops[i].src[0] < n_tens) {
                         ksplit_weight_stride = tens[ops[i].src[0]].nb[1];

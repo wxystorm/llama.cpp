@@ -352,6 +352,18 @@ static const char * htp_event_name(uint16_t id) {
         case HTP_TRACE_EVT_HVX_FA_K_PREP:  return "HVX_K_PREP";
         case HTP_TRACE_EVT_HVX_FA_V_PREP:  return "HVX_V_PREP";
         case HTP_TRACE_EVT_HMX_COMP:       return "HMX_COMP";
+        case HTP_TRACE_EVT_D_DEQ: return "D_DEQ";
+        case HTP_TRACE_EVT_D_ADD: return "D_ADD";
+        case HTP_TRACE_EVT_D_ACT: return "D_ACT";
+        case HTP_TRACE_EVT_D_DMA_WAIT: return "D_DMA_WAIT";
+        case HTP_TRACE_EVT_D_HMX_WAIT: return "D_HMX_WAIT";
+        case HTP_TRACE_EVT_D_PROBE_HMX: return "D_PROBE_HMX";
+        case HTP_TRACE_EVT_D_PROBE_DEQ: return "D_PROBE_DEQ";
+        case HTP_TRACE_EVT_D_PROBE_ADD: return "D_PROBE_ADD";
+        case HTP_TRACE_EVT_D_PROBE_ACT: return "D_PROBE_ACT";
+        case HTP_TRACE_EVT_D_PROBE_DMA_IN: return "D_PROBE_DMA_IN";
+        case HTP_TRACE_EVT_D_PROBE_DMA_OUT: return "D_PROBE_DMA_OUT";
+        case HTP_TRACE_EVT_D_PROBE_MIX: return "D_PROBE_MIX";
         default:                           return "UNKNOWN";
     }
 }
@@ -2183,7 +2195,7 @@ struct ggml_hexagon_opqueue {
             htp_mm_kernel_params mm {};
             memcpy(&mm, op.kernel_params, sizeof(mm));
             if (mm.kernel_type != HTP_MM_KERNEL_HMX_2D || !mm.n_hmx ||
-                (mm.n_prefetch != HTP_MM_KSPLIT_FP32 && mm.n_prefetch != HTP_MM_KSPLIT_FP16)) continue;
+                !htp_mm_is_ksplit_mode(mm.n_prefetch)) continue;
             req.pad = HTP_KSPLIT_DIAG_MAGIC;
             const auto & w = op_batch->h_tens[op.src[0]];
             const auto & x = op_batch->h_tens[op.src[1]];
@@ -3377,17 +3389,27 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
             std::strstr(src0->name, ".ffn_down.weight") != nullptr) {
         char mode_char = 0;
         int kc = 0, nc = 0, at = 0, region_n = 0, consumed = 0;
-        if (std::sscanf(ksplit, "%c,%d,%d,%d,%d%n", &mode_char, &kc, &nc, &at, &region_n, &consumed) != 5 ||
-                ksplit[consumed] != '\0' || (mode_char != 'B' && mode_char != 'C') ||
-                kc <= 0 || kc >= ne00_padded || kc % QK_K || ne00_padded % kc ||
+        int slots = 0, dq = 0, add = 0;
+        const bool stream = *ksplit == 'D' || *ksplit == 'P';
+        const int parsed = stream
+            ? std::sscanf(ksplit, "%c,%d,%d,%d,%d,%d,%d,%d%n",
+                          &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &consumed)
+            : std::sscanf(ksplit, "%c,%d,%d,%d,%d%n",
+                          &mode_char, &kc, &nc, &at, &region_n, &consumed);
+        if (parsed != (stream ? 8 : 5) || ksplit[consumed] != '\0' ||
+                (!stream && mode_char != 'B' && mode_char != 'C') ||
+                kc <= 0 || kc >= ne00_padded || kc % (stream ? 32 : QK_K) || ne00_padded % kc ||
                 region_n <= 0 || region_n > ne01_padded || region_n % 32 || ne01_padded % region_n ||
-                nc <= 0 || nc > region_n || nc % 32 ||
-                at < 1 || at > n_threads) {
-            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,act_threads,region_n)\n", ksplit);
+                nc <= 0 || nc > region_n || nc % 32 || at < 1 || at > n_threads ||
+                (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
+                            dq < 1 || dq > n_threads || add < 1 || add > n_threads))) {
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P,kc,nc,at,region,slots,deq,add)\n", ksplit);
         }
-        const int mode = mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
-        const size_t exact = htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n,
-                                                    at, aligned_tile_size);
+        const int mode = stream ? HTP_MM_KSPLIT_STREAM :
+                         mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
+        const size_t exact = stream
+            ? htp_mm_stream_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
+            : htp_mm_ksplit_vtcm_size(mode, wtype, kc, ne11, nc, region_n, at, aligned_tile_size);
         if (exact > vtcm_budget) {
             GGML_ABORT("FFN-down K-split exceeds VTCM: exact=%zu budget=%zu\n", exact, vtcm_budget);
         }
@@ -3403,6 +3425,11 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         kparams->n_prefetch = mode;
         kparams->src1_row_size = kc * sizeof(float);
         kparams->vtcm_src2_size = htp_mm_ksplit_acc_bytes(mode, ne11, region_n);
+        if (stream) {
+            kparams->vtcm_src3_size = slots | (dq << 8) | (add << 16) | ((mode_char == 'P') << 24);
+            GGML_LOG_INFO("[HEX_STREAM_CONFIG] mode=%c slots=%d deq_threads=%d add_threads=%d act_threads=%d exact_bytes=%zu\\n",
+                          mode_char, slots, dq, add, at, exact);
+        }
         kparams->vtcm_size = exact;
         GGML_LOG_INFO("[HEX_FFN_DOWN_KSPLIT] backend=%s mode=%c type=%s K=%d M=%d N=%d kc=%d nc=%d region_n=%d"
                       " act_threads=%d pipeline=1 acc_bytes=%d exact_bytes=%zu budget_bytes=%zu status=PASS\n",

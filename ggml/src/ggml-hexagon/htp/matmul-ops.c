@@ -2441,6 +2441,8 @@ static void ksplit_pop_weight(dma_queue *q, int nc) {
 #endif
 }
 
+#include "hmx-ksplit-stream.h"
+
 static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *residual,
                              const float *activation, const uint8_t *weight,
                              int m, int k, int n, int act_stride, int weight_stride, int dst_stride,
@@ -2450,12 +2452,13 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     const int kc = p->src1_row_size / sizeof(float);
     const int nc = p->n_chunk;
     const int act_threads = p->n_act_threads;
-    const int acc_elem = mode == HTP_MM_KSPLIT_FP32 ? sizeof(float) : sizeof(__fp16);
-    if ((mode != HTP_MM_KSPLIT_FP32 && mode != HTP_MM_KSPLIT_FP16) ||
+    const bool stream = mode == HTP_MM_KSPLIT_STREAM;
+    const int acc_elem = mode == HTP_MM_KSPLIT_FP16 ? sizeof(__fp16) : sizeof(float);
+    if (!htp_mm_is_ksplit_mode(mode) ||
         m != 192 || k != 25600 || n != 5120 || p->m_chunk != m) {
         return HTP_STATUS_KSPLIT_SHAPE;
     }
-    if (kc <= 0 || kc >= k || k % kc || kc % 256 || nc <= 0 || nc % 32 || !p->pipeline) {
+    if (kc <= 0 || kc >= k || k % kc || kc % (stream ? 32 : 256) || nc <= 0 || nc % 32 || !p->pipeline) {
         return HTP_STATUS_KSPLIT_TILE;
     }
     if (act_threads <= 0 || act_threads > n_threads || n_threads <= 0) {
@@ -2496,8 +2499,15 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     }
 #endif
     const size_t acc_bytes = htp_mm_ksplit_acc_bytes(mode, m, region_n);
-    const size_t total = htp_mm_ksplit_vtcm_size(mode, wtype, kc, m, nc, region_n,
-                                                act_threads, p->aligned_tile_size);
+    const unsigned cfg = (unsigned)p->vtcm_src3_size;
+    const unsigned slots = htp_mm_stream_slots(cfg);
+    if (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
+                   htp_mm_stream_deq(cfg) < 1 || htp_mm_stream_deq(cfg) > (unsigned)n_threads ||
+                   htp_mm_stream_add(cfg) < 1 || htp_mm_stream_add(cfg) > (unsigned)n_threads)) {
+        return HTP_STATUS_KSPLIT_THREADS;
+    }
+    const size_t total = stream ? htp_mm_stream_vtcm_size(m, kc, nc, region_n, slots, p->aligned_tile_size)
+        : htp_mm_ksplit_vtcm_size(mode, wtype, kc, m, nc, region_n, act_threads, p->aligned_tile_size);
     if (total != (size_t)p->vtcm_size) {
         FARF(ERROR, "native K-split VTCM layout mismatch: dsp=%zu host=%d", total, p->vtcm_size);
         return HTP_STATUS_KSPLIT_LAYOUT;
@@ -2507,6 +2517,11 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
         return HTP_STATUS_KSPLIT_BUDGET;
     }
 
+    if (stream) {
+        return hmx_mm_stream_run(ctx, dst, residual, activation, weight, m, k, n,
+                                 act_stride, dst_stride, residual_stride, wtype, kc, nc, region_n,
+                                 act_threads, p->tile_size, cfg);
+    }
     uint8_t *accum = (uint8_t *)ctx->vtcm_base;
     uint8_t *base = accum + acc_bytes;
     __fp16 *eye = NULL;
@@ -3317,7 +3332,7 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     int ret = -1;
     const int n_threads = MIN(kparams->n_threads, (int) octx->n_threads);
     if (kparams->kernel_type == HTP_MM_KERNEL_HMX_2D &&
-            (kparams->n_prefetch == HTP_MM_KSPLIT_FP32 || kparams->n_prefetch == HTP_MM_KSPLIT_FP16)) {
+            htp_mm_is_ksplit_mode(kparams->n_prefetch)) {
         if (src2 && (ne20 != ne01 || (ne21 != 1 && ne21 != ne11) || ne22 != 1 || ne23 != 1)) {
             FARF(ERROR, "native K-split unsupported residual shape");
             return HTP_STATUS_KSPLIT_RESIDUAL;

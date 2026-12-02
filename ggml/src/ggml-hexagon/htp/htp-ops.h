@@ -32,7 +32,7 @@ enum htp_status {
 
 // Use the previously unused request/response padding, not a new wire
 // structure. A stale DSP cannot acknowledge this revision.
-#define HTP_KSPLIT_DIAG_MAGIC 0x4b533203u
+#define HTP_KSPLIT_DIAG_MAGIC 0x4b533204u
 
 // First set of values must match the ggml_type.
 // Duplicated here because we can't include full ggml.h in the htp build.
@@ -213,6 +213,18 @@ enum htp_trace_event_id {
     HTP_TRACE_EVT_HVX_FA_V_PREP       = 30,
 
     HTP_TRACE_EVT_HMX_COMP            = 40,
+    HTP_TRACE_EVT_D_DEQ               = 41,
+    HTP_TRACE_EVT_D_ADD               = 42,
+    HTP_TRACE_EVT_D_ACT               = 43,
+    HTP_TRACE_EVT_D_DMA_WAIT          = 44,
+    HTP_TRACE_EVT_D_HMX_WAIT          = 45,
+    HTP_TRACE_EVT_D_PROBE_HMX         = 50,
+    HTP_TRACE_EVT_D_PROBE_DEQ         = 51,
+    HTP_TRACE_EVT_D_PROBE_ADD         = 52,
+    HTP_TRACE_EVT_D_PROBE_ACT         = 53,
+    HTP_TRACE_EVT_D_PROBE_DMA_IN      = 54,
+    HTP_TRACE_EVT_D_PROBE_DMA_OUT     = 55,
+    HTP_TRACE_EVT_D_PROBE_MIX         = 56,
 };
 
 struct htp_trace_desc {
