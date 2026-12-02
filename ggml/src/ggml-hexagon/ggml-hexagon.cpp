@@ -365,12 +365,6 @@ static const char * htp_event_name(uint16_t id) {
         case HTP_TRACE_EVT_D_PROBE_DMA_OUT: return "D_PROBE_DMA_OUT";
         case HTP_TRACE_EVT_D_PROBE_MIX: return "D_PROBE_MIX";
         case HTP_TRACE_EVT_D_PROBE_HMX_WAIT: return "D_PROBE_HMX_WAIT";
-        case HTP_TRACE_EVT_D2_DEQ_WAIT: return "D2_DEQ_WAIT";
-        case HTP_TRACE_EVT_D2_ADD_WAIT: return "D2_ADD_WAIT";
-        case HTP_TRACE_EVT_D2_HMX_WAIT: return "D2_HMX_WAIT";
-        case HTP_TRACE_EVT_D2_DEQ_SUBMIT: return "D2_DEQ_SUBMIT";
-        case HTP_TRACE_EVT_D2_ADD_SUBMIT: return "D2_ADD_SUBMIT";
-        case HTP_TRACE_EVT_D2_SLOT_WAIT: return "D2_SLOT_WAIT";
         default:                           return "UNKNOWN";
     }
 }
