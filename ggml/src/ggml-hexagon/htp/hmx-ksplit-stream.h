@@ -655,8 +655,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
     const size_t total = htp_mm_stream_fifo_vtcm_size(m, kc, nc, region_n, slots,
                                                        add_depth, tile_size);
     if (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS || add_depth < 1 || add_depth > 7 ||
-        producer_threads + add > (int)ctx->n_threads || nj > 160 ||
-        nj > 160) {
+        producer_threads + add > (int)ctx->n_threads || nj > 160) {
         return HTP_STATUS_KSPLIT_THREADS;
     }
     if (total > ctx->vtcm_size) return HTP_STATUS_KSPLIT_BUDGET;
