@@ -77,6 +77,7 @@ WORKERPOOL_API AEEResult worker_pool_submit_func_async(worker_pool_context_t con
                                                        worker_pool_async_batch_t *batch);
 WORKERPOOL_API int worker_pool_async_batch_done(const worker_pool_async_batch_t *batch);
 WORKERPOOL_API AEEResult worker_pool_async_batch_wait(worker_pool_async_batch_t *batch);
+WORKERPOOL_API AEEResult worker_pool_set_async_limit(worker_pool_context_t context, unsigned int limit);
 
 WORKERPOOL_API AEEResult worker_pool_set_thread_priority(worker_pool_context_t context, unsigned int prio);
 WORKERPOOL_API AEEResult worker_pool_get_thread_priority(worker_pool_context_t context, unsigned int * prio);
