@@ -113,7 +113,11 @@ static AEEResult stream_dequant_submit(struct htp_context *ctx, hmx_stream_slot_
 
 static void stream_hmx_worker(void *arg) {
     hmx_stream_slot_t *slot = (hmx_stream_slot_t *)arg;
+    FARF(ERROR, "[G_HMX_WORKER_BEGIN] job=%d ki=%d col=%d part=%d slot=%p",
+         slot->job_index, slot->ki, slot->col, slot->part_idx, slot);
     hmx_matmul_worker_fn(&slot->job);
+    FARF(ERROR, "[G_HMX_WORKER_END] job=%d ki=%d col=%d part=%d slot=%p",
+         slot->job_index, slot->ki, slot->col, slot->part_idx, slot);
 }
 
 
@@ -520,7 +524,13 @@ typedef struct {
 
 static void stream_multibatch_wait_add(hmx_stream_add_slot_t *slot, int *completed) {
     if (!slot->busy) return;
+    FARF(ERROR, "[G_ADD_WAIT_BEGIN] job=%d col=%d ki=%d part=%p pending=%u completed=%d",
+         slot->job_index, slot->col_idx, slot->ki, slot->data,
+         __atomic_load_n(&slot->batch.pending, __ATOMIC_ACQUIRE), *completed);
     worker_pool_batch_wait(&slot->batch);
+    FARF(ERROR, "[G_ADD_WAIT_END] job=%d col=%d ki=%d part=%p pending=%u",
+         slot->job_index, slot->col_idx, slot->ki, slot->data,
+         __atomic_load_n(&slot->batch.pending, __ATOMIC_ACQUIRE));
     slot->busy = 0;
     ++(*completed);
 }
@@ -540,6 +550,9 @@ static AEEResult stream_multibatch_submit_add(struct htp_context *ctx,
                                                int *add_submitted, int *add_completed) {
     if (retired->part_idx < 0 || retired->part_idx >= part_slots) return AEE_EBADSTATE;
     hmx_stream_add_slot_t *slot = &partial_ring[retired->part_idx];
+    FARF(ERROR, "[G_ADD_RETIRE] job=%d ki=%d col=%d part=%d busy=%d in_hmx=%d slot_job=%d",
+         retired->job_index, retired->ki, retired->col, retired->part_idx,
+         slot->busy, slot->in_hmx, slot->job_index);
     if (!slot->in_hmx || slot->job_index != retired->job_index) return AEE_EBADSTATE;
     slot->in_hmx = 0;
 
@@ -569,6 +582,9 @@ static AEEResult stream_multibatch_submit_add(struct htp_context *ctx,
     slot->job_index = retired->job_index;
 
     const int tasks = hex_smin(slot->state.ntiles, add_threads);
+    FARF(ERROR, "[G_ADD_SUBMIT_BEGIN] job=%d col=%d ki=%d part=%d tasks=%d pool_pending=%u",
+         retired->job_index, col_idx, retired->ki, retired->part_idx, tasks,
+         worker_pool_async_pending(accum_pool));
     if (worker_pool_submit_func_async(accum_pool, ksplit_fp32_epilogue_worker,
                                       &slot->state, tasks, &slot->batch) != AEE_SUCCESS) {
         FARF(ERROR, "FFN-down G: accumulator FIFO submit failed job=%d col=%d k=%d pending=%u",
@@ -577,6 +593,10 @@ static AEEResult stream_multibatch_submit_add(struct htp_context *ctx,
     }
     slot->busy = 1;
     last_slot_by_col[col_idx] = retired->part_idx;
+    FARF(ERROR, "[G_ADD_SUBMIT_END] job=%d col=%d ki=%d part=%d token_pending=%u pool_pending=%u",
+         retired->job_index, col_idx, retired->ki, retired->part_idx,
+         __atomic_load_n(&slot->batch.pending, __ATOMIC_ACQUIRE),
+         worker_pool_async_pending(accum_pool));
     if (*add_submitted == 0) {
         FARF(ERROR, "FFN-down G: first accumulator batch submitted job=%d tasks=%d",
              retired->job_index, tasks);
@@ -621,8 +641,8 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
 
-    FARF(ERROR, "FFN-down G: enter kc=%d nc=%d slots=%d add_depth=%d jobs=%d",
-         kc, nc, slots, add_depth, count);
+    FARF(ERROR, "[G_ENTER] kc=%d nc=%d slots=%d add_depth=%d part_slots=%d jobs=%d regions=%d",
+         kc, nc, slots, add_depth, part_slots, count, n / region_n);
     if (ctx->accum_pool != NULL &&
         (ctx->accum_pool_threads != (uint32_t)add || !ctx->accum_pool_async)) {
         worker_pool_release(&ctx->accum_pool);
@@ -639,8 +659,8 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
     }
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
-    FARF(ERROR, "FFN-down G: accumulator FIFO ready threads=%d queue_capacity=%u",
-         add, WORKER_POOL_ASYNC_QUEUE_CAPACITY);
+    FARF(ERROR, "[G_POOL_READY] threads=%d queue_capacity=%u pool=%p",
+         add, WORKER_POOL_ASYNC_QUEUE_CAPACITY, accum_pool);
 
     struct htp_thread_trace *saved_dma_trace = ctx->dma[0]->trace;
     ctx->dma[0]->trace = NULL;
@@ -694,9 +714,16 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             hmx_stream_slot_t *slot = &ring[j % slots];
             hmx_stream_slot_t *retired = NULL;
 
+            FARF(ERROR, "[G_LOOP_BEGIN] region=%d j=%d ring_slot=%d pool_pending=%u",
+                 region, j, j % slots, worker_pool_async_pending(accum_pool));
             if (j >= slots) {
+                FARF(ERROR, "[G_HMX_WAIT_BEGIN] region=%d j=%d expected_job=%d",
+                     region, j, j - slots);
                 const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
                 retired = (hmx_stream_slot_t *)done.data;
+                FARF(ERROR, "[G_HMX_WAIT_END] region=%d j=%d done_func=%p done_data=%p job=%d",
+                     region, j, done.func, done.data,
+                     retired ? retired->job_index : -1);
                 if (done.func != stream_hmx_worker || retired == NULL) goto fail;
             }
 
@@ -710,9 +737,13 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
                                                    m, kc, act_stride, at, kc, NULL, 0);
             }
 
+            FARF(ERROR, "[G_DEQ_SUBMIT_BEGIN] region=%d j=%d ki=%d col=%d ring_slot=%d cols=%d",
+                 region, j, ki, col, j % slots, cols);
             ksplit_pop_weight(ctx->dma[0], cols);
             if (stream_dequant_submit(ctx, slot, slot->raw, slot->deq, cols, kc,
                                       row_stride, wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) goto fail;
+            FARF(ERROR, "[G_DEQ_SUBMIT_END] region=%d j=%d ki=%d col=%d",
+                 region, j, ki, col);
 
             // Submit the retired partial immediately. Only a previous K batch
             // for the same output column is awaited; other columns stay queued.
@@ -724,12 +755,24 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             }
 
             // The producer remains D2/E: one dequant batch at a time.
+            FARF(ERROR, "[G_DEQ_WAIT_BEGIN] region=%d j=%d ki=%d col=%d",
+                 region, j, ki, col);
             worker_pool_wait(ctx->worker_pool);
+            FARF(ERROR, "[G_DEQ_WAIT_END] region=%d j=%d ki=%d col=%d",
+                 region, j, ki, col);
 
             const int part_idx = j % part_slots;
             hmx_stream_add_slot_t *partial = &partial_ring[part_idx];
-            if (partial->busy) stream_multibatch_wait_add(partial, &add_completed);
-            if (partial->in_hmx) goto fail;
+            if (partial->busy) {
+                FARF(ERROR, "[G_PARTIAL_REUSE_WAIT] region=%d j=%d part=%d old_job=%d",
+                     region, j, part_idx, partial->job_index);
+                stream_multibatch_wait_add(partial, &add_completed);
+            }
+            if (partial->in_hmx) {
+                FARF(ERROR, "[G_PARTIAL_STILL_HMX] region=%d j=%d part=%d old_job=%d",
+                     region, j, part_idx, partial->job_index);
+                goto fail;
+            }
             partial->in_hmx = 1;
             partial->job_index = j;
 
@@ -741,8 +784,12 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             slot->cols = cols;
             hmx_matmul_job_init(&slot->job, slot->part, act, slot->deq, scales,
                                 m / 32, cols / 32, kt);
+            FARF(ERROR, "[G_HMX_SUBMIT_BEGIN] region=%d job=%d ki=%d col=%d part=%d ring_slot=%d",
+                 region, j, ki, col, part_idx, j % slots);
             if (!hmx_queue_push(ctx->hmx_queue,
                                 hmx_queue_make_desc(stream_hmx_worker, slot))) goto fail;
+            FARF(ERROR, "[G_HMX_SUBMIT_END] region=%d job=%d ki=%d col=%d part=%d",
+                 region, j, ki, col, part_idx);
             if (j == 0) {
                 FARF(ERROR, "FFN-down G: first HMX job submitted");
             }
@@ -758,8 +805,11 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
         }
 
         for (int j = hex_smax(0, count - slots); j < count; ++j) {
+            FARF(ERROR, "[G_DRAIN_HMX_WAIT_BEGIN] region=%d drain_j=%d", region, j);
             const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
             hmx_stream_slot_t *retired = (hmx_stream_slot_t *)done.data;
+            FARF(ERROR, "[G_DRAIN_HMX_WAIT_END] region=%d drain_j=%d job=%d",
+                 region, j, retired ? retired->job_index : -1);
             if (done.func != stream_hmx_worker || retired == NULL) goto fail;
             if (stream_multibatch_submit_add(ctx, accum_pool, partial_ring,
                     part_slots, last_slot_by_col, retired, nk, m, nc,
@@ -771,11 +821,13 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             if (partial_ring[i].in_hmx) goto fail;
             if (partial_ring[i].busy) stream_multibatch_wait_add(&partial_ring[i], &add_completed);
         }
+        FARF(ERROR, "[G_REGION_COMPLETE] region=%d submitted=%d completed=%d pool_pending=%u",
+             region, add_submitted, add_completed, worker_pool_async_pending(accum_pool));
         if (add_submitted != count || add_completed != count) goto fail;
     }
 
     ctx->dma[0]->trace = saved_dma_trace;
-    FARF(ERROR, "FFN-down G multi-batch accumulator complete jobs=%d", add_completed);
+    FARF(ERROR, "[G_COMPLETE] jobs=%d", add_completed);
     return 0;
 
 fail:
