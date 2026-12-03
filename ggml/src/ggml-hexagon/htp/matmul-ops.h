@@ -472,15 +472,16 @@ enum htp_mm_ksplit_mode {
     HTP_MM_KSPLIT_STREAM = 3,
     HTP_MM_KSPLIT_STREAM_ASYNC = 4,
     HTP_MM_KSPLIT_STREAM_FIFO = 5,
+    HTP_MM_KSPLIT_STREAM_MULTIBATCH = 6,
 };
 
 static inline bool htp_mm_is_ksplit_mode(int mode) {
     return mode == HTP_MM_KSPLIT_FP32 || mode == HTP_MM_KSPLIT_FP16 ||
            mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC ||
-           mode == HTP_MM_KSPLIT_STREAM_FIFO;
+           mode == HTP_MM_KSPLIT_STREAM_FIFO || mode == HTP_MM_KSPLIT_STREAM_MULTIBATCH;
 }
 
-// D/P/E/F: vtcm_src3_size is a packed experimental configuration, not a scratch size.
+// D/P/E/F/G: vtcm_src3_size is a packed experimental configuration, not a scratch size.
 #define HTP_MM_STREAM_MAX_SLOTS 8
 static inline unsigned htp_mm_stream_slots(unsigned cfg) { return cfg & 255u; }
 static inline unsigned htp_mm_stream_deq(unsigned cfg) { return (cfg >> 8) & 255u; }
