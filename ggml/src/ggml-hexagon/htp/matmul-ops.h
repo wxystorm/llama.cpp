@@ -465,7 +465,7 @@ static inline void htp_mm_hmx_vtcm_layout_build(
 // Experimental K-split modes for the non-batched HMX 2D path. Keep the wire
 // struct unchanged: n_prefetch carries the mode, src1_row_size carries
 // kc*sizeof(float), vtcm_src2_size carries the persistent accumulator size,
-// and vtcm_src3_size carries D/P/E/F stream configuration.
+// and vtcm_src3_size carries D/P/E/F/G stream configuration.
 enum htp_mm_ksplit_mode {
     HTP_MM_KSPLIT_FP32 = 1,
     HTP_MM_KSPLIT_FP16 = 2,
