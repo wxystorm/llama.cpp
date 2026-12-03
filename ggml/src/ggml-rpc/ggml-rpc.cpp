@@ -8490,7 +8490,11 @@ bool rpc_server::phone_owned_plan_register(
             plan.run_id, plan.region);
         return false;
     }
-    if (precompile_requested) {
+    const char * jit_prepare_env =
+        std::getenv("GGML_RPC_PHONE_QWEN3_JIT_GRAPH_PREP");
+    const bool jit_graph_prepare = precompile_requested &&
+        jit_prepare_env != nullptr && std::strcmp(jit_prepare_env, "1") == 0;
+    if (precompile_requested && !jit_graph_prepare) {
         const int64_t begin_us = ggml_time_us();
         for (const auto & child : child_plans) {
         const size_t session_index = phone_npu_session_for_region_layer(
@@ -8601,6 +8605,36 @@ bool rpc_server::phone_owned_plan_register(
             " wall_ms=%.3f status=READY\n",
             plan.region, plan.layer, child_plans.size(),
             (ggml_time_us() - begin_us) / 1000.0);
+    } else if (jit_graph_prepare) {
+        // Keep model weights resident, but defer KV/Scratch/Graph creation
+        // until each Chunk reaches the Phone compute path.
+        for (const auto & child : child_plans) {
+            const size_t session_index = phone_npu_session_for_region_layer(
+                plan.region, child.layer - plan.layer);
+            if (session_index >= phone_npu_backend_locks.size()) { return false; }
+            auto locks = phone_npu_lock_sessions({session_index});
+            auto * executor = phone_npu_executor_for_region_layer(
+                plan.region, child.layer - plan.layer);
+            ggml_phone_npu_serial::full_region_executor::model_load_stats loaded {};
+            std::string load_reason;
+            if (!executor || !executor->load_model_layer(
+                    local_tensor_source, child.layer, load_reason, loaded)) {
+                GGML_LOG_ERROR(
+                    "[PHONE_JIT_PREP] event=WEIGHT_LOAD_FAIL run=%" PRIu64
+                    " region=%u layer=%u reason=%s\n",
+                    plan.run_id, plan.region, child.layer,
+                    load_reason.c_str());
+                return false;
+            }
+            GGML_LOG_INFO(
+                "[PHONE_JIT_PREP] event=WEIGHT_READY run=%" PRIu64
+                " region=%u layer=%u backend=%s new_weights=%zu"
+                " read_ms=%.3f repack_ms=%.3f status=PASS\n",
+                plan.run_id, plan.region, child.layer,
+                phone_npu_name_for_region_layer(
+                    plan.region, child.layer - plan.layer),
+                loaded.new_weights, loaded.file_read_ms, loaded.htp_repack_ms);
+        }
     }
     // Optional Phone-local Qwen3 graph construction check. No RPC graph is
     // consulted, and no NPU kernel is dispatched from this shadow path.
@@ -10196,11 +10230,55 @@ void rpc_server::phone_auto_compute_loop() {
                             chain_plan, i);
                     auto * child_executor =
                         phone_npu_executor_for_region_layer(req.key.region, i);
-                    ok = child_executor &&
-                        child_executor->run_owned_only_chunk(
-                        req.key.run_id, internal_region, req.key.chunk,
-                        nullptr, nullptr, why, one, output,
-                        activation, n_floats, req.key.region);
+                    if (child_executor && jit_graph_prepare) {
+                        const size_t session_index =
+                            phone_npu_session_for_region_layer(req.key.region, i);
+                        const auto lock_it = std::find(
+                            compute_sessions.begin(), compute_sessions.end(),
+                            session_index);
+                        if (lock_it == compute_sessions.end()) {
+                            why = "PHONE_JIT_SESSION_LOCK_NOT_HELD";
+                            ok = false;
+                        } else {
+                            const size_t lock_offset =
+                                static_cast<size_t>(lock_it - compute_sessions.begin());
+                            const auto child_plan =
+                                ggml_phone_owned::single_layer_plan(chain_plan, i);
+                            ggml_phone_npu_serial::graph_prep_lock_trace prep_trace(
+                                "PREP", req.key.run_id, req.key.region,
+                                chain_plan.layer + i, req.key.chunk);
+                            ggml_phone_npu_serial::full_region_executor::
+                                local_htp_prepare_stats prep_stats {};
+                            const int64_t prep_begin = ggml_time_us();
+                            ok = child_executor->prepare_owned_htp_graphs(
+                                child_plan, why, prep_stats,
+                                &htp_guards[lock_offset], &prep_trace,
+                                static_cast<int32_t>(req.key.chunk));
+                            GGML_LOG_INFO(
+                                "[PHONE_JIT_PREP] event=CHUNK_PREPARE"
+                                " run=%" PRIu64 " region=%u layer=%u chunk=%u"
+                                " backend=%s chunks=%u cpu_build_ms=%.3f"
+                                " compile_ms=%.3f buffer_alloc_ms=%.3f"
+                                " input_setup_ms=%.3f wall_ms=%.3f"
+                                " status=%s reason=%s\n",
+                                req.key.run_id, req.key.region,
+                                chain_plan.layer + i, req.key.chunk,
+                                phone_npu_name_for_region_layer(req.key.region, i),
+                                prep_stats.chunks, prep_stats.cpu_build_ms,
+                                prep_stats.precompile_ms, prep_stats.buffer_alloc_ms,
+                                prep_stats.input_setup_ms,
+                                (ggml_time_us() - prep_begin) / 1000.0,
+                                ok ? "PASS" : "FAIL",
+                                ok ? "NONE" : why.c_str());
+                        }
+                    }
+                    if (ok) {
+                        ok = child_executor &&
+                            child_executor->run_owned_only_chunk(
+                            req.key.run_id, internal_region, req.key.chunk,
+                            nullptr, nullptr, why, one, output,
+                            activation, n_floats, req.key.region);
+                    }
                     if (count > 1) {
                         GGML_LOG_INFO(
                             "[PHONE_NPU_CHAIN] run=%" PRIu64
