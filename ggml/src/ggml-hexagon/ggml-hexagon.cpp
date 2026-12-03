@@ -3392,8 +3392,10 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         int kc = 0, nc = 0, at = 0, region_n = 0, consumed = 0;
         int slots = 0, dq = 0, add = 0, add_depth = 0;
         const bool fifo = *ksplit == 'F';
-        const bool stream = *ksplit == 'D' || *ksplit == 'P' || *ksplit == 'E' || fifo;
-        const int parsed = fifo
+        const bool multibatch = *ksplit == 'G';
+        const bool fifo_config = fifo || multibatch;
+        const bool stream = *ksplit == 'D' || *ksplit == 'P' || *ksplit == 'E' || fifo_config;
+        const int parsed = fifo_config
             ? std::sscanf(ksplit, "%c,%d,%d,%d,%d,%d,%d,%d,%d%n",
                           &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &add_depth, &consumed)
             : stream
@@ -3401,22 +3403,23 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                               &mode_char, &kc, &nc, &at, &region_n, &slots, &dq, &add, &consumed)
                 : std::sscanf(ksplit, "%c,%d,%d,%d,%d%n",
                               &mode_char, &kc, &nc, &at, &region_n, &consumed);
-        if (parsed != (fifo ? 9 : stream ? 8 : 5) || ksplit[consumed] != '\0' ||
+        if (parsed != (fifo_config ? 9 : stream ? 8 : 5) || ksplit[consumed] != '\0' ||
                 (!stream && mode_char != 'B' && mode_char != 'C') ||
-                (stream && mode_char != 'D' && mode_char != 'P' && mode_char != 'E' && mode_char != 'F') ||
+                (stream && mode_char != 'D' && mode_char != 'P' && mode_char != 'E' && mode_char != 'F' && mode_char != 'G') ||
                 kc <= 0 || kc >= ne00_padded || kc % (stream ? 32 : QK_K) || ne00_padded % kc ||
                 region_n <= 0 || region_n > ne01_padded || region_n % 32 || ne01_padded % region_n ||
                 nc <= 0 || nc > region_n || nc % 32 || at < 1 || at > n_threads ||
                 (stream && (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS ||
                             dq < 1 || dq > n_threads || add < 1 || add > n_threads ||
-                            ((mode_char == 'E' || fifo) && (std::max(at, dq) + add > n_threads)) ||
-                            (fifo && (add_depth < 1 || add_depth > 7))))) {
-            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E or F,kc,nc,at,region,slots,deq,add[,add_depth])\n", ksplit);
+                            ((mode_char == 'E' || fifo_config) && (std::max(at, dq) + add > n_threads)) ||
+                            (fifo_config && (add_depth < 1 || add_depth > 7))))) {
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E or F|G,kc,nc,at,region,slots,deq,add[,add_depth])\n", ksplit);
         }
         const int mode = fifo ? HTP_MM_KSPLIT_STREAM_FIFO :
+                         multibatch ? HTP_MM_KSPLIT_STREAM_MULTIBATCH :
                          stream ? (mode_char == 'E' ? HTP_MM_KSPLIT_STREAM_ASYNC : HTP_MM_KSPLIT_STREAM) :
                          mode_char == 'B' ? HTP_MM_KSPLIT_FP32 : HTP_MM_KSPLIT_FP16;
-        const size_t exact = fifo
+        const size_t exact = fifo_config
             ? htp_mm_stream_fifo_vtcm_size(ne11, kc, nc, region_n, slots, add_depth, aligned_tile_size)
             : mode == HTP_MM_KSPLIT_STREAM_ASYNC
                 ? htp_mm_stream_async_vtcm_size(ne11, kc, nc, region_n, slots, aligned_tile_size)
@@ -3439,7 +3442,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
         kparams->vtcm_src2_size = htp_mm_ksplit_acc_bytes(mode, ne11, region_n);
         if (stream) {
             kparams->vtcm_src3_size = slots | (dq << 8) | (add << 16) |
-                                      (fifo ? (add_depth << 24) : ((mode_char == 'P') << 24));
+                                      (fifo_config ? (add_depth << 24) : ((mode_char == 'P') << 24));
             GGML_LOG_INFO("[HEX_STREAM_CONFIG] mode=%c slots=%d deq_threads=%d add_threads=%d add_depth=%d act_threads=%d exact_bytes=%zu\n",
                           mode_char, slots, dq, add, add_depth, at, exact);
         }
