@@ -304,19 +304,19 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
 #else
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
-    FARF(ERROR, "FFN-down G: enter kc=%d nc=%d slots=%d add_depth=%d jobs=%d",
-         kc, nc, slots, add_depth, count);
-
-    if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
+    if (ctx->accum_pool != NULL &&
+        (ctx->accum_pool_threads != (uint32_t)add || ctx->accum_pool_async)) {
         worker_pool_release(&ctx->accum_pool);
         ctx->accum_pool_threads = 0;
+        ctx->accum_pool_async = false;
     }
     if (ctx->accum_pool == NULL) {
-        if (worker_pool_init_async(&ctx->accum_pool, add) != AEE_SUCCESS) {
+        if (worker_pool_init(&ctx->accum_pool, add) != AEE_SUCCESS) {
             FARF(ERROR, "FFN-down async stream: unable to initialize accumulator worker pool");
             return HTP_STATUS_KSPLIT_THREADS;
         }
         ctx->accum_pool_threads = (uint32_t)add;
+        ctx->accum_pool_async = false;
     }
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
@@ -621,9 +621,13 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
 
-    if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
+    FARF(ERROR, "FFN-down G: enter kc=%d nc=%d slots=%d add_depth=%d jobs=%d",
+         kc, nc, slots, add_depth, count);
+    if (ctx->accum_pool != NULL &&
+        (ctx->accum_pool_threads != (uint32_t)add || !ctx->accum_pool_async)) {
         worker_pool_release(&ctx->accum_pool);
         ctx->accum_pool_threads = 0;
+        ctx->accum_pool_async = false;
     }
     if (ctx->accum_pool == NULL) {
         if (worker_pool_init_async(&ctx->accum_pool, add) != AEE_SUCCESS) {
@@ -631,6 +635,7 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             return HTP_STATUS_KSPLIT_THREADS;
         }
         ctx->accum_pool_threads = (uint32_t)add;
+        ctx->accum_pool_async = true;
     }
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
@@ -847,16 +852,19 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
     // ERROR severity intentionally survives the release FARF macro. These
     // diagnostic messages are not kernel errors unless labeled stall/failure.
     FARF(ERROR, "D3S enter slots=%d parts=%d jobs=%d dq=%d add=%d", slots, part_slots, count, dq, add);
-    if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
+    if (ctx->accum_pool != NULL &&
+        (ctx->accum_pool_threads != (uint32_t)add || ctx->accum_pool_async)) {
         worker_pool_release(&ctx->accum_pool);
         ctx->accum_pool_threads = 0;
+        ctx->accum_pool_async = false;
     }
     if (ctx->accum_pool == NULL) {
-        if (worker_pool_init_async(&ctx->accum_pool, add) != AEE_SUCCESS) {
+        if (worker_pool_init(&ctx->accum_pool, add) != AEE_SUCCESS) {
             FARF(ERROR, "D3S accumulator pool initialization failed");
             return HTP_STATUS_KSPLIT_THREADS;
         }
         ctx->accum_pool_threads = (uint32_t)add;
+        ctx->accum_pool_async = false;
     }
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
