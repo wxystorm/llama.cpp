@@ -1,7 +1,8 @@
 // Opt-in FFN-down experiments. D/P preserve the original synchronous HVX
 // producer; E uses asynchronous dequant and a separate accumulator worker pool.
-// F uses coordinator-owned bounded rings, with one active batch per HVX lane.
-// HMX retains its own queue. Each worker pool permits one outstanding batch.
+// F uses coordinator-owned bounded rings with one active batch per HVX lane.
+// G keeps the D2/E producer and uses independent queued accumulator batches.
+// HMX retains its own queue; the multi-batch accumulator has per-batch tokens.
 // Weight and partial-output slots have independent lifetimes; activation slots
 // are keyed by K-group and are not reused until their HMX consumers retire.
 #ifndef HMX_KSPLIT_STREAM_H
@@ -528,8 +529,8 @@ static AEEResult stream_multibatch_submit_add(struct htp_context *ctx,
                                                int part_slots,
                                                int *last_slot_by_col,
                                                hmx_stream_slot_t *retired,
-                                               int nj, int nk, int m, int nc,
-                                               int region_n, int dst_stride,
+                                               int nk, int m, int nc,
+                                               int dst_stride,
                                                uint32_t residual_stride,
                                                float *accum, float *dst,
                                                const float *residual,
@@ -702,8 +703,8 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             // for the same output column is awaited; other columns stay queued.
             if (retired != NULL) {
                 if (stream_multibatch_submit_add(ctx, accum_pool, partial_ring,
-                        part_slots, last_slot_by_col, retired, nj, nk, m, nc,
-                        region_n, dst_stride, residual_stride, accum, rdst, rres,
+                        part_slots, last_slot_by_col, retired, nk, m, nc,
+                        dst_stride, residual_stride, accum, rdst, rres,
                         add, producer_threads, &add_submitted, &add_completed) != AEE_SUCCESS) goto fail;
             }
 
@@ -743,8 +744,8 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
             hmx_stream_slot_t *retired = (hmx_stream_slot_t *)done.data;
             if (done.func != stream_hmx_worker || retired == NULL) goto fail;
             if (stream_multibatch_submit_add(ctx, accum_pool, partial_ring,
-                    part_slots, last_slot_by_col, retired, nj, nk, m, nc,
-                    region_n, dst_stride, residual_stride, accum, rdst, rres,
+                    part_slots, last_slot_by_col, retired, nk, m, nc,
+                    dst_stride, residual_stride, accum, rdst, rres,
                     add, producer_threads, &add_submitted, &add_completed) != AEE_SUCCESS) goto fail;
         }
 
