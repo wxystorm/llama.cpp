@@ -71,6 +71,7 @@ struct htp_context {
     worker_pool_context_t  worker_pool;
     worker_pool_context_t  accum_pool; // Dedicated async HVX accumulator lane for FFN-down experiments.
     uint32_t               accum_pool_threads;
+    bool                   accum_pool_async;
     uint32_t               n_threads;
 
     int                    thread_id;
