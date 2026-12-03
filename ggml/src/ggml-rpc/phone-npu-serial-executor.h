@@ -544,8 +544,17 @@ public:
             std::string & reason,
             local_htp_prepare_stats & stats,
             std::unique_lock<std::mutex> * session_guard = nullptr,
-            graph_prep_lock_trace * lock_trace = nullptr) {
+            graph_prep_lock_trace * lock_trace = nullptr,
+            int32_t only_chunk = -1) {
         stats = {};
+        const uint32_t total_chunks = ggml_phone_owned::chunk_count(plan);
+        if (only_chunk < -1 ||
+                (only_chunk >= 0 &&
+                 static_cast<uint32_t>(only_chunk) >= total_chunks)) {
+            reason = "PHONE_OWNED_HTP_CHUNK_OUT_OF_RANGE";
+            return false;
+        }
+        const bool chunk_on_demand = only_chunk >= 0;
         const bool trace = graph_prep_trace_enabled();
         const uint32_t trace_region =
             lock_trace ? lock_trace->region : plan.region;
@@ -560,8 +569,10 @@ public:
             }
         };
         if (trace) {
-            graph_prep_trace_mark("PREP", "REGION_PREP_BEGIN", trace_backend,
-                plan.run_id, trace_region, plan.layer, -1, prepare_begin_us);
+            graph_prep_trace_mark("PREP",
+                chunk_on_demand ? "CHUNK_PREP_BEGIN" : "REGION_PREP_BEGIN",
+                trace_backend, plan.run_id, trace_region, plan.layer,
+                chunk_on_demand ? only_chunk : -1, prepare_begin_us);
         }
         const char * why = "NONE";
         if (!ggml_phone_owned::validate(plan, why)) {
@@ -579,26 +590,38 @@ public:
                 reason = "PHONE_OWNED_HTP_PLAN_CONFLICT";
                 return false;
             }
-            for (uint32_t chunk = 0;
-                    chunk < ggml_phone_owned::chunk_count(plan); ++chunk) {
-                if (owned_graphs_.count(
-                        std::make_tuple(plan.run_id, plan.region, chunk)) == 0) {
-                    reason = "PHONE_OWNED_HTP_PARTIAL_REGISTRATION";
-                    return false;
+            if (chunk_on_demand) {
+                if (owned_graphs_.count(std::make_tuple(
+                        plan.run_id, plan.region,
+                        static_cast<uint32_t>(only_chunk))) != 0) {
+                    stats.chunks = 1;
+                    if (trace) {
+                        graph_prep_trace_mark("PREP", "GRAPH_READY",
+                            trace_backend, plan.run_id, trace_region,
+                            plan.layer, only_chunk, ggml_time_us());
+                    }
+                    return true;
                 }
-            }
-            stats.chunks = ggml_phone_owned::chunk_count(plan);
-            if (trace) {
-                const int64_t ready_us = ggml_time_us();
-                for (uint32_t chunk = 0;
-                        chunk < ggml_phone_owned::chunk_count(plan); ++chunk) {
-                    graph_prep_trace_mark("PREP", "GRAPH_READY", trace_backend,
-                        plan.run_id, trace_region, plan.layer, chunk, ready_us);
+            } else {
+                for (uint32_t chunk = 0; chunk < total_chunks; ++chunk) {
+                    if (owned_graphs_.count(
+                            std::make_tuple(plan.run_id, plan.region, chunk)) == 0) {
+                        reason = "PHONE_OWNED_HTP_PARTIAL_REGISTRATION";
+                        return false;
+                    }
                 }
-                graph_prep_trace_mark("PREP", "REGION_PREP_REUSE", trace_backend,
-                    plan.run_id, trace_region, plan.layer, -1, ready_us);
+                stats.chunks = total_chunks;
+                if (trace) {
+                    const int64_t ready_us = ggml_time_us();
+                    for (uint32_t chunk = 0; chunk < total_chunks; ++chunk) {
+                        graph_prep_trace_mark("PREP", "GRAPH_READY", trace_backend,
+                            plan.run_id, trace_region, plan.layer, chunk, ready_us);
+                    }
+                    graph_prep_trace_mark("PREP", "REGION_PREP_REUSE", trace_backend,
+                        plan.run_id, trace_region, plan.layer, -1, ready_us);
+                }
+                return true;
             }
-            return true;
         }
 
         ggml_phone_qwen3::layer_weights w {};
@@ -637,44 +660,51 @@ public:
             return false;
         }
 
-        const int64_t kv_meta_begin = trace ? ggml_time_us() : 0;
-        auto kv = std::make_unique<owned_layer_kv>();
-        kv->plan = plan;
-        const size_t kv_ctx_bytes = ggml_tensor_overhead() * 8 + 4096;
-        ggml_init_params kv_params = {kv_ctx_bytes, nullptr, true};
-        kv->ctx.reset(ggml_init(kv_params));
-        if (!kv->ctx) {
-            reason = "PHONE_OWNED_HTP_KV_CONTEXT";
-            return false;
+        std::unique_ptr<owned_layer_kv> new_kv;
+        owned_layer_kv * kv = nullptr;
+        if (existing != owned_kv_.end()) {
+            kv = existing->second.get();
+        } else {
+            const int64_t kv_meta_begin = trace ? ggml_time_us() : 0;
+            new_kv = std::make_unique<owned_layer_kv>();
+            kv = new_kv.get();
+            kv->plan = plan;
+            const size_t kv_ctx_bytes = ggml_tensor_overhead() * 8 + 4096;
+            ggml_init_params kv_params = {kv_ctx_bytes, nullptr, true};
+            kv->ctx.reset(ggml_init(kv_params));
+            if (!kv->ctx) {
+                reason = "PHONE_OWNED_HTP_KV_CONTEXT";
+                return false;
+            }
+            const int64_t width = int64_t(plan.n_heads_kv) * plan.head_dim;
+            kv->k = ggml_new_tensor_2d(
+                kv->ctx.get(), GGML_TYPE_F16, width, plan.kv_capacity);
+            kv->v = ggml_new_tensor_2d(
+                kv->ctx.get(), GGML_TYPE_F16, width, plan.kv_capacity);
+            if (!kv->k || !kv->v) {
+                reason = "PHONE_OWNED_HTP_KV_METADATA";
+                return false;
+            }
+            char name[GGML_MAX_NAME] = {};
+            std::snprintf(name, sizeof(name), "cache_k_l%u", plan.layer);
+            ggml_set_name(kv->k, name);
+            std::snprintf(name, sizeof(name), "cache_v_l%u", plan.layer);
+            ggml_set_name(kv->v, name);
+            trace_stage("KV_METADATA", kv_meta_begin, -1);
+            const int64_t kv_alloc_begin = trace ? ggml_time_us() : 0;
+            kv->buffer.reset(ggml_backend_alloc_ctx_tensors(
+                kv->ctx.get(), backend_));
+            trace_stage("KV_ALLOC_BIND", kv_alloc_begin, -1,
+                kv->buffer ? ggml_backend_buffer_get_size(kv->buffer.get()) : 0);
+            if (!kv->buffer) {
+                reason = "PHONE_OWNED_HTP_KV_ALLOC";
+                return false;
+            }
+            const int64_t kv_clear_begin = trace ? ggml_time_us() : 0;
+            ggml_backend_buffer_clear(kv->buffer.get(), 0);
+            stats.kv_bytes = ggml_backend_buffer_get_size(kv->buffer.get());
+            trace_stage("KV_CLEAR", kv_clear_begin, -1, stats.kv_bytes);
         }
-        const int64_t width = int64_t(plan.n_heads_kv) * plan.head_dim;
-        kv->k = ggml_new_tensor_2d(
-            kv->ctx.get(), GGML_TYPE_F16, width, plan.kv_capacity);
-        kv->v = ggml_new_tensor_2d(
-            kv->ctx.get(), GGML_TYPE_F16, width, plan.kv_capacity);
-        if (!kv->k || !kv->v) {
-            reason = "PHONE_OWNED_HTP_KV_METADATA";
-            return false;
-        }
-        char name[GGML_MAX_NAME] = {};
-        std::snprintf(name, sizeof(name), "cache_k_l%u", plan.layer);
-        ggml_set_name(kv->k, name);
-        std::snprintf(name, sizeof(name), "cache_v_l%u", plan.layer);
-        ggml_set_name(kv->v, name);
-        trace_stage("KV_METADATA", kv_meta_begin, -1);
-        const int64_t kv_alloc_begin = trace ? ggml_time_us() : 0;
-        kv->buffer.reset(ggml_backend_alloc_ctx_tensors(
-            kv->ctx.get(), backend_));
-        trace_stage("KV_ALLOC_BIND", kv_alloc_begin, -1,
-            kv->buffer ? ggml_backend_buffer_get_size(kv->buffer.get()) : 0);
-        if (!kv->buffer) {
-            reason = "PHONE_OWNED_HTP_KV_ALLOC";
-            return false;
-        }
-        const int64_t kv_clear_begin = trace ? ggml_time_us() : 0;
-        ggml_backend_buffer_clear(kv->buffer.get(), 0);
-        stats.kv_bytes = ggml_backend_buffer_get_size(kv->buffer.get());
-        trace_stage("KV_CLEAR", kv_clear_begin, -1, stats.kv_bytes);
 
         const auto reg = ggml_backend_dev_backend_reg(
             ggml_backend_get_device(backend_));
@@ -714,7 +744,7 @@ public:
         const bool session_scratch_requested =
             flag_is_one("GGML_RPC_PHONE_NPU_SESSION_SCRATCH");
         if (session_scratch_requested &&
-                (!reuse_scratch || session_guard == nullptr ||
+                (!reuse_scratch || (session_guard == nullptr && !chunk_on_demand) ||
                  !flag_is_one("GGML_RPC_PHONE_HTP_ONLY") ||
                  !flag_is_one("GGML_RPC_PHONE_QWEN3_LOCAL_ONLY") ||
                  !flag_is_one("GGML_RPC_PHONE_QWEN3_LOCAL_DIRECT_INPUT") ||
@@ -727,7 +757,10 @@ public:
             reason = "PHONE_SESSION_SCRATCH_RUN_MISMATCH";
             return false;
         }
-        bool using_session_scratch = false;
+        bool using_session_scratch = session_scratch_requested &&
+            owned_session_scratch_ && kv->scratch_buffer &&
+            kv->scratch_buffer.get() == owned_session_scratch_.get();
+        const bool scratch_was_allocated = kv->scratch_buffer != nullptr;
         // A fixed Hexagon node cache retains tensor addresses. Never resize
         // an arena after its first graph has been compiled.
         constexpr size_t scratch_cap_bytes = size_t(256) * 1024 * 1024;
@@ -736,12 +769,15 @@ public:
         // Holding temporary Graphs through the entire loop ensures a
         // successful HTP compilation never sees prematurely released memory.
         std::vector<std::unique_ptr<owned_chunk_graph>> pending;
-        pending.reserve(ggml_phone_owned::chunk_count(plan));
+        const uint32_t first_chunk = chunk_on_demand ?
+            static_cast<uint32_t>(only_chunk) : 0;
+        const uint32_t end_chunk = chunk_on_demand ?
+            first_chunk + 1 : total_chunks;
+        pending.reserve(end_chunk - first_chunk);
         const size_t graph_ctx_bytes =
             ggml_tensor_overhead() * 1024 +
             ggml_graph_overhead_custom(512, false) + 4096;
-        for (uint32_t chunk = 0;
-                chunk < ggml_phone_owned::chunk_count(plan); ++chunk) {
+        for (uint32_t chunk = first_chunk; chunk < end_chunk; ++chunk) {
             auto item = std::make_unique<owned_chunk_graph>();
             ggml_phone_qwen3::side_inputs side {};
             // The Graph, masks and indices are CPU-only objects. Construct
@@ -986,7 +1022,8 @@ public:
             }
             pending.push_back(std::move(item));
         }
-        if (stats.chunks != ggml_phone_owned::chunk_count(plan)) {
+        const uint32_t expected_chunks = end_chunk - first_chunk;
+        if (stats.chunks != expected_chunks) {
             // The optional precompiler caches Tensor addresses. Invalidate
             // cached plans before releasing any partially built objects.
             using clear_fn = void (*)(ggml_backend_t);
@@ -999,19 +1036,28 @@ public:
         }
         // The shared arena is already counted on its first allocation.
         // Private layer arenas retain the original accounting.
-        if (!using_session_scratch) {
+        if (!using_session_scratch && !scratch_was_allocated) {
             owned_scratch_live_bytes_ += stats.scratch_live_bytes;
         }
         owned_scratch_peak_bytes_ = std::max(
             owned_scratch_peak_bytes_, owned_scratch_live_bytes_);
         stats.session_scratch_live_bytes = owned_scratch_live_bytes_;
         stats.session_scratch_peak_bytes = owned_scratch_peak_bytes_;
+        if (new_kv) {
+            // The lazy path becomes the authoritative HTP-only KV owner as
+            // soon as its first Chunk Graph is prepared.
+            if (chunk_on_demand) { new_kv->htp_only_prefill = true; }
+            owned_kv_.emplace(key, std::move(new_kv));
+        } else if (chunk_on_demand) {
+            kv->htp_only_prefill = true;
+        }
         GGML_LOG_INFO(
-            "[PHONE_OWNED_SCRATCH] event=REGION_PREPARED run=%" PRIu64
+            "[PHONE_OWNED_SCRATCH] event=%s run=%" PRIu64
             " region=%u chunks=%u logical_mib=%.3f"
             " allocated_mib=%.3f scratch_live_mib=%.3f"
             " session_live_mib=%.3f session_peak_mib=%.3f"
             " scratch_slots=%u budget_mib=256 mode=%s status=PASS\n",
+            chunk_on_demand ? "JIT_CHUNK_PREPARED" : "REGION_PREPARED",
             plan.run_id, plan.region, stats.chunks,
             stats.graph_logical_storage_bytes / 1048576.0,
             stats.graph_storage_bytes / 1048576.0,
@@ -1022,24 +1068,34 @@ public:
             using_session_scratch ? "SESSION_SINGLE_SLOT" :
                 reuse_scratch ? "REGION_SINGLE_SLOT" : "LEGACY_PER_CHUNK");
         const int64_t publish_begin = trace ? ggml_time_us() : 0;
-        owned_kv_.emplace(key, std::move(kv));
-        for (uint32_t chunk = 0; chunk < pending.size(); ++chunk) {
+        for (uint32_t i = 0; i < pending.size(); ++i) {
+            const uint32_t chunk = first_chunk + i;
             owned_graphs_.emplace(
                 std::make_tuple(plan.run_id, plan.region, chunk),
-                std::move(pending[chunk]));
+                std::move(pending[i]));
             if (trace) {
                 graph_prep_trace_mark("PREP", "GRAPH_READY", trace_backend,
                     plan.run_id, trace_region, plan.layer, chunk,
                     ggml_time_us());
             }
         }
-        trace_stage("GRAPH_PUBLISH", publish_begin, -1);
+        trace_stage("GRAPH_PUBLISH", publish_begin,
+            chunk_on_demand ? only_chunk : -1);
         if (trace) {
-            graph_prep_trace_span("PREP", "REGION_PREP_TOTAL", trace_backend,
-                plan.run_id, trace_region, plan.layer, -1,
-                prepare_begin_us, ggml_time_us());
-            graph_prep_trace_mark("PREP", "REGION_PREP_READY", trace_backend,
-                plan.run_id, trace_region, plan.layer, -1, ggml_time_us());
+            if (chunk_on_demand) {
+                graph_prep_trace_span("PREP", "CHUNK_PREP_TOTAL", trace_backend,
+                    plan.run_id, trace_region, plan.layer, only_chunk,
+                    prepare_begin_us, ggml_time_us());
+                graph_prep_trace_mark("PREP", "CHUNK_PREP_READY", trace_backend,
+                    plan.run_id, trace_region, plan.layer, only_chunk,
+                    ggml_time_us());
+            } else {
+                graph_prep_trace_span("PREP", "REGION_PREP_TOTAL", trace_backend,
+                    plan.run_id, trace_region, plan.layer, -1,
+                    prepare_begin_us, ggml_time_us());
+                graph_prep_trace_mark("PREP", "REGION_PREP_READY", trace_backend,
+                    plan.run_id, trace_region, plan.layer, -1, ggml_time_us());
+            }
         }
         reason.clear();
         return true;
