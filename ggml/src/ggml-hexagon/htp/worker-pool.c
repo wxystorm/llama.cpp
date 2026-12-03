@@ -55,7 +55,15 @@ typedef struct worker_pool_s {
     uint32_t async_head;
     uint32_t async_tail;
     worker_pool_async_job_t async_queue[WORKER_POOL_ASYNC_QUEUE_CAPACITY];
+    worker_pool_batch_t legacy_async_batch;
 } worker_pool_t;
+
+static AEEResult worker_pool_submit_async(worker_pool_context_t context,
+                                          worker_pool_job_t * jobs,
+                                          worker_callback_t func,
+                                          void * data,
+                                          unsigned int n,
+                                          worker_pool_batch_t * batch);
 
 static int worker_pool_async_pop(worker_pool_t * pool, worker_pool_async_job_t * job) {
     while (atomic_flag_test_and_set_explicit(&pool->async_lock, memory_order_acquire)) {
@@ -81,20 +89,10 @@ static void worker_pool_main(void * context) {
 
     FARF(HIGH, "worker-pool: thread %u started", me->id);
 
-    unsigned int prev_seqn = atomic_load(&pool->seqn);
-    bool prev_async_mode = atomic_load(&pool->async_mode);
+    unsigned int prev_seqn = 0;
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
-        const bool async_mode = atomic_load(&pool->async_mode);
-        if (async_mode != prev_async_mode) {
-            // Mode transitions are allowed only after both queues are drained.
-            // Reset the local generation so stale legacy jobs cannot be replayed.
-            prev_async_mode = async_mode;
-            prev_seqn = atomic_load(&pool->seqn);
-            poll_cnt = WORKER_POOL_POLL_COUNT;
-            continue;
-        }
-        if (async_mode) {
+        if (atomic_load(&pool->async_mode)) {
             // Use the same HVX idle/poll policy as the legacy worker loop.
             // The sequence is sampled before the FIFO check: if a submission
             // races with the empty check, futex_wait sees the changed value.
@@ -205,6 +203,7 @@ static AEEResult worker_pool_init_internal(worker_pool_context_t * context, uint
     me->async_head = 0;
     me->async_tail = 0;
     atomic_flag_clear(&me->async_lock);
+    me->legacy_async_batch.pending = 0;
 
     // launch the workers
     qurt_thread_attr_t attr;
@@ -261,42 +260,6 @@ AEEResult worker_pool_init_async(worker_pool_context_t * context, uint32_t n_thr
     return worker_pool_init_internal(context, n_threads, WORKER_THREAD_STACK_SZ, 1);
 }
 
-// Switch an idle pool between legacy single-batch and multi-batch FIFO modes.
-// The caller must serialize mode changes with all submissions to this pool.
-AEEResult worker_pool_set_async_mode(worker_pool_context_t context, int enabled) {
-    worker_pool_t *me = (worker_pool_t *)context;
-    if (me == NULL) return AEE_EBADPARM;
-    enabled = enabled != 0;
-    if ((int)atomic_load(&me->async_mode) == enabled) return AEE_SUCCESS;
-    if (atomic_load(&me->n_pending) != 0 || atomic_load(&me->async_pending) != 0) {
-        return AEE_EBADSTATE;
-    }
-
-    while (atomic_flag_test_and_set_explicit(&me->async_lock, memory_order_acquire)) {
-        hex_pause();
-    }
-    const bool busy = me->async_head != me->async_tail ||
-                      atomic_load(&me->n_pending) != 0 ||
-                      atomic_load(&me->async_pending) != 0;
-    if (!busy) {
-        if (enabled) {
-            // Enable before publishing the generation change.
-            atomic_store(&me->async_mode, true);
-            atomic_fetch_add(&me->seqn, 1);
-        } else {
-            // Publish the generation change while workers still use FIFO mode,
-            // then switch to legacy mode. This prevents stale legacy dispatch.
-            atomic_fetch_add(&me->seqn, 1);
-            atomic_store(&me->async_mode, false);
-        }
-    }
-    atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
-    if (busy) return AEE_EBADSTATE;
-
-    qurt_futex_wake(&me->seqn, me->n_threads);
-    return AEE_SUCCESS;
-}
-
 // clean up worker pool
 void worker_pool_release(worker_pool_context_t * context) {
     worker_pool_t * me = (worker_pool_t *) *context;
@@ -340,14 +303,14 @@ AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t 
         FARF(ERROR, "worker-pool: invalid context");
         return AEE_EBADPARM;
     }
-    if (atomic_load(&me->async_mode)) {
-        FARF(ERROR, "worker-pool: legacy run_jobs used on multi-batch async pool");
-        return AEE_EBADSTATE;
-    }
-
     if (n > me->n_threads) {
         FARF(ERROR, "worker-pool: invalid number of jobs %u for n-threads %u", n, me->n_threads);
         return AEE_EBADPARM;
+    }
+    if (atomic_load(&me->async_mode)) {
+        worker_pool_batch_t batch = WORKER_POOL_BATCH_INIT;
+        const AEEResult ret = worker_pool_submit_async(context, job, NULL, NULL, n, &batch);
+        return ret == AEE_SUCCESS ? worker_pool_batch_wait(&batch) : ret;
     }
 
     memcpy(me->job, job, sizeof(worker_pool_job_t) * n);
@@ -394,13 +357,12 @@ AEEResult worker_pool_run_jobs_async(worker_pool_context_t context, worker_pool_
         FARF(ERROR, "worker-pool: invalid async job request");
         return AEE_EBADPARM;
     }
-    if (atomic_load(&me->async_mode)) {
-        FARF(ERROR, "worker-pool: legacy single-batch API used on multi-batch async pool");
-        return AEE_EBADSTATE;
-    }
     if (n > me->n_threads) {
         FARF(ERROR, "worker-pool: invalid async job count %u for n-threads %u", n, me->n_threads);
         return AEE_EBADPARM;
+    }
+    if (atomic_load(&me->async_mode)) {
+        return worker_pool_submit_async(context, job, NULL, NULL, n, &me->legacy_async_batch);
     }
     if (atomic_load(&me->n_pending) != 0) {
         FARF(ERROR, "worker-pool: async batch submitted while previous batch is active");
