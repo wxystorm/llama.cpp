@@ -8688,21 +8688,34 @@ bool rpc_server::phone_owned_plan_register(
                 plan.region);
             return false;
         }
-        for (const auto & child : child_plans) {
-            const size_t index = phone_npu_session_for_region_layer(
-                plan.region, child.layer - plan.layer);
-            if (index >= phone_npu_backend_locks.size()) { return false; }
-            auto locks = phone_npu_lock_sessions({index});
-            auto * executor = phone_npu_executor_for_region_layer(
-                plan.region, child.layer - plan.layer);
-            std::string why;
-            if (!executor || !executor->enable_owned_htp_only_prefill(
-                    plan.run_id, child.region, why)) {
-                GGML_LOG_ERROR(
-                    "[PHONE_HTP_ONLY] event=REJECT region=%u layer=%u"
-                    " reason=%s status=FAIL\n", plan.region, child.layer,
-                    executor ? why.c_str() : "HTP_SESSION_MISSING");
-                return false;
+        if (jit_graph_prepare) {
+            // JIT mode has intentionally not created per-layer KV/Graph
+            // state at PLAN_REGISTER time. The first Chunk lazily creates
+            // the KV + Session Scratch + fixed-UID Graph and marks the
+            // resulting KV state as HTP-only in prepare_owned_htp_graphs().
+            GGML_LOG_INFO(
+                "[PHONE_HTP_ONLY] event=JIT_DEFERRED run=%" PRIu64
+                " region=%u layers=%zu chunks=%u"
+                " policy=CHUNK_ON_DEMAND status=READY\n",
+                plan.run_id, plan.region, child_plans.size(),
+                ggml_phone_owned::chunk_count(plan));
+        } else {
+            for (const auto & child : child_plans) {
+                const size_t index = phone_npu_session_for_region_layer(
+                    plan.region, child.layer - plan.layer);
+                if (index >= phone_npu_backend_locks.size()) { return false; }
+                auto locks = phone_npu_lock_sessions({index});
+                auto * executor = phone_npu_executor_for_region_layer(
+                    plan.region, child.layer - plan.layer);
+                std::string why;
+                if (!executor || !executor->enable_owned_htp_only_prefill(
+                        plan.run_id, child.region, why)) {
+                    GGML_LOG_ERROR(
+                        "[PHONE_HTP_ONLY] event=REJECT region=%u layer=%u"
+                        " reason=%s status=FAIL\n", plan.region, child.layer,
+                        executor ? why.c_str() : "HTP_SESSION_MISSING");
+                    return false;
+                }
             }
         }
     }
