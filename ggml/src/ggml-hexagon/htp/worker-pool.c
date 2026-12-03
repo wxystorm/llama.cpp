@@ -299,8 +299,8 @@ void worker_pool_release(worker_pool_context_t * context) {
 // run jobs
 AEEResult worker_pool_run_jobs(worker_pool_context_t context, worker_pool_job_t * job, unsigned int n) {
     worker_pool_t * me = (worker_pool_t *) context;
-    if (NULL == me) {
-        FARF(ERROR, "worker-pool: invalid context");
+    if (NULL == me || NULL == job || n == 0) {
+        FARF(ERROR, "worker-pool: invalid run_jobs request");
         return AEE_EBADPARM;
     }
     if (n > me->n_threads) {
