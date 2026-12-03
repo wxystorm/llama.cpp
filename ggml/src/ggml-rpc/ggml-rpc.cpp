@@ -14691,8 +14691,11 @@ std::optional<ggml_status> rpc_server::phone_stage_slot0_compute(
 bool rpc_server::graph_compute(
         const std::vector<uint8_t> & input, bool register_only,
         int64_t command_rx_us) {
+    const bool graph_trace_enabled =
+        ggml_phone_npu_serial::graph_prep_trace_enabled();
     const int64_t graph_register_begin_us =
-        phone_chunk_timeline_enabled && register_only ? ggml_time_us() : 0;
+        (phone_chunk_timeline_enabled || graph_trace_enabled) && register_only ?
+            ggml_time_us() : 0;
     std::unique_lock<std::mutex> registry_lock;
     std::unique_lock<std::recursive_mutex> graph_lock(
         graph_compute_mutex, std::defer_lock);
@@ -14790,14 +14793,31 @@ bool rpc_server::graph_compute(
     }   //恢复原来的计算图
     graph_entry.compute_samples = 0;
     graph_entry.recent_compute_wall_us = {};
+    if (graph_trace_enabled && register_only) {
+        ggml_phone_npu_serial::graph_prep_trace_mark(
+            "GRAPH", "RPC_GRAPH_RECONSTRUCT_BEGIN", "RPC",
+            0, 0, -1, -1, graph_register_begin_us,
+            static_cast<size_t>(n_nodes));
+    }
     phone_stage_binding_preflight(
         device, graph_uid, graph, nodes, n_nodes, tensors, n_tensors);
     if (register_only) {
         // The server reconstructs and owns this graph, but does not run it.
         // INPUT_READY will enqueue graph_recompute on Phone MAIN.
         graph_entry.graph = graph;
-        if (phone_chunk_timeline_enabled) {
+        if (phone_chunk_timeline_enabled || graph_trace_enabled) {
             graph_entry.register_end_us = ggml_time_us();
+        }
+        if (graph_trace_enabled) {
+            ggml_phone_npu_serial::graph_prep_trace_span(
+                "GRAPH", "RPC_GRAPH_RECONSTRUCT",
+                "RPC", 0, 0, -1, -1,
+                graph_register_begin_us, graph_entry.register_end_us,
+                static_cast<size_t>(n_nodes));
+            ggml_phone_npu_serial::graph_prep_trace_mark(
+                "GRAPH", "RPC_GRAPH_READY", "RPC",
+                0, 0, -1, -1, graph_entry.register_end_us,
+                static_cast<size_t>(n_nodes));
         }
         std::fprintf(stderr,
             "[PHONE_RING_AUTO] side=phone event=GRAPH_REGISTERED "
