@@ -564,7 +564,7 @@ static int hmx_mm_stream_fifo_run(struct htp_context *ctx, float *dst, const flo
         ctx->accum_pool_threads = 0;
     }
     if (ctx->accum_pool == NULL) {
-        if (worker_pool_init(&ctx->accum_pool, add) != AEE_SUCCESS) {
+        if (worker_pool_init_async(&ctx->accum_pool, add) != AEE_SUCCESS) {
             FARF(ERROR, "D3S accumulator pool initialization failed");
             return HTP_STATUS_KSPLIT_THREADS;
         }
