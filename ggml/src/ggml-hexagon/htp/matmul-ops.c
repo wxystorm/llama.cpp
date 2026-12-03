@@ -2460,8 +2460,9 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     const int nc = p->n_chunk;
     const int act_threads = p->n_act_threads;
     const bool fifo_stream = mode == HTP_MM_KSPLIT_STREAM_FIFO;
-    const bool stream = mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC || fifo_stream;
-    const bool async_stream = mode == HTP_MM_KSPLIT_STREAM_ASYNC || fifo_stream;
+    const bool multibatch_stream = mode == HTP_MM_KSPLIT_STREAM_MULTIBATCH;
+    const bool stream = mode == HTP_MM_KSPLIT_STREAM || mode == HTP_MM_KSPLIT_STREAM_ASYNC || fifo_stream || multibatch_stream;
+    const bool async_stream = mode == HTP_MM_KSPLIT_STREAM_ASYNC || fifo_stream || multibatch_stream;
     const int acc_elem = mode == HTP_MM_KSPLIT_FP16 ? sizeof(__fp16) : sizeof(float);
     if (!htp_mm_is_ksplit_mode(mode) ||
         m != 192 || k != 25600 || n != 5120 || p->m_chunk != m) {
@@ -2516,10 +2517,10 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
                    htp_mm_stream_add(cfg) < 1 || htp_mm_stream_add(cfg) > (unsigned)n_threads ||
                    (async_stream && hex_smax(act_threads, (int)htp_mm_stream_deq(cfg)) +
                                     (int)htp_mm_stream_add(cfg) > n_threads) ||
-                   (fifo_stream && (add_depth < 1 || add_depth > 7)))) {
+                   ((fifo_stream || multibatch_stream) && (add_depth < 1 || add_depth > 7)))) {
         return HTP_STATUS_KSPLIT_THREADS;
     }
-    const size_t total = fifo_stream
+    const size_t total = (fifo_stream || multibatch_stream)
         ? htp_mm_stream_fifo_vtcm_size(m, kc, nc, region_n, slots, add_depth, p->aligned_tile_size)
         : mode == HTP_MM_KSPLIT_STREAM_ASYNC
             ? htp_mm_stream_async_vtcm_size(m, kc, nc, region_n, slots, p->aligned_tile_size)
@@ -2535,6 +2536,11 @@ static int hmx_mm_ksplit_f32(struct htp_context *ctx, float *dst, const float *r
     }
 
     if (stream) {
+        if (multibatch_stream) {
+            return hmx_mm_stream_multibatch_run(ctx, dst, residual, activation, weight, m, k, n,
+                                                act_stride, dst_stride, residual_stride, wtype, kc, nc, region_n,
+                                                act_threads, p->tile_size, cfg);
+        }
         if (fifo_stream) {
             return hmx_mm_stream_fifo_run(ctx, dst, residual, activation, weight, m, k, n,
                                           act_stride, dst_stride, residual_stride, wtype, kc, nc, region_n,
