@@ -8728,7 +8728,8 @@ bool rpc_server::phone_owned_plan_register(
                   local_only_requested ? "PHONE_LOCAL_HTP_PC_METADATA" :
                       "SHADOW_PC_BUILT",
                   local_builder_check ? "GRAPH_BUILT" : "OFF",
-                  precompile_requested ? "PRECOMPILED" : "OFF");
+                  jit_graph_prepare ? "JIT_ON_DEMAND" :
+                      precompile_requested ? "PRECOMPILED" : "OFF");
     if (htp_only_plan) {
         // Each Plan registers its own tasks before PC starts the PUSH.
         // This replaces the legacy PHONE_OWNED_KV_BIND RPC entirely.
