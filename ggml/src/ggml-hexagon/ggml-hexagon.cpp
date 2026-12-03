@@ -3413,7 +3413,7 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
                             dq < 1 || dq > n_threads || add < 1 || add > n_threads ||
                             ((mode_char == 'E' || fifo_config) && (std::max(at, dq) + add > n_threads)) ||
                             (fifo_config && (add_depth < 1 || add_depth > 7))))) {
-            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E or F|G,kc,nc,at,region,slots,deq,add[,add_depth])\n", ksplit);
+            GGML_ABORT("invalid GGML_HEXAGON_FFN_DOWN_KSPLIT='%s' (B|C,kc,nc,at,region or D|P|E|F|G,kc,nc,at,region,slots,deq,add[,add_depth])\n", ksplit);
         }
         const int mode = fifo ? HTP_MM_KSPLIT_STREAM_FIFO :
                          multibatch ? HTP_MM_KSPLIT_STREAM_MULTIBATCH :
