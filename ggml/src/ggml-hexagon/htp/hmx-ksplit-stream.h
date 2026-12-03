@@ -304,6 +304,8 @@ static int hmx_mm_stream_async_run(struct htp_context *ctx, float *dst, const fl
 #else
     if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
 #endif
+    FARF(ERROR, "FFN-down G: enter kc=%d nc=%d slots=%d add_depth=%d jobs=%d",
+         kc, nc, slots, add_depth, count);
 
     if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
         worker_pool_release(&ctx->accum_pool);
@@ -569,10 +571,16 @@ static AEEResult stream_multibatch_submit_add(struct htp_context *ctx,
     const int tasks = hex_smin(slot->state.ntiles, add_threads);
     if (worker_pool_submit_func_async(accum_pool, ksplit_fp32_epilogue_worker,
                                       &slot->state, tasks, &slot->batch) != AEE_SUCCESS) {
+        FARF(ERROR, "FFN-down G: accumulator FIFO submit failed job=%d col=%d k=%d pending=%u",
+             retired->job_index, col_idx, retired->ki, worker_pool_async_pending(accum_pool));
         return AEE_EBADSTATE;
     }
     slot->busy = 1;
     last_slot_by_col[col_idx] = retired->part_idx;
+    if (*add_submitted == 0) {
+        FARF(ERROR, "FFN-down G: first accumulator batch submitted job=%d tasks=%d",
+             retired->job_index, tasks);
+    }
     ++(*add_submitted);
     return AEE_SUCCESS;
 }
@@ -626,6 +634,8 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
     }
     worker_pool_context_t accum_pool = ctx->accum_pool;
     if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
+    FARF(ERROR, "FFN-down G: accumulator FIFO ready threads=%d queue_capacity=%u",
+         add, WORKER_POOL_ASYNC_QUEUE_CAPACITY);
 
     struct htp_thread_trace *saved_dma_trace = ctx->dma[0]->trace;
     ctx->dma[0]->trace = NULL;
@@ -728,6 +738,9 @@ static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, con
                                 m / 32, cols / 32, kt);
             if (!hmx_queue_push(ctx->hmx_queue,
                                 hmx_queue_make_desc(stream_hmx_worker, slot))) goto fail;
+            if (j == 0) {
+                FARF(ERROR, "FFN-down G: first HMX job submitted");
+            }
 
             if (j + slots < count) {
                 const int next = j + slots;
