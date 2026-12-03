@@ -10012,6 +10012,10 @@ void rpc_server::phone_auto_prepare_loop() {
 }
 
 void rpc_server::phone_auto_compute_loop() {
+    const char * jit_prepare_env =
+        std::getenv("GGML_RPC_PHONE_QWEN3_JIT_GRAPH_PREP");
+    const bool jit_graph_prepare =
+        jit_prepare_env != nullptr && std::strcmp(jit_prepare_env, "1") == 0;
     for (;;) {
         std::shared_ptr<phone_auto_job> task;
         {
