@@ -108,6 +108,8 @@ def main():
             continue
         if phase == "LOCK_WAIT":
             label = f'{e["lane"]} {e["backend"]} lock wait'
+        elif phase == "LOCK_HOLD":
+            label = f'{e["lane"]} {e["backend"]} lock hold'
         else:
             label = f'{e["lane"]} {e["backend"]}'
         lanes[label].append(e)
