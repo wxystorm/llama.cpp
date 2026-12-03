@@ -81,10 +81,20 @@ static void worker_pool_main(void * context) {
 
     FARF(HIGH, "worker-pool: thread %u started", me->id);
 
-    unsigned int prev_seqn = 0;
+    unsigned int prev_seqn = atomic_load(&pool->seqn);
+    bool prev_async_mode = atomic_load(&pool->async_mode);
     unsigned int poll_cnt  = WORKER_POOL_POLL_COUNT;
     while (!atomic_load(&pool->killed)) {
-        if (atomic_load(&pool->async_mode)) {
+        const bool async_mode = atomic_load(&pool->async_mode);
+        if (async_mode != prev_async_mode) {
+            // Mode transitions are allowed only after both queues are drained.
+            // Reset the local generation so stale legacy jobs cannot be replayed.
+            prev_async_mode = async_mode;
+            prev_seqn = atomic_load(&pool->seqn);
+            poll_cnt = WORKER_POOL_POLL_COUNT;
+            continue;
+        }
+        if (async_mode) {
             // Use the same HVX idle/poll policy as the legacy worker loop.
             // The sequence is sampled before the FIFO check: if a submission
             // races with the empty check, futex_wait sees the changed value.
@@ -249,6 +259,42 @@ AEEResult worker_pool_init(worker_pool_context_t * context, uint32_t n_threads) 
 
 AEEResult worker_pool_init_async(worker_pool_context_t * context, uint32_t n_threads) {
     return worker_pool_init_internal(context, n_threads, WORKER_THREAD_STACK_SZ, 1);
+}
+
+// Switch an idle pool between legacy single-batch and multi-batch FIFO modes.
+// The caller must serialize mode changes with all submissions to this pool.
+AEEResult worker_pool_set_async_mode(worker_pool_context_t context, int enabled) {
+    worker_pool_t *me = (worker_pool_t *)context;
+    if (me == NULL) return AEE_EBADPARM;
+    enabled = enabled != 0;
+    if ((int)atomic_load(&me->async_mode) == enabled) return AEE_SUCCESS;
+    if (atomic_load(&me->n_pending) != 0 || atomic_load(&me->async_pending) != 0) {
+        return AEE_EBADSTATE;
+    }
+
+    while (atomic_flag_test_and_set_explicit(&me->async_lock, memory_order_acquire)) {
+        hex_pause();
+    }
+    const bool busy = me->async_head != me->async_tail ||
+                      atomic_load(&me->n_pending) != 0 ||
+                      atomic_load(&me->async_pending) != 0;
+    if (!busy) {
+        if (enabled) {
+            // Enable before publishing the generation change.
+            atomic_store(&me->async_mode, true);
+            atomic_fetch_add(&me->seqn, 1);
+        } else {
+            // Publish the generation change while workers still use FIFO mode,
+            // then switch to legacy mode. This prevents stale legacy dispatch.
+            atomic_fetch_add(&me->seqn, 1);
+            atomic_store(&me->async_mode, false);
+        }
+    }
+    atomic_flag_clear_explicit(&me->async_lock, memory_order_release);
+    if (busy) return AEE_EBADSTATE;
+
+    qurt_futex_wake(&me->seqn, me->n_threads);
+    return AEE_SUCCESS;
 }
 
 // clean up worker pool
