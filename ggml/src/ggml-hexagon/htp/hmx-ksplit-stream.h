@@ -13,6 +13,7 @@ typedef struct {
     hmx_matmul_job_t job;
     tiled_dequantize_state_t deq_state;
     int ki, col, cols;
+    int part_idx, job_index;
 } hmx_stream_slot_t;
 
 static void stream_trace_start(struct htp_context *ctx, int id, unsigned info) {
@@ -496,6 +497,279 @@ fail:
 }
 
 
+
+
+// D3.1 G mode: keep the proven D2/E producer (one outstanding dequant batch),
+// but submit independent accumulator batches to the multi-batch FIFO pool.
+// A column's K batches are serialized by the coordinator; different columns
+// can remain queued/running concurrently.
+
+typedef struct {
+    __fp16 *data;
+    ksplit_fp32_epilogue_t state;
+    worker_pool_batch_t batch;
+    int busy;
+    int in_hmx;
+    int job_index;
+    int ki;
+    int col_idx;
+} hmx_stream_add_slot_t;
+
+static void stream_multibatch_wait_add(hmx_stream_add_slot_t *slot, int *completed) {
+    if (!slot->busy) return;
+    worker_pool_batch_wait(&slot->batch);
+    slot->busy = 0;
+    ++(*completed);
+}
+
+static AEEResult stream_multibatch_submit_add(struct htp_context *ctx,
+                                               worker_pool_context_t accum_pool,
+                                               hmx_stream_add_slot_t *partial_ring,
+                                               int part_slots,
+                                               int *last_slot_by_col,
+                                               hmx_stream_slot_t *retired,
+                                               int nj, int nk, int m, int nc,
+                                               int region_n, int dst_stride,
+                                               uint32_t residual_stride,
+                                               float *accum, float *dst,
+                                               const float *residual,
+                                               int add_threads, int producer_threads,
+                                               int *add_submitted, int *add_completed) {
+    if (retired->part_idx < 0 || retired->part_idx >= part_slots) return AEE_EBADSTATE;
+    hmx_stream_add_slot_t *slot = &partial_ring[retired->part_idx];
+    if (!slot->in_hmx || slot->job_index != retired->job_index) return AEE_EBADSTATE;
+    slot->in_hmx = 0;
+
+    const int col_idx = retired->col / nc;
+    const int prev_idx = last_slot_by_col[col_idx];
+    if (prev_idx >= 0 && prev_idx != retired->part_idx) {
+        hmx_stream_add_slot_t *prev = &partial_ring[prev_idx];
+        if (prev->busy && prev->col_idx == col_idx && prev->ki < retired->ki) {
+            stream_multibatch_wait_add(prev, add_completed);
+        }
+    }
+    if (slot->busy) stream_multibatch_wait_add(slot, add_completed);
+
+    slot->state.partial = retired->part;
+    slot->state.accum = accum + (size_t)m * retired->col;
+    slot->state.dst = dst + retired->col;
+    slot->state.residual = residual ? residual + retired->col : NULL;
+    slot->state.ntiles = (m / 32) * (retired->cols / 32);
+    slot->state.nct = retired->cols / 32;
+    slot->state.dst_stride = dst_stride;
+    slot->state.residual_stride = residual_stride;
+    slot->state.first = retired->ki == 0;
+    slot->state.last = retired->ki == nk - 1;
+    slot->state.traces = &ctx->trace[producer_threads];
+    slot->ki = retired->ki;
+    slot->col_idx = col_idx;
+    slot->job_index = retired->job_index;
+
+    const int tasks = hex_smin(slot->state.ntiles, add_threads);
+    if (worker_pool_submit_func_async(accum_pool, ksplit_fp32_epilogue_worker,
+                                      &slot->state, tasks, &slot->batch) != AEE_SUCCESS) {
+        return AEE_EBADSTATE;
+    }
+    slot->busy = 1;
+    last_slot_by_col[col_idx] = retired->part_idx;
+    ++(*add_submitted);
+    return AEE_SUCCESS;
+}
+
+static int hmx_mm_stream_multibatch_run(struct htp_context *ctx, float *dst, const float *residual,
+                                        const float *activation, const uint8_t *weight,
+                                        int m, int k, int n, int act_stride, int dst_stride,
+                                        uint32_t residual_stride, int wtype, int kc, int nc,
+                                        int region_n, int at, int tile_size, unsigned cfg) {
+    const int slots = htp_mm_stream_slots(cfg);
+    const int dq = htp_mm_stream_deq(cfg);
+    const int add = htp_mm_stream_add(cfg);
+    const int add_depth = htp_mm_stream_add_depth(cfg);
+    const int producer_threads = hex_smax(at, dq);
+    const int part_slots = slots + add_depth;
+    const int nk = k / kc;
+    const int nj = hmx_ceil_div(region_n, nc);
+    const int count = nk * nj;
+    const int kt = kc / 32;
+    const size_t row_stride = (size_t)kt * tile_size / 32;
+    const struct fastdiv_values kt_div = init_fastdiv_values(kt);
+    const size_t a_bytes = hex_align_up((size_t)m * kc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t q_bytes = hex_align_up((size_t)(kc / 32) * (nc / 32) * tile_size, HTP_MM_HMX_TILE_SIZE);
+    const size_t w_bytes = hex_align_up((size_t)kc * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t o_bytes = hex_align_up((size_t)m * nc * sizeof(__fp16), HTP_MM_HMX_TILE_SIZE);
+    const size_t acc_bytes = htp_mm_ksplit_acc_bytes(HTP_MM_KSPLIT_STREAM_MULTIBATCH, m, region_n);
+    const size_t total = htp_mm_stream_fifo_vtcm_size(m, kc, nc, region_n, slots,
+                                                       add_depth, tile_size);
+    if (slots < 2 || slots > HTP_MM_STREAM_MAX_SLOTS || add_depth < 1 || add_depth > 7 ||
+        dq < 1 || add < 1 || producer_threads + add > (int)ctx->n_threads || nj > 160) {
+        return HTP_STATUS_KSPLIT_THREADS;
+    }
+    if (total > ctx->vtcm_size) return HTP_STATUS_KSPLIT_BUDGET;
+    if ((unsigned)(slots + 2) >= hmx_queue_capacity(ctx->hmx_queue)) return HTP_STATUS_KSPLIT_QUEUE;
+#if __HVX_ARCH__ >= 75
+    if ((unsigned)(slots + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
+#else
+    if ((unsigned)(slots * (nc / 32) + 1) >= dma_queue_capacity(ctx->dma[0])) return HTP_STATUS_KSPLIT_DMA_CAP;
+#endif
+
+    if (ctx->accum_pool != NULL && ctx->accum_pool_threads != (uint32_t)add) {
+        worker_pool_release(&ctx->accum_pool);
+        ctx->accum_pool_threads = 0;
+    }
+    if (ctx->accum_pool == NULL) {
+        if (worker_pool_init_async(&ctx->accum_pool, add) != AEE_SUCCESS) {
+            FARF(ERROR, "FFN-down G: unable to initialize multi-batch accumulator pool");
+            return HTP_STATUS_KSPLIT_THREADS;
+        }
+        ctx->accum_pool_threads = (uint32_t)add;
+    }
+    worker_pool_context_t accum_pool = ctx->accum_pool;
+    if (accum_pool == NULL) return HTP_STATUS_KSPLIT_THREADS;
+
+    struct htp_thread_trace *saved_dma_trace = ctx->dma[0]->trace;
+    ctx->dma[0]->trace = NULL;
+
+    float *accum = (float *)ctx->vtcm_base;
+    uint8_t *p = (uint8_t *)ctx->vtcm_base + acc_bytes;
+    __fp16 *scales = (__fp16 *)p;
+    p += HTP_MM_HMX_TILE_SIZE;
+
+    hmx_stream_slot_t ring[HTP_MM_STREAM_MAX_SLOTS];
+    hmx_stream_add_slot_t partial_ring[HTP_MM_STREAM_MAX_SLOTS + 7];
+    memset(ring, 0, sizeof(ring));
+    memset(partial_ring, 0, sizeof(partial_ring));
+    for (int i = 0; i < slots; ++i) {
+        ring[i].act = (__fp16 *)p; p += a_bytes;
+        ring[i].raw = p; p += q_bytes;
+        ring[i].deq = (__fp16 *)p; p += w_bytes;
+        ring[i].part = NULL;
+        ring[i].part_idx = -1;
+        ring[i].job_index = -1;
+    }
+    for (int i = 0; i < part_slots; ++i) {
+        partial_ring[i].data = (__fp16 *)p;
+        p += o_bytes;
+        partial_ring[i].batch.pending = 0;
+    }
+
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+    worker_callback_t dequant = wtype == HTP_TYPE_Q6_K
+        ? dequantize_tiled_worker_loop_q6_k : dequantize_tiled_worker_loop_q4_1;
+
+    int add_submitted = 0;
+    int add_completed = 0;
+    for (int region = 0; region < n; region += region_n) {
+        float *rdst = dst + region;
+        const float *rres = residual ? residual + region : NULL;
+        int last_slot_by_col[160];
+        for (int c = 0; c < nj; ++c) last_slot_by_col[c] = -1;
+        add_submitted = 0;
+        add_completed = 0;
+
+        for (int j = 0; j < hex_smin(slots, count); ++j) {
+            const int col = (j % nj) * nc;
+            const int cols = hex_smin(nc, region_n - col);
+            if (!ksplit_push_weight(ctx->dma[0], ring[j].raw, weight,
+                                    region + col, cols, (j / nj) * kc,
+                                    kc, k, tile_size)) goto fail;
+        }
+
+        for (int j = 0; j < count; ++j) {
+            hmx_stream_slot_t *slot = &ring[j % slots];
+            hmx_stream_slot_t *retired = NULL;
+
+            if (j >= slots) {
+                const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
+                retired = (hmx_stream_slot_t *)done.data;
+                if (done.func != stream_hmx_worker || retired == NULL) goto fail;
+            }
+
+            const int ki = j / nj;
+            const int col = (j % nj) * nc;
+            const int cols = hex_smin(nc, region_n - col);
+            __fp16 *act = ring[ki % slots].act;
+
+            if (j % nj == 0) {
+                transfer_activation_chunk_threaded(ctx, act, activation + ki * kc,
+                                                   m, kc, act_stride, at, kc, NULL, 0);
+            }
+
+            ksplit_pop_weight(ctx->dma[0], cols);
+            if (stream_dequant_submit(ctx, slot, slot->raw, slot->deq, cols, kc,
+                                      row_stride, wtype, kt, kt_div, dequant, dq) != AEE_SUCCESS) goto fail;
+
+            // Submit the retired partial immediately. Only a previous K batch
+            // for the same output column is awaited; other columns stay queued.
+            if (retired != NULL) {
+                if (stream_multibatch_submit_add(ctx, accum_pool, partial_ring,
+                        part_slots, last_slot_by_col, retired, nj, nk, m, nc,
+                        region_n, dst_stride, residual_stride, accum, rdst, rres,
+                        add, producer_threads, &add_submitted, &add_completed) != AEE_SUCCESS) goto fail;
+            }
+
+            // The producer remains D2/E: one dequant batch at a time.
+            worker_pool_wait(ctx->worker_pool);
+
+            const int part_idx = j % part_slots;
+            hmx_stream_add_slot_t *partial = &partial_ring[part_idx];
+            if (partial->busy) stream_multibatch_wait_add(partial, &add_completed);
+            if (partial->in_hmx) goto fail;
+            partial->in_hmx = 1;
+            partial->job_index = j;
+
+            slot->part = partial->data;
+            slot->part_idx = part_idx;
+            slot->job_index = j;
+            slot->ki = ki;
+            slot->col = col;
+            slot->cols = cols;
+            hmx_matmul_job_init(&slot->job, slot->part, act, slot->deq, scales,
+                                m / 32, cols / 32, kt);
+            if (!hmx_queue_push(ctx->hmx_queue,
+                                hmx_queue_make_desc(stream_hmx_worker, slot))) goto fail;
+
+            if (j + slots < count) {
+                const int next = j + slots;
+                const int next_col = (next % nj) * nc;
+                if (!ksplit_push_weight(ctx->dma[0], slot->raw, weight,
+                                        region + next_col,
+                                        hex_smin(nc, region_n - next_col),
+                                        (next / nj) * kc, kc, k, tile_size)) goto fail;
+            }
+        }
+
+        for (int j = hex_smax(0, count - slots); j < count; ++j) {
+            const struct hmx_queue_desc done = hmx_queue_pop(ctx->hmx_queue);
+            hmx_stream_slot_t *retired = (hmx_stream_slot_t *)done.data;
+            if (done.func != stream_hmx_worker || retired == NULL) goto fail;
+            if (stream_multibatch_submit_add(ctx, accum_pool, partial_ring,
+                    part_slots, last_slot_by_col, retired, nj, nk, m, nc,
+                    region_n, dst_stride, residual_stride, accum, rdst, rres,
+                    add, producer_threads, &add_submitted, &add_completed) != AEE_SUCCESS) goto fail;
+        }
+
+        for (int i = 0; i < part_slots; ++i) {
+            if (partial_ring[i].in_hmx) goto fail;
+            if (partial_ring[i].busy) stream_multibatch_wait_add(&partial_ring[i], &add_completed);
+        }
+        if (add_submitted != count || add_completed != count) goto fail;
+    }
+
+    ctx->dma[0]->trace = saved_dma_trace;
+    FARF(ERROR, "FFN-down G multi-batch accumulator complete jobs=%d", add_completed);
+    return 0;
+
+fail:
+    worker_pool_wait(ctx->worker_pool);
+    for (int i = 0; i < part_slots; ++i) {
+        if (partial_ring[i].busy) stream_multibatch_wait_add(&partial_ring[i], &add_completed);
+    }
+    while (!dma_queue_empty(ctx->dma[0])) dma_queue_pop(ctx->dma[0]);
+    while (!hmx_queue_empty(ctx->hmx_queue)) hmx_queue_pop(ctx->hmx_queue);
+    ctx->dma[0]->trace = saved_dma_trace;
+    FARF(ERROR, "FFN-down G multi-batch queue failure");
+    return HTP_STATUS_KSPLIT_QUEUE;
+}
 
 // D3-S: retain the proven E-mode worker pool and move queued work to the
 // coordinator. A queue entry is represented by its monotonically increasing
