@@ -2340,6 +2340,8 @@ typedef struct {
 
 static void ksplit_fp32_epilogue_worker(unsigned int n, unsigned int i, void *data) {
     ksplit_fp32_epilogue_t *s = data;
+    FARF(ERROR, "[G_ADD_WORKER_BEGIN] worker_task=%u/%u state=%p partial=%p accum=%p ntiles=%d nct=%d first=%d last=%d",
+         i, n, s, s->partial, s->accum, s->ntiles, s->nct, s->first, s->last);
     struct htp_thread_trace *tr = s->traces ? &s->traces[i] : NULL;
     const HVX_Vector one = hvx_vec_splat_f16(1.0);
     const int tiles_per_task = hmx_ceil_div(s->ntiles, n);
@@ -2378,6 +2380,7 @@ static void ksplit_fp32_epilogue_worker(unsigned int n, unsigned int i, void *da
         }
     }
     htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, i);
+    FARF(ERROR, "[G_ADD_WORKER_END] worker_task=%u/%u state=%p", i, n, s);
 }
 
 static void ksplit_fp32_epilogue(struct htp_context *ctx, const __fp16 *partial,
