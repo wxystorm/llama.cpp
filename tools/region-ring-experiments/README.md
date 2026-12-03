@@ -834,6 +834,56 @@ single final real inference are unchanged. Network curves are not refitted.
 Offline tests: test-region-ring-planner; from tools/region-ring-experiments
 run python -m unittest test_build_real_stage_profile.py.
 
+
+### Phone Graph Preparation / HTP Lock Timeline Trace
+
+The diagnostic-only timeline trace is enabled on the Phone with:
+
+    GGML_RPC_PHONE_GRAPH_PREP_TRACE=1
+
+The trace uses the Phone monotonic clock only. Never subtract timestamps from
+the PC clock or merge separate Phone runs. The legacy per-Chunk HTP path and
+the Region-prepared HTP path now emit the same PHONE_GRAPH_PREP_TRACE record
+format. No scheduler, lock, graph, scratch, or execution policy is changed by
+enabling the trace.
+
+Important events:
+
+- PREP / LEGACY_CONTEXT_CREATE, LEGACY_GRAPH_MIRROR,
+  LEGACY_TEMP_BUFFER_ALLOC, LEGACY_INPUT_COPY, LEGACY_OP_CHECK:
+  traditional per-Chunk HTP graph preparation stages.
+- PREP / CPU_BUILD_SIDE, KV_ALLOC_BIND, ARENA_ALLOC_MAP, ARENA_REUSE,
+  TENSOR_BIND, NODE_LOWER_REGISTER, GRAPH_PUBLISH:
+  Region-prepared graph stages.
+- PREP / GRAPH_PREP_NEED: a prepared Region/Layer begins requesting its HTP
+  Session for device-side preparation.
+- PREP / GRAPH_READY: the corresponding graph is ready for execution.
+- COMPUTE / GRAPH_NEED: the compute worker has a Chunk whose graph is needed.
+- COMPUTE / SESSION_LOCK_ACQUIRED and LOCK_WAIT / LOCK_HOLD:
+  per-Session lock acquisition and ownership intervals.
+- COMPUTE / NPU_COMPUTE_SYNC: synchronized HTP execution interval.
+
+GRAPH_READY has path-specific semantics: for the traditional path it means
+the HTP mirror, allocations, input copies and op checks are complete; for the
+Region-prepared path it means the fixed graph has been compiled and published.
+Compare each path's readiness against its own GRAPH_NEED event. A graph that
+was prepared early may have a long ready-to-need lead time; this is not stall.
+
+Generate a timeline PNG and event CSV on a machine with Python and matplotlib:
+
+    python tools/region-ring-experiments/plot_graph_prep_timeline.py phone.log --out out/graph-prep
+
+Optional: select one RUN id with --run RUN_ID. Add --include-lock-hold to draw
+lock ownership intervals; by default the chart emphasizes waits and work spans.
+The script writes graph-prep_events.csv and graph-prep_timeline.png.
+
+For the A/B experiment, keep the same model, prompt, placement, chunk shape,
+build, and Phone configuration. Use the legacy HTP path for the traditional
+baseline and the Region-prepared HTP path for the candidate. Run a separate
+lock-granularity control with GGML_RPC_PHONE_NPU_SESSION_LOCKS=0. Do not change
+more than one factor in a comparison.
+
+
 ## Experimental serial Phone GPU / Hexagon NPU Layer assignment
 
 The opt-in serial Phone HTP path lives on
