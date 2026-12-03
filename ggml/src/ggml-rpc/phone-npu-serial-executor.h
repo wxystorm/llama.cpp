@@ -65,6 +65,14 @@ inline void graph_prep_trace_span(const char * lane, const char * phase,
         lane, phase, backend, run, region, layer, chunk, begin, end, bytes);
 }
 
+inline void graph_prep_trace_mark(const char * lane, const char * phase,
+        const char * backend, uint64_t run, uint32_t region,
+        int64_t layer, int64_t chunk, int64_t timestamp,
+        size_t bytes = 0) {
+    graph_prep_trace_span(lane, phase, backend, run, region, layer, chunk,
+        timestamp, timestamp, bytes);
+}
+
 // Declare BEFORE the unique_lock collection so the last hold is timestamped
 // just after the original guards are destroyed. CPU-build unlock/relock
 // boundaries are recorded separately. Emit after releasing the guards.
@@ -539,14 +547,22 @@ public:
             graph_prep_lock_trace * lock_trace = nullptr) {
         stats = {};
         const bool trace = graph_prep_trace_enabled();
+        const uint32_t trace_region =
+            lock_trace ? lock_trace->region : plan.region;
+        const char * trace_backend = ggml_backend_name(backend_);
+        const int64_t prepare_begin_us = trace ? ggml_time_us() : 0;
         const auto trace_stage = [&](const char * phase, int64_t begin,
                 int64_t chunk, size_t bytes = 0) {
             if (trace) {
-                graph_prep_trace_span("PREP", phase, ggml_backend_name(backend_),
-                    plan.run_id, lock_trace ? lock_trace->region : plan.region,
+                graph_prep_trace_span("PREP", phase, trace_backend,
+                    plan.run_id, trace_region,
                     plan.layer, chunk, begin, ggml_time_us(), bytes);
             }
         };
+        if (trace) {
+            graph_prep_trace_mark("PREP", "REGION_PREP_BEGIN", trace_backend,
+                plan.run_id, trace_region, plan.layer, -1, prepare_begin_us);
+        }
         const char * why = "NONE";
         if (!ggml_phone_owned::validate(plan, why)) {
             reason = why;
@@ -572,6 +588,16 @@ public:
                 }
             }
             stats.chunks = ggml_phone_owned::chunk_count(plan);
+            if (trace) {
+                const int64_t ready_us = ggml_time_us();
+                for (uint32_t chunk = 0;
+                        chunk < ggml_phone_owned::chunk_count(plan); ++chunk) {
+                    graph_prep_trace_mark("PREP", "GRAPH_READY", trace_backend,
+                        plan.run_id, trace_region, plan.layer, chunk, ready_us);
+                }
+                graph_prep_trace_mark("PREP", "REGION_PREP_REUSE", trace_backend,
+                    plan.run_id, trace_region, plan.layer, -1, ready_us);
+            }
             return true;
         }
 
@@ -952,6 +978,12 @@ public:
             }
             ++stats.chunks;
             stats.graph_nodes += ggml_graph_n_nodes(item->built.graph);
+            if (trace) {
+                graph_prep_trace_mark("PREP", "CHUNK_GRAPH_COMPILED",
+                    trace_backend, plan.run_id, trace_region,
+                    plan.layer, chunk, ggml_time_us(),
+                    graph_required_bytes);
+            }
             pending.push_back(std::move(item));
         }
         if (stats.chunks != ggml_phone_owned::chunk_count(plan)) {
@@ -995,8 +1027,20 @@ public:
             owned_graphs_.emplace(
                 std::make_tuple(plan.run_id, plan.region, chunk),
                 std::move(pending[chunk]));
+            if (trace) {
+                graph_prep_trace_mark("PREP", "GRAPH_READY", trace_backend,
+                    plan.run_id, trace_region, plan.layer, chunk,
+                    ggml_time_us());
+            }
         }
         trace_stage("GRAPH_PUBLISH", publish_begin, -1);
+        if (trace) {
+            graph_prep_trace_span("PREP", "REGION_PREP_TOTAL", trace_backend,
+                plan.run_id, trace_region, plan.layer, -1,
+                prepare_begin_us, ggml_time_us());
+            graph_prep_trace_mark("PREP", "REGION_PREP_READY", trace_backend,
+                plan.run_id, trace_region, plan.layer, -1, ggml_time_us());
+        }
         reason.clear();
         return true;
     }
@@ -2414,7 +2458,9 @@ public:
     bool run(ggml_cgraph * source, ggml_tensor * output,
              std::string & reason, double & stage_ms,
              double & compute_ms, double & output_ms,
-             stage_profile_stats * stage_profile = nullptr) {
+             stage_profile_stats * stage_profile = nullptr,
+             uint64_t trace_run = 0, uint32_t trace_region = 0,
+             int64_t trace_layer = -1, int64_t trace_chunk = -1) {
         reason.clear();
         stage_ms = compute_ms = output_ms = 0;
         if (stage_profile != nullptr) { *stage_profile = {}; }
@@ -2426,7 +2472,14 @@ public:
             reason = "EMPTY_GRAPH";
             return false;
         }
+        const bool trace = graph_prep_trace_enabled();
+        const char * trace_backend = ggml_backend_name(backend_);
         const int64_t start_us = ggml_time_us();
+        if (trace) {
+            graph_prep_trace_mark("PREP", "LEGACY_PREP_BEGIN",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, start_us);
+        }
         const size_t graph_size = source->size;
         const size_t n_tensors = source->visited_hash_set.size + 64;
         const size_t mem_bytes =
@@ -2438,12 +2491,18 @@ public:
             reason = "HTP_GRAPH_CONTEXT_ALLOC";
             return false;
         }
+        const int64_t context_end_us = ggml_time_us();
         if (stage_profile != nullptr) {
             stage_profile->context_create_ms =
-                (ggml_time_us() - start_us) / 1000.0;
+                (context_end_us - start_us) / 1000.0;
+        }
+        if (trace) {
+            graph_prep_trace_span("PREP", "LEGACY_CONTEXT_CREATE",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, start_us, context_end_us, mem_bytes);
         }
         const int64_t mirror_begin_us =
-            stage_profile != nullptr ? ggml_time_us() : 0;
+            (stage_profile != nullptr || trace) ? context_end_us : 0;
         std::unordered_map<const ggml_tensor *, ggml_tensor *> mapped;
         std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> inputs;
         bool valid = true;
@@ -2545,16 +2604,22 @@ public:
             }
             return false;
         }
+        const int64_t mirror_end_us = ggml_time_us();
         if (stage_profile != nullptr) {
             const double mirror_wall_ms =
-                (ggml_time_us() - mirror_begin_us) / 1000.0;
+                (mirror_end_us - mirror_begin_us) / 1000.0;
             stage_profile->graph_mirror_ms = std::max(
                 0.0, mirror_wall_ms - stage_profile->persistent_bind_ms);
             stage_profile->graph_nodes = static_cast<size_t>(graph->n_nodes);
             stage_profile->input_tensors = inputs.size();
         }
+        if (trace) {
+            graph_prep_trace_span("PREP", "LEGACY_GRAPH_MIRROR",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, mirror_begin_us, mirror_end_us);
+        }
         const int64_t alloc_begin_us =
-            stage_profile != nullptr ? ggml_time_us() : 0;
+            (stage_profile != nullptr || trace) ? mirror_end_us : 0;
         ggml_backend_buffer_ptr temporary {
             ggml_backend_alloc_ctx_tensors(ctx.get(), backend_)
         };
@@ -2562,12 +2627,18 @@ public:
             reason = "HTP_STAGE_BUFFER_ALLOC";
             return false;
         }
+        const int64_t alloc_end_us = ggml_time_us();
         if (stage_profile != nullptr) {
             stage_profile->temporary_alloc_ms =
-                (ggml_time_us() - alloc_begin_us) / 1000.0;
+                (alloc_end_us - alloc_begin_us) / 1000.0;
+        }
+        if (trace) {
+            graph_prep_trace_span("PREP", "LEGACY_TEMP_BUFFER_ALLOC",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, alloc_begin_us, alloc_end_us);
         }
         const int64_t input_begin_us =
-            stage_profile != nullptr ? ggml_time_us() : 0;
+            (stage_profile != nullptr || trace) ? alloc_end_us : 0;
         for (const auto & item : inputs) {
             if (item.first->data == nullptr || item.second->buffer == nullptr ||
                     !ggml_is_contiguous(item.first)) {
@@ -2576,12 +2647,18 @@ public:
             }
             ggml_backend_tensor_copy(item.first, item.second);
         }
+        const int64_t input_end_us = ggml_time_us();
         if (stage_profile != nullptr) {
             stage_profile->input_copy_ms =
-                (ggml_time_us() - input_begin_us) / 1000.0;
+                (input_end_us - input_begin_us) / 1000.0;
+        }
+        if (trace) {
+            graph_prep_trace_span("PREP", "LEGACY_INPUT_COPY",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, input_begin_us, input_end_us);
         }
         const int64_t check_begin_us =
-            stage_profile != nullptr ? ggml_time_us() : 0;
+            (stage_profile != nullptr || trace) ? input_end_us : 0;
         for (int i = 0; i < graph->n_nodes; ++i) {
             const ggml_tensor * op = graph->nodes[i];
             if (!ggml_backend_supports_op(backend_, op)) {
@@ -2604,6 +2681,20 @@ public:
                 stage_profile->op_check_ms;
             stage_profile->other_ms = std::max(0.0, stage_ms - accounted_ms);
         }
+        if (trace) {
+            graph_prep_trace_span("PREP", "LEGACY_OP_CHECK",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, check_begin_us, compute_begin_us);
+            graph_prep_trace_span("PREP", "LEGACY_PREP_TOTAL",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, start_us, compute_begin_us);
+            graph_prep_trace_mark("PREP", "GRAPH_READY", trace_backend,
+                trace_run, trace_region, trace_layer, trace_chunk,
+                compute_begin_us);
+            graph_prep_trace_mark("COMPUTE", "NPU_COMPUTE_BEGIN",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, compute_begin_us);
+        }
         if (ggml_backend_graph_compute(backend_, graph) !=
                 GGML_STATUS_SUCCESS) {
             reason = "HTP_GRAPH_COMPUTE_FAILED";
@@ -2612,6 +2703,11 @@ public:
         ggml_backend_synchronize(backend_);
         const int64_t compute_end_us = ggml_time_us();
         compute_ms = (compute_end_us - compute_begin_us) / 1000.0;
+        if (trace) {
+            graph_prep_trace_span("COMPUTE", "NPU_COMPUTE_SYNC",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, compute_begin_us, compute_end_us);
+        }
         // ggml_set_rows(ctx, base_cache, updates, indices) creates a VIEW
         // of the base cache; legacy op source order is updates=src[0],
         // indices=src[1], base_cache=src[2]. The mirrored SET_ROWS must
@@ -2636,8 +2732,18 @@ public:
             reason = "HTP_OUTPUT_LAYOUT_MISMATCH";
             return false;
         }
+        const int64_t output_copy_begin_us = trace ? ggml_time_us() : 0;
         ggml_backend_tensor_copy(out->second, output);
-        output_ms = (ggml_time_us() - compute_end_us) / 1000.0;
+        const int64_t output_copy_end_us = ggml_time_us();
+        output_ms = (output_copy_end_us - compute_end_us) / 1000.0;
+        if (trace) {
+            graph_prep_trace_span("COMPUTE", "OUTPUT_COPY",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, output_copy_begin_us, output_copy_end_us);
+            graph_prep_trace_span("TOTAL", "LEGACY_CHUNK_TOTAL",
+                trace_backend, trace_run, trace_region, trace_layer,
+                trace_chunk, start_us, output_copy_end_us);
+        }
         return true;
     }
 
