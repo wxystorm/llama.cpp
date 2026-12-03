@@ -99,9 +99,17 @@ static void worker_pool_main(void * context) {
             const unsigned int seqn = atomic_load(&pool->seqn);
             worker_pool_async_job_t job;
             if (worker_pool_async_pop(pool, &job)) {
+                FARF(ERROR, "[WP_ASYNC_JOB_BEGIN] worker=%u batch=%p task=%u/%u token_pending=%u pool_pending=%u",
+                     me->id, job.batch, job.i, job.n,
+                     __atomic_load_n(&job.batch->pending, __ATOMIC_ACQUIRE),
+                     atomic_load(&pool->async_pending));
                 job.func(job.n, job.i, job.data);
-                __atomic_sub_fetch(&job.batch->pending, 1u, __ATOMIC_RELEASE);
-                atomic_fetch_sub(&pool->async_pending, 1u);
+                const uint32_t token_left =
+                    __atomic_sub_fetch(&job.batch->pending, 1u, __ATOMIC_RELEASE);
+                const uint32_t pool_left =
+                    atomic_fetch_sub(&pool->async_pending, 1u) - 1u;
+                FARF(ERROR, "[WP_ASYNC_JOB_END] worker=%u batch=%p task=%u/%u token_pending=%u pool_pending=%u",
+                     me->id, job.batch, job.i, job.n, token_left, pool_left);
                 poll_cnt = WORKER_POOL_POLL_COUNT;
                 continue;
             }
