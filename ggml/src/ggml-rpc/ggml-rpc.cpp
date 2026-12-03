@@ -8507,6 +8507,13 @@ bool rpc_server::phone_owned_plan_register(
         ggml_phone_npu_serial::graph_prep_lock_trace prep_trace(
             "PREP", plan.run_id, plan.region, child.layer, -1);
         const int64_t htp_lock_start_us = ggml_time_us();
+        if (ggml_phone_npu_serial::graph_prep_trace_enabled()) {
+            ggml_phone_npu_serial::graph_prep_trace_mark(
+                "PREP", "GRAPH_PREP_NEED",
+                phone_npu_names[session_index].c_str(),
+                plan.run_id, plan.region, child.layer, -1,
+                htp_lock_start_us);
+        }
         auto htp_guards = phone_npu_lock_sessions({session_index}, &prep_trace);
         auto & htp_guard = htp_guards.front();
         const double htp_lock_wait_ms =
@@ -10039,17 +10046,44 @@ void rpc_server::phone_auto_compute_loop() {
         // chain may touch multiple Session backends, so lock every Session
         // it will use, in ascending order, before any device operation.
         uint32_t compute_layers = 1;
+        uint32_t compute_first_layer =
+            phone_npu_region_layer.count(req.key.region) ?
+                static_cast<uint32_t>(
+                    phone_npu_region_layer.at(req.key.region)) : 0;
         if (npu_task && task->graphless_owned) {
             std::lock_guard<std::recursive_mutex> snapshot(
                 graph_compute_mutex);
             if (const auto * plan = phone_owned_plans.find(
                     req.key.run_id, req.key.region)) {
                 compute_layers = ggml_phone_owned::layer_count(*plan);
+                compute_first_layer = plan->layer;
             }
         }
         const auto compute_sessions = npu_task ?
             phone_npu_sessions_for_region(req.key.region, compute_layers) :
             std::vector<size_t> {};
+        if (npu_task && ggml_phone_npu_serial::graph_prep_trace_enabled()) {
+            const int64_t need_us = task->compute_begin_us;
+            if (!phone_npu_split_session_locks()) {
+                ggml_phone_npu_serial::graph_prep_trace_mark(
+                    "COMPUTE", "GRAPH_NEED", "GLOBAL",
+                    req.key.run_id, req.key.region, -1, req.key.chunk,
+                    need_us, static_cast<size_t>(req.input_bytes));
+            } else {
+                for (uint32_t offset = 0; offset < compute_layers; ++offset) {
+                    const size_t session_index =
+                        phone_npu_session_for_region_layer(
+                            req.key.region, offset);
+                    if (session_index >= phone_npu_names.size()) { continue; }
+                    ggml_phone_npu_serial::graph_prep_trace_mark(
+                        "COMPUTE", "GRAPH_NEED",
+                        phone_npu_names[session_index].c_str(),
+                        req.key.run_id, req.key.region,
+                        compute_first_layer + offset, req.key.chunk,
+                        need_us, static_cast<size_t>(req.input_bytes));
+                }
+            }
+        }
         const int64_t htp_lock_begin_us = ggml_time_us();
         if (npu_task) {
             if (phone_npu_split_session_locks()) {
@@ -10067,6 +10101,28 @@ void rpc_server::phone_auto_compute_loop() {
         auto htp_guards = npu_task ?
             phone_npu_lock_sessions(compute_sessions, &compute_trace) :
             std::vector<std::unique_lock<std::mutex>> {};
+        if (npu_task && ggml_phone_npu_serial::graph_prep_trace_enabled()) {
+            const int64_t acquired_us = ggml_time_us();
+            if (!phone_npu_split_session_locks()) {
+                ggml_phone_npu_serial::graph_prep_trace_mark(
+                    "COMPUTE", "SESSION_LOCK_ACQUIRED", "GLOBAL",
+                    req.key.run_id, req.key.region, -1, req.key.chunk,
+                    acquired_us, static_cast<size_t>(req.input_bytes));
+            } else {
+                for (uint32_t offset = 0; offset < compute_layers; ++offset) {
+                    const size_t session_index =
+                        phone_npu_session_for_region_layer(
+                            req.key.region, offset);
+                    if (session_index >= phone_npu_names.size()) { continue; }
+                    ggml_phone_npu_serial::graph_prep_trace_mark(
+                        "COMPUTE", "SESSION_LOCK_ACQUIRED",
+                        phone_npu_names[session_index].c_str(),
+                        req.key.run_id, req.key.region,
+                        compute_first_layer + offset, req.key.chunk,
+                        acquired_us, static_cast<size_t>(req.input_bytes));
+                }
+            }
+        }
         if (npu_task) {
             if (phone_npu_split_session_locks()) {
                 for (const size_t index : compute_sessions) {
@@ -10342,10 +10398,15 @@ void rpc_server::phone_auto_compute_loop() {
                             local_ab ? &pre_compute_activation : nullptr,
                             local_ab ? &pre_compute_capture_ms : nullptr);
                     } else {
+                        const int64_t trace_layer =
+                            phone_npu_region_layer.count(req.key.region) ?
+                                phone_npu_region_layer.at(req.key.region) : -1;
                         ok = phone_npu_executor->run(
                             it->second.graph, output, why,
                             stage_ms, htp_ms, return_ms,
-                            stage_profile_enabled ? &stage_profile : nullptr);
+                            stage_profile_enabled ? &stage_profile : nullptr,
+                            req.key.run_id, req.key.region,
+                            trace_layer, req.key.chunk);
                     }
                     if (phone_chunk_timeline_enabled) {
                         task->npu_exec_end_us = ggml_time_us();
