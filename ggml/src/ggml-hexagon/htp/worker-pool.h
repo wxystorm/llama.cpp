@@ -48,9 +48,8 @@ typedef struct {
 WORKERPOOL_API AEEResult worker_pool_init(worker_pool_context_t * context, uint32_t n_threads);
 
 // Initialize a pool dedicated to multi-batch asynchronous submissions.
-// Legacy synchronous and single-batch APIs are intentionally disabled on it.
+// Legacy synchronous APIs remain available as submit-and-wait wrappers.
 WORKERPOOL_API AEEResult worker_pool_init_async(worker_pool_context_t * context, uint32_t n_threads);
-WORKERPOOL_API AEEResult worker_pool_set_async_mode(worker_pool_context_t context, int enabled);
 
 // Initialize worker pool with custom stack size
 WORKERPOOL_API AEEResult worker_pool_init_with_stack_size(worker_pool_context_t * context,
