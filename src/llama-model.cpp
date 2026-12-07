@@ -6,6 +6,7 @@
 #include "llama-hybrid.h"
 #include "llama-hybrid-arch.h"
 #include "llama-region-ring.h"
+#include "llama-region-disk-cache.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
@@ -1437,6 +1438,7 @@ struct llama_model::impl {
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
     buft_list_t cpu_buft_list;
+    buft_list_t disk_stream_cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list; // 候选 buffer types for each GPU device
 
     struct layer_dev {
@@ -2182,6 +2184,104 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
+    // Runtime-only: leave Planner/search untouched. Fixed SKIP_PROFILE
+    // layouts already bypass the estimated whole-model RAM feasibility test.
+    // Auto-enable only when the PC's canonical weights exceed its RAM budget.
+    std::vector<llama_region_disk_layer> disk_layers;
+    size_t disk_cache_budget = 0;
+    const char * disk_mode = std::getenv("LLAMA_REGION_RING_PC_DISK_STREAM");
+    const bool disk_force = disk_mode && std::strcmp(disk_mode, "1") == 0;
+    const bool disk_disabled = disk_mode && std::strcmp(disk_mode, "0") == 0;
+    if (disk_mode && !disk_force && !disk_disabled && std::strcmp(disk_mode, "auto") != 0) {
+        throw std::runtime_error("LLAMA_REGION_RING_PC_DISK_STREAM must be auto, 0, or 1");
+    }
+    const bool disk_eligible = !ml.no_alloc && !ml.files.empty() &&
+        hybrid_ring_gpu_weight_streaming &&
+        (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_LLAMA) &&
+        !hybrid_layer_modes.empty() &&
+        std::all_of(hybrid_layer_modes.begin(), hybrid_layer_modes.end(),
+            [](llama_hybrid_layer_mode mode) {
+                return mode == llama_hybrid_layer_mode::PC_ONLY ||
+                       mode == llama_hybrid_layer_mode::PHONE_ONLY;
+            });
+    if (!ml.no_alloc && disk_force && !disk_eligible) {
+        throw std::runtime_error("disk streaming requires dense full-region GPU weight streaming with GGUF files");
+    }
+    if (disk_eligible && !disk_disabled) {
+        std::map<int, llama_region_disk_layer> by_layer;
+        size_t resident_bytes = 0;
+        size_t gpu_bytes = 0;
+        const char * htp = std::getenv("LLAMA_REGION_RING_PHONE_HTP_ONLY");
+        const bool htp_only = htp && std::strcmp(htp, "1") == 0;
+        for (const auto & kv : ml.weights_map) {
+            const auto & w = kv.second;
+            const size_t bytes = ggml_nbytes(w.tensor);
+            const int layer = llama_region_disk_layer_id(kv.first.c_str());
+            const bool has_layer = layer >= 0 &&
+                size_t(layer) < hybrid_layer_modes.size() &&
+                size_t(layer) < pc_layer_backends.size();
+            if (has_layer && hybrid_layer_modes[layer] == llama_hybrid_layer_mode::PC_ONLY &&
+                    pc_layer_backends[layer] == llama_pc_layer_backend::CUDA) {
+                auto & l = by_layer[layer];
+                l.layer = layer;
+                const size_t offset = (l.bytes + 63) / 64 * 64;
+                l.tensors.push_back({kv.first, w.idx, w.offs, bytes, offset});
+                l.bytes = offset + bytes;
+                gpu_bytes += bytes;
+            } else if (!(has_layer && htp_only &&
+                         hybrid_layer_modes[layer] == llama_hybrid_layer_mode::PHONE_ONLY)) {
+                // CPU layers and global weights are reserved, not streamed.
+                resident_bytes += bytes;
+            }
+        }
+        constexpr size_t mib = 1024 * 1024;
+        constexpr size_t runtime_reserve = 2048 * mib;
+        const size_t available = llama_region_disk_available_ram();
+        size_t budget = available > runtime_reserve ? available - runtime_reserve : 0;
+        const char * budget_env = std::getenv("LLAMA_REGION_RING_PC_RAM_BUDGET_MIB");
+        if (budget_env && *budget_env) {
+            char * end = nullptr;
+            const unsigned long long val = std::strtoull(budget_env, &end, 10);
+            if (*budget_env < '0' || *budget_env > '9' || *end || !val || val > SIZE_MAX / mib) {
+                throw std::runtime_error("invalid LLAMA_REGION_RING_PC_RAM_BUDGET_MIB");
+            }
+            const size_t cap = size_t(val) * mib;
+            budget = available ? std::min(budget, cap) : cap;
+        } else if (!available) {
+            throw std::runtime_error("available RAM unknown; set LLAMA_REGION_RING_PC_RAM_BUDGET_MIB or disable disk streaming");
+        }
+        const bool enable = disk_force || gpu_bytes + resident_bytes > budget;
+        LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=CONFIG mode=%s enabled=%d gpu_mib=%.3f resident_mib=%.3f available_mib=%.3f budget_mib=%.3f\n",
+            disk_force ? "FORCE" : "AUTO", enable ? 1 : 0, gpu_bytes / 1048576.0,
+            resident_bytes / 1048576.0, available / 1048576.0, budget / 1048576.0);
+        if (enable) {
+            if (by_layer.empty() || budget <= resident_bytes) {
+                throw std::runtime_error("RAM budget cannot hold reserved CPU/global weights and a GPU layer cache");
+            }
+            if (!llama_mmap::SUPPORTED || ml.use_direct_io || use_mlock || ml.check_tensors) {
+                throw std::runtime_error("disk layer cache requires mmap support, buffered file I/O, no mlock, no check-tensors");
+            }
+            disk_cache_budget = budget - resident_bytes;
+            size_t max_layer = 0;
+            for (auto & kv : by_layer) {
+                auto & l = kv.second;
+                // Read in file order while retaining each tensor's slot offset.
+                std::sort(l.tensors.begin(), l.tensors.end(),
+                    [](const llama_region_disk_tensor & a, const llama_region_disk_tensor & b) {
+                        return a.file_index != b.file_index ? a.file_index < b.file_index : a.file_offset < b.file_offset;
+                    });
+                max_layer = std::max(max_layer, l.bytes);
+                disk_layers.push_back(std::move(l));
+            }
+            if (!max_layer || disk_cache_budget < max_layer) {
+                throw std::runtime_error("RAM budget is smaller than the largest streamed GPU layer");
+            }
+            // Preserve stable canonical GGUF pointers without allocating all
+            // CPU weights. Even a legacy --no-mmap run switches only in this mode.
+            ml.use_mmap = true;
+        }
+    }
+
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
 
@@ -2309,6 +2409,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
     }
 
+    if (!disk_layers.empty()) {
+        pimpl->disk_stream_cpu_buft_list = {{cpu_dev, ggml_backend_dev_buffer_type(cpu_dev)}};
+    }
+
     ggml_backend_dev_t meta_dev = nullptr;
     for (const llama_device & device : devices) {
         if (device.is_meta) {
@@ -2381,7 +2485,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 il);
             return {
                 cpu_dev,
-                &pimpl->cpu_buft_list
+                disk_layers.empty() ? &pimpl->cpu_buft_list : &pimpl->disk_stream_cpu_buft_list
             };
         }
 
@@ -2421,7 +2525,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     "[PHONE_HTP_ONLY] event=WEIGHT_PLACEMENT layer=%d"
                     " pc=CPU_MMAP_METADATA rpc_upload=SKIPPED"
                     " phone=LOCAL_GGUF status=READY\n", il);
-                return {cpu_dev, &pimpl->cpu_buft_list};
+                return {cpu_dev, disk_layers.empty() ? &pimpl->cpu_buft_list : &pimpl->disk_stream_cpu_buft_list};
             }
             if (meta_dev == nullptr) {
                 throw std::runtime_error(format(
@@ -2686,7 +2790,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // Do not MAP_POPULATE / prefetch the entire GGUF in disk-cache mode.
+    ml.init_mappings(disk_layers.empty(), use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2827,7 +2932,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // created, and the OS may still evict pages under memory pressure.
     const char * ram_preload_env =
         std::getenv("LLAMA_REGION_RING_PC_GPU_RAM_PRELOAD");
-    if (ram_preload_env && std::strcmp(ram_preload_env, "1") == 0) {
+    if (disk_layers.empty() && ram_preload_env && std::strcmp(ram_preload_env, "1") == 0) {
         if (!ml.use_mmap || !hybrid_ring_gpu_weight_streaming ||
                 pc_layer_backends.empty() || hybrid_layer_modes.empty() ||
                 (arch != LLM_ARCH_QWEN3 && arch != LLM_ARCH_LLAMA)) {
@@ -2951,6 +3056,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 "Automatic HTP-only Plan early weight/Region configuration "
                 "failed: refusing unconfigured Phone execution");
         }
+    }
+
+    if (!disk_layers.empty()) {
+        // Require unchanged mmap-backed canonical weights. Buffer overrides
+        // that materialize/repack streamed GPU layers would violate the budget.
+        for (const auto & l : disk_layers) {
+            for (const auto & t : l.tensors) {
+                const auto * canonical = get_tensor(t.name.c_str());
+                // GGUF may include unused tensors; they are not uploaded.
+                if (!canonical) {
+                    continue;
+                }
+                if (!canonical->buffer || !ggml_backend_buffer_is_host(canonical->buffer) ||
+                    canonical->data != (const unsigned char *) ml.mappings.at(t.file_index)->addr() + t.file_offset ||
+                    ggml_nbytes(canonical) != t.bytes) {
+                    throw std::runtime_error("disk streaming requires canonical mmap tensor: " + t.name);
+                }
+            }
+        }
+        // All loader/early Phone tasks are finished here. The model-owned
+        // producer takes the open GGUF handles; mappings remain model-owned.
+        hybrid_ring_disk_cache = std::make_shared<llama_region_disk_cache>(
+            std::move(ml.files), std::move(disk_layers), disk_cache_budget);
     }
 
     if (use_mmap_buffer) {

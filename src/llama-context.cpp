@@ -7,6 +7,7 @@
 #include "llama-hybrid.h"
 #include "llama-hybrid-arch.h"
 #include "llama-region-ring.h"
+#include "llama-region-disk-cache.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -6793,24 +6794,33 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                 }
                 ggml_backend_sched_t staging_owner =
                     region_ring_worker_resources[1].sched.get();
-                for (int split = 0; split < n_splits; ++split) {
-                    refill_status =
-                        ggml_backend_sched_prepare_split_weights_staged_async(
-                            bank.sched.get(), split,
-                            region_ring_cuda_transfer_backend.get(),
-                            staging_owner);
-                    upload_bytes +=
-                        ggml_backend_sched_get_last_weight_upload_bytes(
-                            bank.sched.get());
-                    stage_cpu_copy_us +=
-                        ggml_backend_sched_get_last_weight_stage_cpu_copy_us(
-                            staging_owner);
-                    stage_chunks +=
-                        ggml_backend_sched_get_last_weight_stage_chunks(
-                            staging_owner);
+                if (model.hybrid_ring_disk_cache) {
+                    refill_status = model.hybrid_ring_disk_cache->upload(
+                        bank.sched.get(), region_ring_cuda_transfer_backend.get());
+                    upload_bytes = ggml_backend_sched_get_last_weight_upload_bytes(bank.sched.get());
                     if (refill_status != GGML_STATUS_SUCCESS) {
-                        return fail_refill(
-                            "WEIGHT_COPY", refill_status);
+                        return fail_refill("DISK_WEIGHT_COPY", refill_status);
+                    }
+                } else {
+                    for (int split = 0; split < n_splits; ++split) {
+                        refill_status =
+                            ggml_backend_sched_prepare_split_weights_staged_async(
+                                bank.sched.get(), split,
+                                region_ring_cuda_transfer_backend.get(),
+                                staging_owner);
+                        upload_bytes +=
+                            ggml_backend_sched_get_last_weight_upload_bytes(
+                                bank.sched.get());
+                        stage_cpu_copy_us +=
+                            ggml_backend_sched_get_last_weight_stage_cpu_copy_us(
+                                staging_owner);
+                        stage_chunks +=
+                            ggml_backend_sched_get_last_weight_stage_chunks(
+                                staging_owner);
+                        if (refill_status != GGML_STATUS_SUCCESS) {
+                            return fail_refill(
+                                "WEIGHT_COPY", refill_status);
+                        }
                     }
                 }
                 ggml_backend_synchronize(
@@ -15020,17 +15030,23 @@ bool llama_context::region_ring_load_initial_gpu_banks() {
             const int64_t h2d_begin_us = ggml_time_us();
             ggml_backend_sched_t staging_owner =
                 region_ring_worker_resources[1].sched.get();
-            for (int split = 0; split < n_splits; ++split) {
-                status =
-                    ggml_backend_sched_prepare_split_weights_staged_async(
-                        bank.sched.get(), split,
-                        region_ring_cuda_transfer_backend.get(),
-                        staging_owner);
-                upload_bytes +=
-                    ggml_backend_sched_get_last_weight_upload_bytes(
-                        bank.sched.get());
-                if (status != GGML_STATUS_SUCCESS) {
-                    break;
+            if (model.hybrid_ring_disk_cache) {
+                status = model.hybrid_ring_disk_cache->upload(
+                    bank.sched.get(), region_ring_cuda_transfer_backend.get());
+                upload_bytes = ggml_backend_sched_get_last_weight_upload_bytes(bank.sched.get());
+            } else {
+                for (int split = 0; split < n_splits; ++split) {
+                    status =
+                        ggml_backend_sched_prepare_split_weights_staged_async(
+                            bank.sched.get(), split,
+                            region_ring_cuda_transfer_backend.get(),
+                            staging_owner);
+                    upload_bytes +=
+                        ggml_backend_sched_get_last_weight_upload_bytes(
+                            bank.sched.get());
+                    if (status != GGML_STATUS_SUCCESS) {
+                        break;
+                    }
                 }
             }
             ggml_backend_synchronize(
@@ -15153,8 +15169,10 @@ bool llama_context::region_ring_load_initial_gpu_banks() {
     const bool ok_a = load_one(0, bank_a);
     const bool ok_b = initial_banks == 1 ||
         (ok_a && load_one(1, bank_b));
+    const bool disk_ready = ok_a && ok_b &&
+        (!model.hybrid_ring_disk_cache || model.hybrid_ring_disk_cache->warm());
     region_ring_initial_banks_loaded =
-        ok_a && ok_b &&
+        ok_a && ok_b && disk_ready &&
         bank_a.bank_ready &&
         bank_a.bank_region == gpu_regions[0] &&
         (initial_banks == 1 ||

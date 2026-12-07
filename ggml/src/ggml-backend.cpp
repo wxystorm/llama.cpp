@@ -2223,6 +2223,89 @@ enum ggml_status ggml_backend_sched_prepare_split_weights_staged_async(
     return GGML_STATUS_SUCCESS;
 }
 
+// Unlike the split helper this orders independent immutable copies across
+// all splits by layer. A graph may reference tensors of a layer in multiple
+// splits, so a split boundary alone is not a safe RAM-slot release boundary.
+static int ggml_sched_weight_layer(const char * name) {
+    if (strncmp(name, "blk.", 4) != 0) {
+        return -1;
+    }
+    char * end = nullptr;
+    const long n = strtol(name + 4, &end, 10);
+    return end != name + 4 && *end == '.' && n >= 0 && n <= INT_MAX ? (int) n : -1;
+}
+
+enum ggml_status ggml_backend_sched_prepare_weights_layered_async(
+        ggml_backend_sched_t sched, ggml_backend_t upload_backend,
+        ggml_backend_sched_weight_source_t source,
+        ggml_backend_sched_weight_layer_done_t layer_done, void * user_data) {
+    GGML_ASSERT(sched && sched->weight_cache_enabled && upload_backend && source && layer_done);
+    sched->last_weight_upload_bytes = 0;
+    sched->last_weight_cache_hit_bytes = 0;
+
+    struct upload_item {
+        int layer;
+        int backend_id;
+        ggml_tensor * input;
+        ggml_tensor * copy;
+    };
+    std::vector<upload_item> items;
+    for (int s = 0; s < sched->n_splits; ++s) {
+        const auto & split = sched->splits[s];
+        const int b = split.backend_id;
+        if (ggml_backend_get_device(sched->backends[b]) != ggml_backend_get_device(upload_backend)) {
+            return GGML_STATUS_FAILED;
+        }
+        for (int i = 0; i < split.n_inputs; ++i) {
+            ggml_tensor * input = split.inputs[i];
+            if (!input->buffer ||
+                    ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                    !ggml_backend_buffer_is_host(input->buffer)) {
+                continue;
+            }
+            ggml_tensor * copy = tensor_copy(input, b, sched->cur_copy);
+            if (!copy) {
+                return GGML_STATUS_FAILED;
+            }
+            items.push_back({ggml_sched_weight_layer(ggml_get_name(input)), b, input, copy});
+        }
+    }
+    std::stable_sort(items.begin(), items.end(), [](const upload_item & a, const upload_item & b) {
+        return a.layer < b.layer;
+    });
+
+    size_t begin = 0;
+    while (begin < items.size()) {
+        const int layer = items[begin].layer;
+        size_t end = begin;
+        bool requested = false;
+        while (end < items.size() && items[end].layer == layer) {
+            const auto & item = items[end++];
+            if (weight_copy_valid(item.input, item.backend_id, sched->cur_copy)) {
+                sched->last_weight_cache_hit_bytes += ggml_nbytes(item.input);
+                continue;
+            }
+            requested = true;
+            const void * data = source(item.input, user_data);
+            if (!data) {
+                if (layer >= 0) {
+                    layer_done(layer, upload_backend, user_data);
+                }
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_tensor_set_async(upload_backend, item.copy, data, 0, ggml_nbytes(item.input));
+            weight_copy_valid(item.input, item.backend_id, sched->cur_copy) = 1;
+            sched->last_weight_upload_bytes += ggml_nbytes(item.input);
+        }
+        if (requested && layer >= 0) {
+            layer_done(layer, upload_backend, user_data);
+        }
+        begin = end;
+    }
+    // Bank READY remains the responsibility of the caller after stream sync.
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_backend_sched_prepare_split_weights_async(
         ggml_backend_sched_t sched, int split_id,
         ggml_backend_t upload_backend) {

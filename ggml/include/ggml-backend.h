@@ -451,6 +451,16 @@ extern "C" {
     GGML_API enum ggml_status ggml_backend_sched_prepare_split_weights_staged_async(
         ggml_backend_sched_t sched, int split_id, ggml_backend_t upload_backend,
         ggml_backend_sched_t staging_owner);
+    // Direct upload from a caller-owned, immutable weight source. Collect all
+    // missing host weights across splits, group by blk.N., and notify after
+    // submitting a whole layer. The source owner MUST keep bytes alive until
+    // the recorded upload-stream event completes (not just submission).
+    typedef const void * (*ggml_backend_sched_weight_source_t)(const struct ggml_tensor * weight, void * user_data);
+    typedef void (*ggml_backend_sched_weight_layer_done_t)(int layer, ggml_backend_t upload_backend, void * user_data);
+    GGML_API enum ggml_status ggml_backend_sched_prepare_weights_layered_async(
+        ggml_backend_sched_t sched, ggml_backend_t upload_backend,
+        ggml_backend_sched_weight_source_t source,
+        ggml_backend_sched_weight_layer_done_t layer_done, void * user_data);
     GGML_API enum ggml_status ggml_backend_sched_compute_split(ggml_backend_sched_t sched, int split_id);
     GGML_API enum ggml_status ggml_backend_sched_compute_range(ggml_backend_sched_t sched,
                                                                int                  first_split,

@@ -17,6 +17,7 @@
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
+class llama_region_disk_cache;
 
 // available models
 enum llm_type {
@@ -667,6 +668,8 @@ struct llama_model {
     // canonical model weights live in host/CPU buffers and are staged into
     // two context-owned CUDA weight banks on demand.
     bool hybrid_ring_gpu_weight_streaming = false;
+    // Optional model-owned bounded pageable cache; canonical tensor metadata/mmap stays stable.
+    std::shared_ptr<llama_region_disk_cache> hybrid_ring_disk_cache;
 
     std::vector<llama_layer> layers;
 
