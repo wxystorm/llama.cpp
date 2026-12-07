@@ -6827,6 +6827,9 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                     region_ring_cuda_transfer_backend.get());
                 const int64_t h2d_us =
                     ggml_time_us() - h2d_begin_us;
+                if (model.hybrid_ring_disk_cache) {
+                    model.hybrid_ring_disk_cache->mark_resident(refill_stage.layer_begin, refill_stage.layer_end);
+                }
                 if (ring_trace_enabled) {
                     ring_bank_trace_rows[region].h2d_end_us =
                         h2d_begin_us + h2d_us;
@@ -14849,6 +14852,15 @@ bool llama_context::region_ring_load_initial_gpu_banks() {
             (initial_banks == 1 ||
              (bank_b.bank_ready &&
               bank_b.bank_region == gpu_regions[1]))) {
+        if (model.hybrid_ring_disk_cache) {
+            for (size_t rank = 0; rank < initial_banks; ++rank) {
+                const auto & stage = stages[gpu_regions[rank]];
+                model.hybrid_ring_disk_cache->mark_resident(stage.layer_begin, stage.layer_end);
+            }
+            if (!model.hybrid_ring_disk_cache->warm()) {
+                return false;
+            }
+        }
         region_ring_initial_banks_loaded = true;
         LLAMA_LOG_INFO(
             "[REGION_RING_GPU_BANK_LOAD_SUM] phase=LOAD_TIME "
@@ -15063,6 +15075,10 @@ bool llama_context::region_ring_load_initial_gpu_banks() {
                 return false;
             }
 
+            if (model.hybrid_ring_disk_cache) {
+                const auto & stage = stages[region];
+                model.hybrid_ring_disk_cache->mark_resident(stage.layer_begin, stage.layer_end);
+            }
             bank.bank_region = region;
             ++bank.bank_generation;
             bank.bank_ready = true;
@@ -15166,6 +15182,9 @@ bool llama_context::region_ring_load_initial_gpu_banks() {
     }
 
     region_ring_initial_banks_loaded = false;
+    if (model.hybrid_ring_disk_cache) {
+        model.hybrid_ring_disk_cache->begin_pass();
+    }
     const bool ok_a = load_one(0, bank_a);
     const bool ok_b = initial_banks == 1 ||
         (ok_a && load_one(1, bank_b));

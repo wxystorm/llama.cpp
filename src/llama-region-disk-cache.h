@@ -99,6 +99,8 @@ class llama_region_disk_cache {
     bool warmed = false;
     int requested = -1;
     size_t next = 0;
+    // Do not read already-consumed layers again in the same GPU traversal.
+    std::vector<bool> consumed;
 
     int find_slot(int index) const {
         for (size_t i = 0; i < slots.size(); ++i) {
@@ -146,7 +148,7 @@ class llama_region_disk_cache {
         }
         for (size_t i = 0; i < layers.size(); ++i) {
             const size_t candidate = (next + i) % layers.size();
-            if (find_slot((int) candidate) < 0) {
+            if (!consumed[candidate] && find_slot((int) candidate) < 0) {
                 index = (int) candidate;
                 return true;
             }
@@ -173,6 +175,8 @@ class llama_region_disk_cache {
             next = (size_t(index) + 1) % layers.size();
             lock.unlock();
             const int64_t begin = ggml_time_us();
+            LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=READ_START layer=%d slot=%d ts_us=%lld\n",
+                layer.layer, s, (long long) begin);
             try {
                 for (const auto & t : layer.tensors) {
                     auto & file = files.at(t.file_index);
@@ -197,17 +201,26 @@ class llama_region_disk_cache {
                 return;
             }
             lock.lock();
-            dst.status = state::ready;
-            LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=READ_DONE layer=%d slot=%d mib=%.3f read_ms=%.3f\n",
-                layer.layer, s, layer.bytes / 1048576.0, (ggml_time_us() - begin) / 1000.0);
+            const int64_t end = ggml_time_us();
+            LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=READ_DONE layer=%d slot=%d mib=%.3f read_ms=%.3f ts_us=%lld\n",
+                layer.layer, s, layer.bytes / 1048576.0, (end - begin) / 1000.0, (long long) end);
+            // A cache-hit Bank may become resident while an unnecessary
+            // background read is already underway. Never publish that stale
+            // prefetch over a real demand; discard it only after I/O returns.
+            if (consumed[(size_t) index] && requested != index) {
+                dst.status = state::free;
+                dst.layer_index = -1;
+            } else {
+                dst.status = state::ready;
+            }
             cv.notify_all();
         }
     }
 
     void free_after_event(size_t s) {
         auto & src = slots[s];
-        LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=SOURCE_RELEASE layer=%d slot=%zu\n",
-            layers[(size_t) src.layer_index].layer, s);
+        LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=SOURCE_RELEASE layer=%d slot=%zu ts_us=%lld\n",
+            layers[(size_t) src.layer_index].layer, s, (long long) ggml_time_us());
         src.status = state::free;
         src.layer_index = -1;
         cv.notify_all();
@@ -302,6 +315,9 @@ class llama_region_disk_cache {
         if (s < 0 || slots[(size_t) s].status != state::copying) {
             return;
         }
+        // The layer has been submitted. Suppress future speculative reads,
+        // but the slot is still COPYING/INFLIGHT until the event completes.
+        consumed[(size_t) it->second] = true;
         auto event = ggml_backend_event_new(ggml_backend_get_device(backend));
         if (!event) {
             // Event-less backends use a safe synchronous fallback.
@@ -312,6 +328,8 @@ class llama_region_disk_cache {
             return;
         }
         ggml_backend_event_record(event, backend);
+        LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=H2D_SUBMITTED layer=%d slot=%d ts_us=%lld\n",
+            layer, s, (long long) ggml_time_us());
         try {
             events.push_back({(size_t) s, event});
         } catch (...) {
@@ -353,6 +371,7 @@ public:
         if (!n_slots) {
             throw std::runtime_error("RAM budget cannot hold even one streamed GPU layer");
         }
+        consumed.assign(layers.size(), false);
         slots.resize(n_slots);
         for (auto & s : slots) {
             // No value-initialization: the producer fills each tensor range.
@@ -390,22 +409,66 @@ public:
         return status;
     }
 
-    // Called once after initial Bank A/B have been uploaded. Fill all bounded
-    // slots before serving requests; later Bank restores do not re-warm.
+    // Initial Bank prime or a later UBatch restore starts a new traversal.
+    // Keep any unconsumed READY bytes; reset only the speculative order.
+    void begin_pass() {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::fill(consumed.begin(), consumed.end(), false);
+        next = 0;
+        cv.notify_all();
+    }
+
+    // Called after a whole GPU Bank is confirmed READY. The usual path marks
+    // each layer consumed at H2D submission; this also covers already valid
+    // CUDA cache hits, which did not call the source callback.
+    void mark_resident(int begin, int end) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (int l = begin; l < end; ++l) {
+            const auto it = layer_indices.find(l);
+            if (it == layer_indices.end()) {
+                continue;
+            }
+            consumed[(size_t) it->second] = true;
+            const int s = find_slot(it->second);
+            if (s >= 0 && slots[(size_t) s].status == state::ready &&
+                    requested != it->second) {
+                // No active H2D source. It is safe to reuse this slot.
+                slots[(size_t) s].status = state::free;
+                slots[(size_t) s].layer_index = -1;
+            }
+        }
+        cv.notify_all();
+    }
+
+    // Called once after initial Bank A/B have been uploaded. Fill as many
+    // slots as needed for the remaining layers, without fetching a second
+    // copy of the two resident Banks or wrapping to a future request.
     bool warm() {
         std::unique_lock<std::mutex> lock(mutex);
         if (warmed) {
             return !failed;
         }
+        size_t ready = 0;
+        size_t goal = 0;
         cv.wait(lock, [&] {
-            return stopping || failed || std::all_of(slots.begin(), slots.end(),
-                [](const slot & s) { return s.status == state::ready; });
+            if (stopping || failed) {
+                return true;
+            }
+            goal = std::min(slots.size(), size_t(std::count(consumed.begin(), consumed.end(), false)));
+            ready = 0;
+            for (const auto & s : slots) {
+                if (s.status == state::ready && !consumed[(size_t) s.layer_index]) {
+                    ++ready;
+                }
+            }
+            return ready >= goal;
         });
         if (stopping || failed) {
             return false;
         }
         warmed = true;
-        LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=INITIAL_READY slots=%zu status=READY\n", slots.size());
+        LLAMA_LOG_INFO("[REGION_RING_DISK_CACHE] event=INITIAL_READY slots=%zu ready=%zu goal=%zu status=READY\n",
+            slots.size(), ready, goal);
         return true;
     }
 };

@@ -30,7 +30,9 @@ File offsets are captured from GGUF metadata and the original file handles
 are retained by the model. A background reader fills bounded, ordinary
 pageable slots with the tensors of one layer. At initialization the first
 two GPU regions are uploaded via those slots; the producer fills remaining
-slots before the first request. The upload helper groups independent
+slots for the not-yet-resident layers before the first request. Already
+consumed layers are not speculatively reread until a later Bank restore
+starts a new traversal. The upload helper groups independent
 immutable copies across graph splits by layer, and keeps the source slot
 alive until the event recorded after the last copy in the layer completes.
 A separate event reaper releases the slot and wakes the disk producer.
@@ -40,8 +42,10 @@ overwritten. All per-region upload completion and GPU Bank synchronization
 remain intact.
 
 CPU-resident regions and non-layer tensors are not streamed by this cache.
-Host operator offload, automatic disk-aware planning, and Phone Llama
-architecture changes are not part of this patch. Buffered file reads can hit
+This V1 targets the normal full-region two-Bank Prefill path, with a single
+active context. Tiny/decode and other legacy demand paths keep their
+canonical mmap source. Host operator offload, automatic disk-aware
+planning, and Phone Llama architecture changes are not part of this patch. Buffered file reads can hit
 the OS page cache; READ_DONE time is not proof of physical SSD I/O.
 
 ## Validation
@@ -50,8 +54,10 @@ Build llama-server and use a known-correct Qwen3 fixed layout first.
 A/B disk_stream=0 vs disk_stream=1 with a small RAM budget (large enough for
 reserved CPU/global weights plus at least one GPU layer). Compare logits/
 output with the original run; verify no stale data on a second request.
-Log `[REGION_RING_DISK_CACHE]` CONFIG, INIT, READ_DONE, ACQUIRE,
-SOURCE_RELEASE, INITIAL_READY and existing BANK_MOVER REFILL_DONE.
+Log `[REGION_RING_DISK_CACHE]` CONFIG, INIT, READ_START, READ_DONE,
+ACQUIRE, H2D_SUBMITTED, SOURCE_RELEASE, INITIAL_READY and existing
+BANK_MOVER REFILL_DONE. READ_START/READ_DONE and release/submission
+records contain ggml monotonic timestamps for overlap checks.
 Within one G-region refill, SOURCE_RELEASE for an earlier layer should
 precede completion of later layers; READ_DONE/ACQUIRE expose stalls.
 Actual H2D bandwidth, GPU compute overlap, RSS, physical SSD reads, and
