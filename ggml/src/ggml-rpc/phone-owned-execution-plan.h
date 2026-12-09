@@ -29,6 +29,8 @@ static constexpr uint32_t k_flag_flash_attn = 1;
 // Low flag bits identify the Dense Transformer math without changing the
 // existing RPC descriptor size. Legacy Qwen3 plans keep exactly flags=1.
 static constexpr uint32_t k_flag_llama_dense = 1u << 1;
+// Mirrors GGML_RPC_PHONE_OWNED_PLAN_FLAG_ROPE_FREQS in ggml-rpc.h.
+static constexpr uint32_t k_flag_rope_freqs = 1u << 2;
 static constexpr uint32_t k_rope_norm = 0; // GGML_ROPE_TYPE_NORM (Llama/Mistral)
 static constexpr uint32_t k_rope_neox = 2; // GGML_ROPE_TYPE_NEOX (Qwen3)
 static constexpr uint32_t k_f16 = 1;      // GGML_TYPE_F16
@@ -109,6 +111,9 @@ inline uint32_t flags_for_layers(uint32_t n_layers, bool llama_dense = false) {
 inline bool is_llama_dense(const region_plan & p) {
     return (p.flags & k_flag_llama_dense) != 0;
 }
+inline bool has_rope_freqs(const region_plan & p) {
+    return (p.flags & k_flag_rope_freqs) != 0;
+}
 inline uint32_t internal_layer_region(
         const region_plan & parent, uint32_t offset) {
     return layer_count(parent) == 1 ? parent.region :
@@ -151,11 +156,12 @@ inline bool validate(const region_plan & p, const char * & reason) {
     const uint32_t layers = layer_count(p);
     const uint32_t lower_flags = p.flags & 0xffffu;
     const bool valid_arch_flags = lower_flags == k_flag_flash_attn ||
-        lower_flags == (k_flag_flash_attn | k_flag_llama_dense);
+        lower_flags == (k_flag_flash_attn | k_flag_llama_dense) ||
+        lower_flags == (k_flag_flash_attn | k_flag_llama_dense | k_flag_rope_freqs);
     const bool legacy = p.version == k_plan_version &&
         p.flags == lower_flags && valid_arch_flags;
     const bool multi = p.version == k_multi_plan_version &&
-        valid_arch_flags &&
+        valid_arch_flags && !has_rope_freqs(p) &&
         layers >= 2 && layers <= k_max_phone_layers_per_region;
     // Protocol version 4 is an explicit fail-closed capability contract.
     // It preserves the wire ABI and supports both P1 and consecutive Pn.

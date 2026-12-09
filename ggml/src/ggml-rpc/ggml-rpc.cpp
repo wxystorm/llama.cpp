@@ -16,6 +16,9 @@
 #include "phone-npu-serial-executor.h"
 #include "phone-owned-execution-plan.h"
 
+static_assert(ggml_phone_owned::k_flag_rope_freqs ==
+    GGML_RPC_PHONE_OWNED_PLAN_FLAG_ROPE_FREQS, "Phone RoPE flag mismatch");
+
 #include <array>
 #include <chrono>
 #include <deque>
@@ -8404,6 +8407,11 @@ bool rpc_server::phone_owned_plan_register(
     const char * htp_only_env = std::getenv("GGML_RPC_PHONE_HTP_ONLY");
     const bool htp_only_server =
         htp_only_env && std::strcmp(htp_only_env, "1") == 0;
+    if (ggml_phone_owned::has_rope_freqs(plan) && !htp_only_plan) {
+        GGML_LOG_ERROR("[PHONE_OWNED_PLAN] event=REJECT region=%u"
+                       " reason=ROPE_FREQS_REQUIRES_HTP_ONLY status=FAIL\n", plan.region);
+        return false;
+    }
     if (htp_only_plan != htp_only_server) {
         GGML_LOG_ERROR(
             "[PHONE_HTP_ONLY] event=REJECT region=%u"

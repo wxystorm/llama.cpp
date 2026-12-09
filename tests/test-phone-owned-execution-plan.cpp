@@ -270,8 +270,20 @@ int main() {
     mistral_mismatch.flags = flags_for_layers(4);
     CHECK(!validate(mistral_mismatch, reason));
     mistral_mismatch = mistral;
-    mistral_mismatch.flags = flags_for_layers(4, true) | 4u;
+    mistral_mismatch.flags = flags_for_layers(4, true) | 8u;
     CHECK(!validate(mistral_mismatch, reason));
+    // Llama 3.3 70B: factor bit survives HTP-only Plan -> child graph.
+    auto llama3 = mistral;
+    llama3.layer = 77;
+    llama3.flags = flags_for_layers(1, true) | k_flag_rope_freqs;
+    llama3.n_embd = 8192;
+    llama3.n_heads = 64;
+    CHECK(validate(llama3, reason));
+    CHECK(has_rope_freqs(single_layer_plan(llama3, 0)));
+    CHECK(validate(single_layer_plan(llama3, 0), reason));
+    auto invalid_rope = a;
+    invalid_rope.flags |= k_flag_rope_freqs;
+    CHECK(!validate(invalid_rope, reason));
     // Existing Qwen3 graph descriptor must never turn into Llama silently.
     auto qwen_child = single_layer_plan(three, 0);
     CHECK(!is_llama_dense(qwen_child));

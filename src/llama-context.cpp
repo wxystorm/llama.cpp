@@ -5936,7 +5936,10 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                 constexpr uint32_t htp_only_wire_version = 4;
                 plan.version = phone_htp_only ? htp_only_wire_version :
                     n_phone_layers == 1 ? 2u : 3u;
-                const uint32_t dense_arch_flags = owned_llama ? 3u : 1u;
+                const bool shared_rope_freqs = owned_llama &&
+                    model.layers[layer].rope_freqs != nullptr;
+                const uint32_t dense_arch_flags = (owned_llama ? 3u : 1u) |
+                    (shared_rope_freqs ? GGML_RPC_PHONE_OWNED_PLAN_FLAG_ROPE_FREQS : 0u);
                 plan.flags = (phone_htp_only || n_phone_layers > 1) ?
                     (dense_arch_flags | (uint32_t(n_phone_layers) << 16)) :
                     dense_arch_flags;
@@ -5957,15 +5960,33 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                 // flash-attn, F16 KV. A wider KV format needs a new ABI.
                 for (int l = stage.layer_begin;
                         valid && l < stage.layer_end; ++l) {
+                    const auto * freq = model.layers[l].rope_freqs;
+                    const bool rope_ok = !owned_llama ||
+                        (model.layers[l].rope_long == nullptr &&
+                         model.layers[l].rope_short == nullptr &&
+                         (shared_rope_freqs ?
+                            (phone_htp_only && phone_graphless && freq != nullptr &&
+                             std::strcmp(freq->name, "rope_freqs.weight") == 0 &&
+                             freq->type == GGML_TYPE_F32 &&
+                             freq->ne[0] == plan.head_dim / 2 &&
+                             freq->ne[1] == 1 && freq->ne[2] == 1 && freq->ne[3] == 1 &&
+                             ggml_is_contiguous(freq)) : freq == nullptr));
                     valid = model.hparams.n_head(l) == plan.n_heads &&
                         model.hparams.n_head_kv(l) == plan.n_heads_kv &&
                         model.hparams.n_embd_head_k(l) == plan.head_dim &&
                         model.hparams.n_embd_head_v(l) == plan.head_dim &&
                         model.hparams.n_rot(l) == plan.head_dim &&
-                        (!owned_llama ||
-                         (model.layers[l].rope_freqs == nullptr &&
-                          model.layers[l].rope_long == nullptr &&
-                          model.layers[l].rope_short == nullptr));
+                        rope_ok;
+                    if (!valid) {
+                        LLAMA_LOG_ERROR("[PHONE_OWNED_PLAN] event=SHAPE_DETAIL"
+                            " layer=%d heads=%u kv_heads=%u head_k=%u head_v=%u n_rot=%u"
+                            " rope_freqs=%d rope_long=%d rope_short=%d rope_ok=%d status=FAIL\n",
+                            l, model.hparams.n_head(l), model.hparams.n_head_kv(l),
+                            model.hparams.n_embd_head_k(l), model.hparams.n_embd_head_v(l),
+                            model.hparams.n_rot(l), freq != nullptr,
+                            model.layers[l].rope_long != nullptr,
+                            model.layers[l].rope_short != nullptr, rope_ok);
+                    }
                 }
                 const uint64_t padded_kv =
                     (uint64_t(ubatch.n_tokens) + 255) / 256 * 256;
@@ -5992,6 +6013,11 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
                         " reason=LOCAL_PLAN_SHAPE status=FAIL\n",
                         r, layer, n_phone_layers);
                     break;
+                }
+                if (shared_rope_freqs) {
+                    LLAMA_LOG_INFO("[PHONE_OWNED_ROPE] side=pc region=%zu layer=%u"
+                        " factors=%u source=SHARED_GGUF_PLAN status=READY\n",
+                        r, layer, plan.head_dim / 2);
                 }
                 const int64_t register_begin_us = ggml_time_us();
                 const bool registered =
@@ -6243,11 +6269,12 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
         if (phone_input_push_requested) {
             LLAMA_LOG_INFO(
                 "[PHONE_INPUT_PUSH] event=INIT requested=1 enabled=%d "
-                "slots_per_region=%s landing=PHONE_HOST "
+                "slots_per_region=%s stream_budget_mib=%d landing=PHONE_HOST "
                 "policy=UPSTREAM_READY_BEFORE_KV_COMMIT transport=%s "
                 "status=%s\n",
                 phone_input_push_enabled ? 1 : 0,
-                phone_input_stream_enabled ? "BYTE_BUDGET_256M" : "2",
+                phone_input_stream_enabled ? "BYTE_BUDGET" : "2",
+                phone_input_stream_enabled ? GGML_RPC_PHONE_INPUT_STREAM_BUDGET_MIB : 0,
                 phone_input_stream_enabled ? "STREAM_NO_ACK" : "LEGACY_ACK",
                 phone_input_push_enabled ? "READY" : "FALLBACK_LEGACY");
         }

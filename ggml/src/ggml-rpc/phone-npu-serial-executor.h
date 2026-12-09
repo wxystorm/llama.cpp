@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <cinttypes>
@@ -259,8 +260,7 @@ public:
                 return false;
             }
         }
-        std::unordered_map<
-            std::string, std::unique_ptr<persistent_tensor>> pending;
+        std::vector<std::string> tensor_names;
         for (const char * suffix : suffixes) {
             char name[GGML_MAX_NAME] = {};
             const int written = std::snprintf(
@@ -271,6 +271,19 @@ public:
                 return false;
             }
 
+            tensor_names.emplace_back(name);
+        }
+        // Llama 3 stores one shared frequency-factor tensor, not a blk.N
+        // tensor. Cache it once per HTP session, alongside regular weights.
+        ggml_rpc_local_tensor_info shared_rope_info {};
+        if (local.get_info(local.user_data, "rope_freqs.weight", &shared_rope_info)) {
+            tensor_names.emplace_back("rope_freqs.weight");
+        }
+        std::unordered_map<
+            std::string, std::unique_ptr<persistent_tensor>> pending;
+        for (const auto & tensor_name : tensor_names) {
+            const char * name = tensor_name.c_str();
+            const bool shared_rope = tensor_name == "rope_freqs.weight";
             ggml_rpc_local_tensor_info info {};
             if (!local.get_info(local.user_data, name, &info)) {
                 reason = std::string("HTP_MODEL_LOAD_TENSOR_NOT_FOUND:") +
@@ -295,6 +308,12 @@ public:
                     return false;
                 }
                 shape[d] = static_cast<int64_t>(info.ne[d]);
+            }
+            if (shared_rope && (info.type != GGML_TYPE_F32 ||
+                    shape[0] > 256 || shape[1] != 1 ||
+                    shape[2] != 1 || shape[3] != 1)) {
+                reason = "HTP_MODEL_LOAD_INVALID_ROPE_FREQS_SHAPE";
+                return false;
             }
             auto entry = std::make_unique<persistent_tensor>();
             ggml_init_params params = {
@@ -361,6 +380,16 @@ public:
                 return false;
             }
             stats.file_read_ms += (ggml_time_us() - read_begin) / 1000.0;
+            if (shared_rope) {
+                for (size_t offset = 0; offset < raw.size(); offset += sizeof(float)) {
+                    float factor;
+                    std::memcpy(&factor, raw.data() + offset, sizeof(factor));
+                    if (!std::isfinite(factor) || factor <= 0.0f) {
+                        reason = "HTP_MODEL_LOAD_INVALID_ROPE_FREQS_VALUE";
+                        return false;
+                    }
+                }
+            }
 
             const int64_t repack_begin = ggml_time_us();
             ggml_backend_tensor_set(
@@ -424,7 +453,11 @@ public:
         ggml_phone_qwen3::layer_weights weights {};
         const auto find_weight = [&](const char * suffix) -> ggml_tensor * {
             char name[GGML_MAX_NAME] = {};
-            std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            if (std::strcmp(suffix, "rope_freqs.weight") == 0) {
+                std::snprintf(name, sizeof(name), "%s", suffix);
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            }
             ggml_tensor * selected = nullptr;
             for (const auto & entry : model_weights_) {
                 ggml_tensor * tensor = entry.second->tensor;
@@ -455,6 +488,7 @@ public:
         weights.ffn_gate_b = find_weight("ffn_gate.bias");
         weights.ffn_up_b = find_weight("ffn_up.bias");
         weights.ffn_down_b = find_weight("ffn_down.bias");
+        weights.rope_freqs = find_weight("rope_freqs.weight");
         if (!ggml_phone_qwen3::validate_weights(plan, weights, why)) {
             reason = std::string("PHONE_LOCAL_MODEL_") + why;
             return false;
@@ -604,7 +638,11 @@ public:
         ggml_phone_qwen3::layer_weights w {};
         const auto load = [&](const char * suffix) -> ggml_tensor * {
             char name[GGML_MAX_NAME] = {};
-            std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            if (std::strcmp(suffix, "rope_freqs.weight") == 0) {
+                std::snprintf(name, sizeof(name), "%s", suffix);
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            }
             for (const auto & entry : model_weights_) {
                 ggml_tensor * t = entry.second->tensor;
                 if (t && std::strcmp(t->name, name) == 0 &&
@@ -632,9 +670,15 @@ public:
         w.ffn_gate_b = load("ffn_gate.bias");
         w.ffn_up_b = load("ffn_up.bias");
         w.ffn_down_b = load("ffn_down.bias");
+        w.rope_freqs = load("rope_freqs.weight");
         if (!ggml_phone_qwen3::validate_weights(plan, w, why)) {
             reason = std::string("PHONE_OWNED_HTP_WEIGHTS:") + why;
             return false;
+        }
+        if (ggml_phone_owned::has_rope_freqs(plan)) {
+            GGML_LOG_INFO("[PHONE_OWNED_ROPE] layer=%u region=%u factors=%" PRId64
+                          " source=LOCAL_GGUF_SHARED binding=Q_AND_K status=READY\n",
+                          plan.layer, plan.region, w.rope_freqs->ne[0]);
         }
 
         const int64_t kv_meta_begin = trace ? ggml_time_us() : 0;
