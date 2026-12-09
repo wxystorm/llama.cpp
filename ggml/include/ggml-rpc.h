@@ -24,6 +24,10 @@ static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT has changed - update RPC_PROTO
 #define GGML_RPC_PHONE_INPUT_STREAM_BUDGET_MIB 1024
 #define GGML_RPC_PHONE_INPUT_STREAM_MARGIN_MIB 8
 
+// Low wire flag: the dense Llama HTP Plan requires shared rope_freqs.weight.
+// The descriptor size is unchanged; old servers reject the unknown bit.
+#define GGML_RPC_PHONE_OWNED_PLAN_FLAG_ROPE_FREQS (1u << 2)
+
 struct ggml_rpc_local_tensor_info {
     uint64_t nbytes;      //张量的字节数
     uint32_t type;      //张量的数据类型

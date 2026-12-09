@@ -228,6 +228,32 @@ int main() {
         llama_ctx, GGML_TYPE_F32, 5120);
     CHECK(!ggml_phone_qwen3::validate_weights(
         mistral, invalid_llama_weights, reason));
+    // Llama 3 frequency factors must be present only when requested,
+    // and both Q and K RoPE nodes must bind the exact shared tensor.
+    auto llama3 = mistral;
+    llama3.flags = ggml_phone_owned::flags_for_layers(1, true) |
+        ggml_phone_owned::k_flag_rope_freqs;
+    CHECK(!ggml_phone_qwen3::validate_weights(llama3, llama_weights, reason));
+    auto scaled_weights = llama_weights;
+    scaled_weights.rope_freqs = ggml_new_tensor_1d(llama_ctx, GGML_TYPE_F32, 64);
+    CHECK(!ggml_phone_qwen3::validate_weights(mistral, scaled_weights, reason));
+    CHECK(ggml_phone_qwen3::validate_weights(llama3, scaled_weights, reason));
+    ggml_phone_qwen3::graph_result scaled_graph {};
+    CHECK(ggml_phone_qwen3::build_graph(llama_ctx, llama3, 0,
+        scaled_weights, scaled_graph, reason));
+    int scaled_rope_nodes = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(scaled_graph.graph); ++i) {
+        const auto * node = ggml_graph_node(scaled_graph.graph, i);
+        if (node->op == GGML_OP_ROPE) {
+            CHECK(node->src[2] == scaled_weights.rope_freqs);
+            ++scaled_rope_nodes;
+        }
+    }
+    CHECK(scaled_rope_nodes == 2);
+    scaled_weights.rope_freqs = ggml_new_tensor_1d(llama_ctx, GGML_TYPE_F16, 64);
+    CHECK(!ggml_phone_qwen3::validate_weights(llama3, scaled_weights, reason));
+    scaled_weights.rope_freqs = ggml_new_tensor_1d(llama_ctx, GGML_TYPE_F32, 63);
+    CHECK(!ggml_phone_qwen3::validate_weights(llama3, scaled_weights, reason));
     ggml_free(llama_ctx);
     ggml_free(ctx);
     std::puts("test-phone-qwen3-local-builder PASS");

@@ -32,6 +32,7 @@ struct layer_weights {
     ggml_tensor * ffn_down = nullptr;
     ggml_tensor * q_norm = nullptr;
     ggml_tensor * k_norm = nullptr;
+    ggml_tensor * rope_freqs = nullptr; // shared F32 Llama 3 frequency factors
     // Optional dense Llama affine biases (Qwen3 normally omits them).
     ggml_tensor * wq_b = nullptr;
     ggml_tensor * wk_b = nullptr;
@@ -112,6 +113,15 @@ inline bool validate_weights(const ggml_phone_owned::region_plan & p,
             t->ne[2] == 1 && t->ne[3] == 1;
     };
     const bool llama_dense = ggml_phone_owned::is_llama_dense(p);
+    const bool expects_rope_freqs = ggml_phone_owned::has_rope_freqs(p);
+    if (expects_rope_freqs != (w.rope_freqs != nullptr) ||
+            (expects_rope_freqs && (!llama_dense ||
+             !vec(w.rope_freqs, p.head_dim / 2) ||
+             w.rope_freqs->type != GGML_TYPE_F32 ||
+             !ggml_is_contiguous(w.rope_freqs)))) {
+        reason = "LLAMA_ROPE_FREQS_WEIGHT_LAYOUT_OR_PRESENCE";
+        return false;
+    }
     const bool qk_norm_ok = llama_dense ?
         (w.q_norm == nullptr && w.k_norm == nullptr) :
         (vec(w.q_norm, p.head_dim) && vec(w.k_norm, p.head_dim));
@@ -256,11 +266,11 @@ inline bool build_graph(ggml_context * ctx,
         q = ggml_mul(ctx, ggml_rms_norm(ctx, q, p.rms_norm_eps), w.q_norm);
         k = ggml_mul(ctx, ggml_rms_norm(ctx, k, p.rms_norm_eps), w.k_norm);
     }
-    q = ggml_rope_ext(ctx, q, pos, nullptr, p.head_dim, p.rope_type,
+    q = ggml_rope_ext(ctx, q, pos, w.rope_freqs, p.head_dim, p.rope_type,
                        p.n_ctx_orig, p.rope_freq_base, p.rope_freq_scale,
                        p.rope_ext_factor, p.rope_attn_factor,
                        p.rope_beta_fast, p.rope_beta_slow);
-    k = ggml_rope_ext(ctx, k, pos, nullptr, p.head_dim, p.rope_type,
+    k = ggml_rope_ext(ctx, k, pos, w.rope_freqs, p.head_dim, p.rope_type,
                        p.n_ctx_orig, p.rope_freq_base, p.rope_freq_scale,
                        p.rope_ext_factor, p.rope_attn_factor,
                        p.rope_beta_fast, p.rope_beta_slow);
