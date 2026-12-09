@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import run_32b_all40 as runner
 
 RUNNER = Path(__file__).with_name('run_32b_all40.py')
 MOCK = '''#!/usr/bin/env python3
@@ -59,6 +60,18 @@ with config.open('w') as f:
   for x in [{'type':'measurement_start'}, ring, {'type':'perf','prefill_tokens':167,'prefill_ms':42,'prefill_tps':3976.2}]:
     f.write(json.dumps(x)+'\\n')
 '''
+
+
+class ForcedCycleLayoutTests(unittest.TestCase):
+    def test_70b_gpu_phone_layout(self):
+        spec = ",".join(["G5,P1"] * 13 + ["G2"])
+        self.assertEqual(runner.normalize_layout(spec, 80), spec)
+
+    def test_forced_cycle_boundary(self):
+        spec = ",".join(["G1,C1,P1"] * 20 + ["G1"])
+        self.assertEqual(runner.normalize_layout(spec, 61), spec)
+        with self.assertRaisesRegex(ValueError, "maximum of 20 cycles"):
+            runner.normalize_layout(",".join(["G1,P1"] * 21), 42)
 
 
 @unittest.skipIf(os.name == 'nt', 'mock #! executable uses POSIX shebang')
