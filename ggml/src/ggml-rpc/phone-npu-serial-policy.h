@@ -13,7 +13,10 @@
 // to HTP based on estimated performance.
 namespace ggml_phone_npu_serial {
 
-inline bool parse_regions(const char * raw, std::set<uint32_t> & regions) {
+// Region IDs retain the 64-entry wire limit by default. The explicit
+// manual model-layer list uses the separate model-layer bound.
+inline bool parse_regions(const char * raw, std::set<uint32_t> & regions,
+                          uint32_t max_exclusive = 64) {
     regions.clear();
     if (raw == nullptr || *raw == '\0') {
         return true;  // GPU-only compatibility mode
@@ -25,7 +28,7 @@ inline bool parse_regions(const char * raw, std::set<uint32_t> & regions) {
         }
         char * end = nullptr;
         const unsigned long value = std::strtoul(p, &end, 10);
-        if (end == p || value >= 64 ||
+        if (end == p || value >= max_exclusive ||
                 !regions.insert(static_cast<uint32_t>(value)).second) {
             return false;
         }
