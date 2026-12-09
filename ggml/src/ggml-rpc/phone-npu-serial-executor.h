@@ -42,6 +42,64 @@
 // GGUF format. HTP quantized weights MUST be allocated in its repack buft.
 namespace ggml_phone_npu_serial {
 
+// Convert a canonical GGUF Q5_K matrix once, before HTP repack. Q8_0
+// is already supported by the HTP weight tiler and matmul kernels.
+// Work one row at a time; sample at most 32 rows for conversion-error audit.
+inline bool convert_q5_k_to_q8_0(std::vector<uint8_t> & raw,
+        int64_t width, int64_t rows, double & nmse, size_t & sampled_rows) {
+    nmse = 0.0;
+    sampled_rows = 0;
+    if (width <= 0 || width % ggml_blck_size(GGML_TYPE_Q5_K) != 0 ||
+            rows <= 0) {
+        return false;
+    }
+    const size_t src_row = ggml_row_size(GGML_TYPE_Q5_K, width);
+    const size_t dst_row = ggml_row_size(GGML_TYPE_Q8_0, width);
+    if (src_row == 0 || dst_row == 0 ||
+            uint64_t(rows) > SIZE_MAX / src_row ||
+            uint64_t(rows) > SIZE_MAX / dst_row ||
+            uint64_t(width) > SIZE_MAX / sizeof(float) ||
+            raw.size() != size_t(rows) * src_row) {
+        return false;
+    }
+    const auto * src_traits = ggml_get_type_traits(GGML_TYPE_Q5_K);
+    const auto * dst_traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    if (!src_traits->to_float || !dst_traits->from_float_ref || !dst_traits->to_float) {
+        return false;
+    }
+    try {
+        std::vector<uint8_t> converted(size_t(rows) * dst_row);
+        std::vector<float> decoded(static_cast<size_t>(width));
+        std::vector<float> reconstructed(static_cast<size_t>(width));
+        const int64_t stride = 1 + (rows - 1) / 32;
+        double error2 = 0.0, signal2 = 0.0;
+        for (int64_t row = 0; row < rows; ++row) {
+            const uint8_t * src = raw.data() + size_t(row) * src_row;
+            uint8_t * dst = converted.data() + size_t(row) * dst_row;
+            src_traits->to_float(src, decoded.data(), width);
+            dst_traits->from_float_ref(decoded.data(), dst, width);
+            if (row % stride == 0) {
+                dst_traits->to_float(dst, reconstructed.data(), width);
+                for (int64_t i = 0; i < width; ++i) {
+                    const double v = decoded[size_t(i)];
+                    const double diff = v - reconstructed[size_t(i)];
+                    signal2 += v * v;
+                    error2 += diff * diff;
+                }
+                ++sampled_rows;
+            }
+        }
+        nmse = signal2 > 0.0 ? error2 / signal2 : error2;
+        if (!std::isfinite(nmse)) {
+            return false;
+        }
+        raw.swap(converted);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    return true;
+}
+
 // Optional diagnostic-only spans on the same monotonic phone clock. No
  // lock ordering, scratch ownership, graph UID or execution policy changes.
 inline bool graph_prep_trace_enabled() {
@@ -333,30 +391,10 @@ public:
                 continue;
             }
 
-            const auto dev = ggml_backend_get_device(backend_);
-            ggml_backend_buffer_type_t buft =
-                ggml_backend_dev_buffer_type(dev);
-            if (ggml_is_quantized(entry->tensor->type)) {
-                if (repack_buft_ == nullptr) {
-                    reason = "HTP_MODEL_LOAD_REPACK_UNAVAILABLE";
-                    return false;
-                }
-                buft = repack_buft_;
-            }
-            entry->buffer.reset(
-                ggml_backend_alloc_ctx_tensors_from_buft(
-                    entry->ctx.get(), buft));
-            if (!entry->buffer) {
-                reason = std::string("HTP_MODEL_LOAD_BUFFER_ALLOC:") +
-                    name;
-                return false;
-            }
-            ggml_backend_buffer_set_usage(
-                entry->buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-
             // HTP repack works on a complete GGUF-layout quantized tensor.
-            // Hold just one weight's raw bytes at a time to bound startup
-            // RAM. The local loader callback already protects GGUF reads.
+            // Hold one weight at a time (plus its Q8_0 conversion, if
+            // needed) to bound startup RAM. The local loader callback
+            // already protects GGUF reads.
             std::vector<uint8_t> raw;
             try {
                 raw.resize(static_cast<size_t>(info.nbytes));
@@ -382,6 +420,62 @@ public:
                     }
                 }
             }
+
+            // Keep the original GGUF cache key, but bind an explicitly
+            // typed Q8_0 tensor to the Phone-owned local graph. Do not
+            // advertise the converted weight as byte/layout-compatible
+            // with an original Q5_K tensor in the legacy RPC graph path.
+            if (entry->tensor->type == GGML_TYPE_Q5_K) {
+                const size_t source_bytes = raw.size();
+                double nmse = 0.0;
+                size_t sampled_rows = 0;
+                const int64_t convert_begin = ggml_time_us();
+                if (!convert_q5_k_to_q8_0(raw, shape[0],
+                        ggml_nrows(entry->tensor), nmse, sampled_rows)) {
+                    reason = std::string("HTP_MODEL_LOAD_Q5_K_CONVERT_FAILED:") + name;
+                    return false;
+                }
+                entry->ctx.reset(ggml_init(params));
+                if (!entry->ctx) {
+                    reason = "HTP_MODEL_LOAD_CONVERT_CONTEXT_ALLOC";
+                    return false;
+                }
+                entry->tensor = ggml_new_tensor(entry->ctx.get(),
+                    GGML_TYPE_Q8_0, GGML_MAX_DIMS, shape);
+                if (!entry->tensor || ggml_nbytes(entry->tensor) != raw.size()) {
+                    reason = std::string("HTP_MODEL_LOAD_CONVERT_LAYOUT_MISMATCH:") + name;
+                    return false;
+                }
+                ggml_set_name(entry->tensor, name);
+                const double convert_ms = (ggml_time_us() - convert_begin) / 1000.0;
+                stats.htp_repack_ms += convert_ms;
+                GGML_LOG_INFO("[PHONE_HTP_WEIGHT_CONVERT] layer=%u tensor=%s from=q5_K to=q8_0"
+                    " source_bytes=%zu resident_logical_bytes=%zu sampled_rows=%zu"
+                    " nmse=%.9g relative_rmse=%.9g wall_ms=%.3f status=PASS\n",
+                    layer, name, source_bytes, raw.size(), sampled_rows,
+                    nmse, std::sqrt(nmse), convert_ms);
+            }
+
+            const auto dev = ggml_backend_get_device(backend_);
+            ggml_backend_buffer_type_t buft =
+                ggml_backend_dev_buffer_type(dev);
+            if (ggml_is_quantized(entry->tensor->type)) {
+                if (repack_buft_ == nullptr) {
+                    reason = "HTP_MODEL_LOAD_REPACK_UNAVAILABLE";
+                    return false;
+                }
+                buft = repack_buft_;
+            }
+            entry->buffer.reset(
+                ggml_backend_alloc_ctx_tensors_from_buft(
+                    entry->ctx.get(), buft));
+            if (!entry->buffer) {
+                reason = std::string("HTP_MODEL_LOAD_BUFFER_ALLOC:") +
+                    name;
+                return false;
+            }
+            ggml_backend_buffer_set_usage(
+                entry->buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
             const int64_t repack_begin = ggml_time_us();
             ggml_backend_tensor_set(
