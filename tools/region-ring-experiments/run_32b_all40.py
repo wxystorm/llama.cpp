@@ -28,6 +28,8 @@ SELECTABLE_GROUPS = MAIN50_SHORT_GROUPS + (2048,)
 FIXED_LAYOUT = "G8,P6,G8,P6,G8,P6,G8,P6,G8"  # 5*G8 + 4*P6 = 64 layers
 CHUNK_TOKENS = 128
 MODEL_LAYERS = 64
+# Keep in sync with LLAMA_REGION_RING_APPLY_MAX_CYCLES in src/llama-region-ring.h.
+MAX_FORCED_CYCLES = 20
 # Mistral Small 3.2 text decoder has 40 layers. This conservative
 # G/C/P fixture is only for fixed tests; automatic search owns its layout.
 MISTRAL_40_FIXED_LAYOUT = "G4,C5,P1,G4,C5,P1,G4,C5,P1,G4,C5,P1"
@@ -124,7 +126,7 @@ RESULT_COLUMNS = (
 def normalize_layout(spec: str, model_layers: int = MODEL_LAYERS) -> str:
     """Validate and normalize G -> [C] -> [P] APPLY_WIDE topology.
 
-    The native runtime accepts 1-8 complete cycles with an optional GPU tail.
+    The native runtime accepts 1-20 complete cycles with an optional GPU tail.
     Explicit C0 stages are omitted from the canonical representation.
     """
     parts = [part.strip().upper() for part in spec.split(",")]
@@ -161,8 +163,8 @@ def normalize_layout(spec: str, model_layers: int = MODEL_LAYERS) -> str:
         if not used:
             raise ValueError("-Layout needs C or P after G, except for final GPU tail")
         cycles += 1
-        if cycles > 8:
-            raise ValueError("-Layout supports a maximum of 8 cycles")
+        if cycles > MAX_FORCED_CYCLES:
+            raise ValueError(f"-Layout supports a maximum of {MAX_FORCED_CYCLES} cycles")
     return ",".join(f"{kind}{depth}" for kind, depth in parsed)
 
 
