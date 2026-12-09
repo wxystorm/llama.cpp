@@ -744,10 +744,16 @@ inline bool llama_region_ring_single_cycle_force_compatible(
     return active_devices >= 2;
 }
 
-// Forced APPLY_WIDE may use up to eight G -> [C] -> [P] cycles,
-// including CPU-free G7,P1 x8 and PC-only G7,C1 x8 on Qwen3-32B.
-// Legacy strict fixed layouts retain 2-4 cycles; APPLY_WIDE automatic Planner searches 2-5.
-inline constexpr int LLAMA_REGION_RING_APPLY_MAX_CYCLES = 8;
+// Forced APPLY_WIDE may use up to 20 G -> [C] -> [P] cycles,
+// including CPU-free G5,P1 x13 + G2 on 80-layer dense models.
+// The legacy strict fixed-layout grammar and automatic 2-5 Cycle search remain unchanged.
+// Three stages per Cycle plus an optional final GPU tail must fit the Phone
+// RPC wire Region IDs (0..63). Do not expand the automatic search space here.
+inline constexpr int LLAMA_REGION_RING_APPLY_MAX_CYCLES = 20;
+inline constexpr int LLAMA_REGION_RING_APPLY_MAX_REGIONS =
+    3 * LLAMA_REGION_RING_APPLY_MAX_CYCLES + 1;
+static_assert(LLAMA_REGION_RING_APPLY_MAX_REGIONS <= 64,
+              "forced Region Ring must fit Phone RPC wire Region IDs");
 
 // The wider APPLY mode accepts G,P cycles and explicitly omitted C0 stages.
 // Ordinary fixed/legacy parsing stays strict and unchanged.
@@ -874,7 +880,15 @@ llama_region_ring_parse_apply_wide_layout(
         return llama_region_ring_gpg_physical_regions();
     }
     try {
-        return llama_region_ring_parse(spec, n_layer);
+        auto regions = llama_region_ring_parse(spec, n_layer);
+        // The legacy parser accepts arbitrary full G/C/P repetitions when
+        // there is no PC tail. Enforce the forced APPLY_WIDE limit here too;
+        // retain the separate directional topology contract.
+        if (!llama_region_ring_has_directional_stages(regions) &&
+                !llama_region_ring_apply_topology_compatible(regions, n_layer)) {
+            throw std::runtime_error("forced APPLY_WIDE cycle/region limit exceeded");
+        }
+        return regions;
     } catch (const std::exception & strict_error) {
         try {
             return llama_region_ring_parse_optional_cpu_cycles(spec, n_layer);
@@ -901,7 +915,7 @@ inline bool llama_region_ring_apply_topology_compatible(
         return true; // only this explicit 32B G-P-G ablation may join G stages
     }
     if (regions.size() < 2 ||
-            regions.size() > 3 * LLAMA_REGION_RING_APPLY_MAX_CYCLES ||
+            regions.size() > LLAMA_REGION_RING_APPLY_MAX_REGIONS ||
             n_layer <= 0 || regions.front().layer_begin != 0 ||
             regions.back().layer_end != n_layer) {
         return false;
