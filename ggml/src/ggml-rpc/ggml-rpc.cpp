@@ -4366,6 +4366,24 @@ static bool ggml_backend_rpc_phone_auto_graph_register(
     return ok;
 }
 
+// Check the requested dense Transformer layers against the local GGUF
+// before mutating HTP mappings. attn_q.weight is mandatory in both Qwen3
+// and Llama dense paths; the executor still validates all other weights.
+static bool rpc_local_model_layer_range_available(
+        const ggml_rpc_local_tensor_source & local,
+        uint32_t first, uint32_t count) {
+    return local.get_info && ggml_phone_owned::model_layer_range_available(
+        first, count, [&](uint32_t layer) {
+            char name[GGML_MAX_NAME] = {};
+            const int n = std::snprintf(name, sizeof(name),
+                                       "blk.%u.attn_q.weight", layer);
+            ggml_rpc_local_tensor_info info {};
+            return n > 0 && static_cast<size_t>(n) < sizeof(name) &&
+                   local.get_info(local.user_data, name, &info) &&
+                   info.nbytes > 0;
+        });
+}
+
 // Patch 30: PC model-load worker sends immutable Phone layer residency
 // before its own model finishes loading, outside the timed Prefill stage.
 static bool ggml_backend_rpc_phone_npu_weight_preload(
@@ -4376,8 +4394,7 @@ static bool ggml_backend_rpc_phone_npu_weight_preload(
     if (!backend || !ggml_backend_is_rpc(backend) ||
             (!reset_request &&
              (region >= ggml_phone_owned::k_wire_region_limit ||
-              first_layer >= 64 || layer_count == 0 ||
-              layer_count > 64 - first_layer))) {
+              !ggml_phone_owned::valid_model_layer_range(first_layer, layer_count)))) {
         return false;
     }
     auto * ctx = static_cast<ggml_backend_rpc_context *>(backend->context);
@@ -6163,7 +6180,8 @@ public:
             if (model_layers_env != nullptr && model_layers_env[0] != '\0') {
                 std::set<uint32_t> model_layers;
                 if (!ggml_phone_npu_serial::parse_regions(
-                        model_layers_env, model_layers) ||
+                        model_layers_env, model_layers,
+                        ggml_phone_owned::k_max_model_layers) ||
                         model_layers.empty()) {
                     throw std::runtime_error(
                         "GGML_RPC_PHONE_NPU_MODEL_LOAD_LAYERS expects "
@@ -7982,8 +8000,10 @@ bool rpc_server::phone_independent_probe(
             !local_tensor_source.get_info || !local_tensor_source.read ||
             request.repeats == 0 || request.repeats > 5 ||
             request.session >= phone_npu_executors.size() ||
-            depth == 0 || depth > 8 || w.layer >= 64 ||
-            depth > 64 - w.layer || w.total_tokens == 0 ||
+            depth == 0 || depth > 8 ||
+            !rpc_local_model_layer_range_available(
+                local_tensor_source, w.layer, depth) ||
+            w.total_tokens == 0 ||
             w.total_tokens > 256 || w.chunk_tokens != w.total_tokens) {
         GGML_LOG_ERROR("[HTP_INDEPENDENT_PROFILE] status=FAIL"
                        " reason=UNSUPPORTED_REQUEST_OR_LOCAL_GGUF\n");
@@ -8225,8 +8245,8 @@ bool rpc_server::phone_npu_weight_preload(
     const char * htp_env = std::getenv("GGML_RPC_PHONE_HTP_ONLY");
     if (!htp_env || std::strcmp(htp_env, "1") != 0 ||
             request.region >= ggml_phone_owned::k_wire_region_limit ||
-            request.first_layer >= 64 || request.layer_count == 0 ||
-            request.layer_count > 64 - request.first_layer ||
+            !ggml_phone_owned::valid_model_layer_range(
+                request.first_layer, request.layer_count) ||
             (!phone_npu_plan_controlled &&
              !ggml_phone_npu_serial::htp_region(
                  phone_npu_serial_regions, request.region)) ||
@@ -8236,6 +8256,16 @@ bool rpc_server::phone_npu_weight_preload(
             "[PHONE_NPU_EARLY_WEIGHTS] event=REJECT"
             " region=%u first_layer=%u layers=%u"
             " reason=HTP_ONLY_REGION_OR_GGUF_UNAVAILABLE status=FAIL\n",
+            request.region, request.first_layer, request.layer_count);
+        return false;
+    }
+
+    if (!rpc_local_model_layer_range_available(
+            local_tensor_source, request.first_layer, request.layer_count)) {
+        GGML_LOG_ERROR(
+            "[PHONE_NPU_EARLY_WEIGHTS] event=REJECT"
+            " region=%u first_layer=%u layers=%u"
+            " reason=LOCAL_GGUF_LAYER_RANGE_UNAVAILABLE status=FAIL\n",
             request.region, request.first_layer, request.layer_count);
         return false;
     }
@@ -8386,6 +8416,13 @@ bool rpc_server::phone_owned_plan_register(
         GGML_LOG_ERROR("[PHONE_OWNED_PLAN] event=REJECT run=%" PRIu64
                        " region=%u reason=%s\n",
                        plan.run_id, plan.region, reason);
+        return false;
+    }
+    if (htp_only_plan && !rpc_local_model_layer_range_available(
+            local_tensor_source, plan.layer, ggml_phone_owned::layer_count(plan))) {
+        GGML_LOG_ERROR("[PHONE_OWNED_PLAN] event=REJECT run=%" PRIu64
+                       " region=%u layer=%u reason=LOCAL_GGUF_LAYER_RANGE_UNAVAILABLE\n",
+                       plan.run_id, plan.region, plan.layer);
         return false;
     }
     std::vector<ggml_phone_owned::region_plan> child_plans;
