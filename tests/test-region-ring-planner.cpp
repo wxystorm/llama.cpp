@@ -592,7 +592,7 @@ int main() {
             phone_only, 40));
 
         // Exact 64-layer CPU-free 8-cycle layout is valid for forced APPLY.
-        // Automatic search remains limited to 2-4 cycles.
+        // Automatic search remains limited to 2-5 cycles.
         const auto eight_cycle = llama_region_ring_parse_apply_wide_layout(
             "G7,P1,G7,P1,G7,P1,G7,P1,G7,P1,G7,P1,G7,P1,G7,P1", 64);
         REQUIRE(eight_cycle.size() == 16);
@@ -606,6 +606,24 @@ int main() {
         REQUIRE(make_regions(forced_eight_cycle, 64, eight_rebuilt));
         REQUIRE(eight_rebuilt.size() == 16);
         REQUIRE(eight_rebuilt.back().layer_begin == 63);
+        // Forced 70B placement keeps all 27 stages, and does not widen the
+        // automatic Planner's 2..5 Cycle search or regenerate uniform shapes.
+        std::string gpu_phone_70b;
+        for (int i = 0; i < 13; ++i) {
+            if (i) { gpu_phone_70b += ","; }
+            gpu_phone_70b += "G5,P1";
+        }
+        gpu_phone_70b += ",G2";
+        candidate forced_70b;
+        forced_70b.cycles = 13;
+        forced_70b.xc = forced_70b.xg = forced_70b.xp = 64;
+        forced_70b.concrete_regions =
+            llama_region_ring_parse_apply_wide_layout(gpu_phone_70b, 80);
+        std::vector<llama_region_ring_region> rebuilt_70b;
+        REQUIRE(make_regions(forced_70b, 80, rebuilt_70b));
+        REQUIRE(rebuilt_70b.size() == 27);
+        REQUIRE(llama_region_ring_layout_string(rebuilt_70b) == gpu_phone_70b);
+        REQUIRE(k_runtime_max_cycles == 5);
         const auto pc_eight_cycle = llama_region_ring_parse_apply_wide_layout(
             "G7,C1,G7,C1,G7,C1,G7,C1,G7,C1,G7,C1,G7,C1,G7,C1", 64);
         candidate forced_pc_eight_cycle;
