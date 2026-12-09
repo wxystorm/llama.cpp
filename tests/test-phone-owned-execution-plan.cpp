@@ -1,4 +1,5 @@
 #include "../ggml/src/ggml-rpc/phone-owned-execution-plan.h"
+#include "../ggml/src/ggml-rpc/phone-npu-serial-policy.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,36 @@ int main() {
     const char * reason = nullptr;
     const region_plan a = make_plan();
     CHECK(validate(a, reason));
+    // 70B: model IDs 65, 71 and 77 are not wire Region IDs.
+    const auto has_80 = [](uint32_t layer) { return layer < 80; };
+    for (uint32_t layer : {65u, 71u, 77u}) {
+        CHECK(valid_model_layer_range(layer, 1));
+        CHECK(model_layer_range_available(layer, 1, has_80));
+        auto high = a;
+        high.version = k_htp_only_plan_version;
+        high.flags = flags_for_layers(1, true);
+        high.rope_type = k_rope_norm;
+        high.layer = layer;
+        high.region = 21 + (layer - 65) / 3;
+        CHECK(validate(high, reason));
+        CHECK(single_layer_plan(high, 0).layer == layer);
+    }
+    CHECK(model_layer_range_available(63, 17, has_80));
+    CHECK(!model_layer_range_available(79, 2, has_80));
+    CHECK(!model_layer_range_available(80, 1, has_80));
+    CHECK(!model_layer_range_available(65, 1,
+        [](uint32_t layer) { return layer < 64; }));
+    CHECK(!valid_model_layer_range(256, 1));
+    CHECK(!valid_model_layer_range(255, 2));
+    CHECK(valid_model_layer_range(255, 1));
+    CHECK(!valid_model_layer_range(UINT32_MAX, 1));
+    CHECK(!valid_model_layer_range(0, UINT32_MAX));
+    CHECK(!valid_model_layer_range(0, 0));
+    CHECK(!valid_model_layer_range(0, 65));
+    std::set<uint32_t> ids;
+    CHECK(!ggml_phone_npu_serial::parse_regions("65", ids));
+    CHECK(ggml_phone_npu_serial::parse_regions("65,71,77", ids, k_max_model_layers));
+    CHECK(ids.size() == 3 && ids.count(77) == 1);
     // Qwen3-32B: 5120 hidden features, 64 query heads, 128 head dim.
     auto wide = a;
     wide.region = 15;
