@@ -154,14 +154,10 @@ static void test_layout() {
         legacy_rejected = true;
     }
     check(legacy_rejected, "legacy parser unexpectedly accepts eight cycles");
-    bool ninth_rejected = false;
-    try {
-        (void) llama_region_ring_parse_apply_wide_layout(
-            eight_spec + ",G7,P1", 72);
-    } catch (const std::runtime_error &) {
-        ninth_rejected = true;
-    }
-    check(ninth_rejected, "forced layout accepted more than eight cycles");
+    const auto ninth = llama_region_ring_parse_apply_wide_layout(
+        eight_spec + ",G7,P1", 72);
+    check(ninth.size() == 18,
+          "forced layout should now accept a ninth cycle");
 
     // Consecutive NPU layers are a single logical Phone Region, not
     // three PC->Phone round trips. The Qwen3-32B G7,P3 case is 64 layers:
@@ -1858,11 +1854,106 @@ static void test_pc_phone_overlap_intervals() {
           "disjoint intervals counted as overlap");
 }
 
+// High-Cycle manual layouts must retain exact ownership, wire Region IDs,
+// GPU Bank parity, and dependency ordering without expanding auto search.
+static void test_extended_forced_cycles() {
+    std::string spec;
+    for (int i = 0; i < 13; ++i) {
+        if (!spec.empty()) { spec += ","; }
+        spec += "G5,P1";
+    }
+    spec += ",G2";
+    const auto regions = llama_region_ring_parse_apply_wide_layout(spec, 80);
+    check(regions.size() == 27 &&
+              llama_region_ring_layer_counts(regions) ==
+                  (std::array<int, 3>{0, 67, 13}),
+          "70B G5/P1 13-cycle exact layer ownership");
+    check(llama_region_ring_layout_string(regions) == spec &&
+              llama_region_ring_apply_topology_compatible(regions, 80) &&
+              regions.back().layer_begin == 78 &&
+              regions.back().layer_end == 80 &&
+              regions.back().device == llama_region_ring_device::GPU,
+          "70B GPU tail and topology round-trip");
+
+    // Exercise all 14 GPU regions, including the final G2, under the
+    // two-Bank drain gate. Each same-parity predecessor must be drained.
+    llama_region_ring_ready ready(regions, 192, 64, 0, true);
+    std::vector<std::vector<bool>> done(
+        regions.size(), std::vector<bool>(ready.n_chunks(), false));
+    size_t completed = 0;
+    while (!ready.all_done()) {
+        const auto job = ready.take();
+        check(job.has_value(), "13-cycle scheduler deadlocked");
+        check(job->region < regions.size() &&
+                  job->chunk < ready.n_chunks(),
+              "13-cycle scheduler index out of bounds");
+        check(!done[job->region][job->chunk],
+              "13-cycle scheduler duplicate task");
+        check(job->region == 0 || done[job->region - 1][job->chunk],
+              "13-cycle scheduler crossed upstream dependency");
+        check(job->chunk == 0 || done[job->region][job->chunk - 1],
+              "13-cycle scheduler crossed KV dependency");
+        if (regions[job->region].device == llama_region_ring_device::GPU &&
+                job->region >= 4) {
+            check(ready.region_done(job->region - 4),
+                  "13-cycle scheduler reused GPU Bank before drain");
+        }
+        done[job->region][job->chunk] = true;
+        ready.complete(*job);
+        ++completed;
+    }
+    check(completed == 27 * 3 && ready.finished() == completed,
+          "13-cycle scheduler did not complete all Region/Chunk tasks");
+
+    // Exercise the stage-count boundary, including the optional GPU
+    // tail that previously fell outside the 3*Cycle count check.
+    std::string max_spec;
+    for (int i = 0; i < LLAMA_REGION_RING_APPLY_MAX_CYCLES; ++i) {
+        if (!max_spec.empty()) { max_spec += ","; }
+        max_spec += "G1,C1,P1";
+    }
+    const int max_layers = 3 * LLAMA_REGION_RING_APPLY_MAX_CYCLES;
+    const auto max_regions = llama_region_ring_parse_apply_wide_layout(
+        max_spec + ",G1", max_layers + 1);
+    check(max_regions.size() == LLAMA_REGION_RING_APPLY_MAX_REGIONS &&
+              max_regions.size() <= 64,
+          "max cycles plus GPU tail must fit RPC Region IDs");
+
+    // Use a CPU-free layout so it exceeds the Cycle limit without
+    // exceeding the separate Stage-count limit.
+    std::string overflow;
+    for (int i = 0; i <= LLAMA_REGION_RING_APPLY_MAX_CYCLES; ++i) {
+        if (!overflow.empty()) { overflow += ","; }
+        overflow += "G1,P1";
+    }
+    bool rejected = false;
+    try {
+        (void) llama_region_ring_parse_apply_wide_layout(
+            overflow, 2 * (LLAMA_REGION_RING_APPLY_MAX_CYCLES + 1));
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    check(rejected, "forced layout accepted too many cycles");
+
+    // The all-three-device grammar can pass the legacy strict parser
+    // directly. It must not bypass the APPLY_WIDE Cycle limit either.
+    rejected = false;
+    try {
+        (void) llama_region_ring_parse_apply_wide_layout(
+            max_spec + ",G1,C1,P1", max_layers + 3);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    check(rejected, "strict G/C/P spelling bypassed forced Cycle limit");
+}
+
 int main() {
     std::fprintf(stderr, "[REGION_RING_TEST] begin\n");
     try {
         test_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] layout=PASS\n");
+        test_extended_forced_cycles();
+        std::fprintf(stderr, "[REGION_RING_TEST] extended_forced_cycles=PASS\n");
         test_gpg_wo_multi_cycle_ablation_layout();
         std::fprintf(stderr, "[REGION_RING_TEST] gpg_wo_multi_cycle=PASS\n");
         test_model_aware_default_layout();
