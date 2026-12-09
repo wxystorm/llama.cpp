@@ -21,7 +21,7 @@ static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT has changed - update RPC_PROTO
 // checks a conservative full-UBatch worst case with an 8 MiB margin before
 // starting a stream, so downstream tasks cannot deadlock behind a predecessor
 // blocked by the Phone queue. Update both endpoints together.
-#define GGML_RPC_PHONE_INPUT_STREAM_BUDGET_MIB 256
+#define GGML_RPC_PHONE_INPUT_STREAM_BUDGET_MIB 1024
 #define GGML_RPC_PHONE_INPUT_STREAM_MARGIN_MIB 8
 
 struct ggml_rpc_local_tensor_info {
