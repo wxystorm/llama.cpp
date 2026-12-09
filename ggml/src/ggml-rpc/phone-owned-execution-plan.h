@@ -19,6 +19,9 @@ static constexpr uint32_t k_multi_plan_version = 3;
 // canonical RPC/OpenCL Decode KV binding or PC-built Phone graph.
 static constexpr uint32_t k_htp_only_plan_version = 4;
 static constexpr uint32_t k_layer_count_shift = 16;
+// Model layer IDs and wire Region IDs are independent. Keep the existing
+// Plan's 256-layer protocol safety bound, not the historical 32B limit.
+static constexpr uint32_t k_max_model_layers = 256;
 static constexpr uint32_t k_max_phone_layers_per_region = 64;
 static constexpr uint32_t k_wire_region_limit = 64;
 static constexpr uint32_t k_internal_region_base = k_wire_region_limit;
@@ -35,6 +38,30 @@ static constexpr uint32_t k_max_regions =
     k_wire_region_limit * k_max_phone_layers_per_region;
 static constexpr uint32_t k_max_chunks = 4096;
 static constexpr uint64_t k_max_activation_bytes = 128ULL * 1024 * 1024;
+
+// Overflow-safe range check shared by preload, profiling and Plan registration.
+inline bool valid_model_layer_range(uint32_t first, uint32_t count) {
+    return first < k_max_model_layers && count > 0 &&
+           count <= k_max_phone_layers_per_region &&
+           count <= k_max_model_layers - first;
+}
+
+// The server also verifies every requested layer against its local GGUF
+// metadata (no tensor reads or allocations). This preserves the public
+// local-tensor-source ABI and rejects out-of-model ranges before mapping.
+template<class HasLayer>
+inline bool model_layer_range_available(uint32_t first, uint32_t count,
+                                        HasLayer has_layer) {
+    if (!valid_model_layer_range(first, count)) {
+        return false;
+    }
+    for (uint32_t offset = 0; offset < count; ++offset) {
+        if (!has_layer(first + offset)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct region_plan {
     uint32_t version = k_plan_version;
@@ -136,7 +163,7 @@ inline bool validate(const region_plan & p, const char * & reason) {
         valid_arch_flags &&
         layers >= 1 && layers <= k_max_phone_layers_per_region;
     if ((!legacy && !multi && !htp_only) ||
-            p.layer >= 256 || layers > 256 - p.layer ||
+            !valid_model_layer_range(p.layer, layers) ||
             p.rope_type != (is_llama_dense(p) ? k_rope_norm : k_rope_neox) ||
             p.kv_type != k_f16) {
         reason = "UNSUPPORTED_DENSE_PLAN_OR_FORMAT";
