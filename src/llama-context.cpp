@@ -2174,6 +2174,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    logit_lens_columns = 0;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2453,6 +2454,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
+        }
+
+        // Export the side projection with the usual decode output path. No eval callback
+        // or per-layer synchronization; only one-token logical batches are supported.
+        const char * lens_csv = std::getenv("LLAMA_LOGIT_LENS_CSV");
+        if (lens_csv && *lens_csv && n_tokens_all == 1 && n_outputs_all == 1 && res->t_logit_lens) {
+            auto * t = res->t_logit_lens;
+            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] == n_vocab && t->ne[2] == 1 && t->ne[3] == 1);
+            GGML_ASSERT(ggml_is_contiguous(t));
+            const size_t count = ggml_nelements(t);
+            if (logit_lens_output.size() != count) {
+                if (!logit_lens_output.empty()) { synchronize(); }
+                logit_lens_output.resize(count);
+            }
+            auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+            GGML_ASSERT(backend != nullptr);
+            ggml_backend_tensor_get_async(backend, t, logit_lens_output.data(), 0, ggml_nbytes(t));
+            logit_lens_columns = (int32_t) t->ne[1];
         }
 
         // extract logits
@@ -4713,6 +4732,11 @@ float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize();
 
     return ctx->get_logits();
+}
+
+const float * llama_get_logit_lens_logits(llama_context * ctx, int32_t * columns) {
+    ctx->synchronize();
+    return ctx->get_logit_lens_logits(columns);
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
