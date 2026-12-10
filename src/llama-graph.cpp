@@ -1417,6 +1417,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logit_lens  = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -1607,7 +1608,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     gf               (res->get_gf()) {
         res->set_params(params);
         const char * lens = std::getenv("LLAMA_LOGIT_LENS");
-        logit_lens_enabled = lens != nullptr && std::strcmp(lens, "1") == 0
+        const char * lens_csv = std::getenv("LLAMA_LOGIT_LENS_CSV");
+        logit_lens_enabled = ((lens != nullptr && std::strcmp(lens, "1") == 0) || (lens_csv && *lens_csv))
             && n_tokens == 1 && n_outputs == 1
             && (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_QWEN3MOE || model.arch == LLM_ARCH_LLAMA);
     }
@@ -1651,6 +1653,7 @@ void llm_graph_context::build_logit_lens() const {
     auto * lens_norm = build_norm(cols.front(), model.output_norm, nullptr, LLM_NORM_RMS, -1);
     auto * lens_logits = build_lora_mm(model.output, lens_norm, model.output_s);
     ggml_set_name(lens_logits, "logit_lens-batch");
+    res->t_logit_lens = lens_logits;
     ggml_set_output(lens_logits);
     ggml_build_forward_expand(gf, lens_logits);
 }
