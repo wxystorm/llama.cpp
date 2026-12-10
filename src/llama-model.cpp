@@ -3505,6 +3505,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add the LM head (if the context outputs logits)
     llm->build_logits();
 
+    // Independent, opt-in prediction probe after the ordinary LM head.
+    llm->build_logit_lens();
+
     // add backend sampling layers (if any)
     llm->build_sampling();
 
