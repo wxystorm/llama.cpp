@@ -93,3 +93,10 @@ python -u .\examples\logit-lens\run_sharegpt50.py `
 ```
 
 This measures up to 320 actual Decode positions per model (10 prompts, 32 positions). Use a new output directory for every run. Results: `layer_similarity.csv` (raw), `layer_similarity_labeled.csv` (dataset filenames), `summary/by_layer.csv` (ALL and by bucket, means and percentiles), `summary/by_prompt.csv`, and `summary/checks.csv`. Final-layer cosine with itself must be 1. That check and full layer counts validate the metric pipeline, not generation equivalence. Compare against prior no-probe output tokens if needed. Rank mode is unchanged when `--mode` is omitted.
+
+
+## Attention / FFN sublayer probe
+
+Use `--mode sublayer` with the same runner. At every one-token Decode position collect h0, post-attention residual ("ffn_inp") and post-FFN residual ("l_out") for all blocks. The geometry is computed between consecutive sublayer boundaries and against the original final hidden state. Additionally project both boundaries of the final 8 blocks, plus the preceding block's output, through the original final RMSNorm + LM Head in a single batch. The normal decoder and its sampling path are unchanged. Exact sampled-token ranks, not ground-truth labels, are recorded. Sampled-token ranks and final argmax differences are reported separately; the latter are retained as explicit warnings.
+
+Start with `--per-group 1 --n-predict 33` (5 prompts, up to 160 decode positions). Results: `sublayer.csv`, `sublayer_labeled.csv`, `summary/by_sublayer.csv` (all blocks), `summary/rank_by_sublayer.csv` (tail), and `summary/checks.csv`. Rank summary reports hit rates and paired new-hit/lost-hit fractions for each K between successive tail boundaries. Relative change and cosine proximity are descriptive, not causal measures of a sublayer's necessity. The auxiliary projection adds compute; timing is not a normal decoder benchmark. Existing rank and layer-sim modes remain unchanged.
