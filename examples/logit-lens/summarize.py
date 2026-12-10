@@ -15,6 +15,7 @@ def load(paths):
             for r in csv.DictReader(f):
                 for c in ("step","prompt_tokens","context_tokens","depth","total_layers","prefill_token_id","target_id","lens_top1","rank","is_eog"):
                     r[c] = int(r[c])
+                if r.get("raw_final_top1") not in (None, ""): r["raw_final_top1"] = int(r["raw_final_top1"])
                 key = (r["prompt_id"],r["step"],r["depth"])
                 g = groups[r["model"]]
                 if key in g: raise SystemExit(f"Duplicate observation: {r['model']} {key}")
@@ -34,7 +35,13 @@ def validate(g, name):
         if ds != expected or len({(r["target_id"],r["total_layers"],r["category"],r["prompt_tokens"],r["context_tokens"],r["prefill_token_id"],r["is_eog"]) for r in rs})!=1:
             raise SystemExit(f"Incomplete/inconsistent depths: {name} {pos}")
         last = [r for r in rs if r["depth"]==r["total_layers"]]
-        if len(last)!=1 or last[0]["rank"]!=1 or last[0]["target_id"]!=last[0]["lens_top1"]:
+        if len(last)!=1:
+            raise SystemExit(f"Missing final layer: {name} {pos}")
+        r=last[0]
+        # Server uses the actual sampled token, which may not be the raw greedy argmax.
+        # Compare the two independently computed final argmax values instead.
+        expected_top1=r.get("raw_final_top1",r["target_id"])
+        if r["lens_top1"]!=expected_top1 or ((r["rank"]==1)!=(r["target_id"]==r["lens_top1"])):
             raise SystemExit(f"Final-layer control failed: {name} {pos}")
     steps = defaultdict(list)
     for p,s in positions: steps[p].append(s)
@@ -80,7 +87,9 @@ def main():
             missing=len(target.keys() ^ b.keys())
             print(f"{name}: baseline token mismatches={diff}, unmatched positions={missing}")
             if diff or missing: raise SystemExit("Baseline mismatch; do not interpret results until resolved.")
-        checks.append({"model":name,"positions":len(target),"final_depth_hit_at_1":1,"baseline_checked":bool(a.baseline),
+        final_rows=[r for r in g.values() if r["depth"]==r["total_layers"]]
+        checks.append({"model":name,"positions":len(target),"final_depth_hit_at_1":sum(r["rank"]==1 for r in final_rows)/len(final_rows),
+                       "final_raw_argmax_agreement":1,"baseline_checked":bool(a.baseline),
                        "max_final_logit_abs_delta":max(float(r["final_check_max_abs"]) for r in g.values())})
         bucket=defaultdict(list); prompt_bucket=defaultdict(list)
         for r in g.values():
