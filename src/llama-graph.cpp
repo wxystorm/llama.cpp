@@ -1418,6 +1418,7 @@ void llm_graph_result::reset() {
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
     t_logit_lens  = nullptr;
+    t_logit_lens_aux = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
@@ -1613,7 +1614,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
             && n_tokens == 1 && n_outputs == 1
             && (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_QWEN3MOE || model.arch == LLM_ARCH_LLAMA);
         const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
-        layer_sim_enabled = logit_lens_enabled && lens_csv && *lens_csv && mode && std::strcmp(mode, "layer-sim") == 0;
+        sublayer_sim_enabled = logit_lens_enabled && lens_csv && *lens_csv && mode && std::strcmp(mode, "sublayer") == 0;
+        layer_sim_enabled = sublayer_sim_enabled || (logit_lens_enabled && lens_csv && *lens_csv && mode && std::strcmp(mode, "layer-sim") == 0);
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1623,10 +1625,15 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 
     // l_out is the residual stream after the entire Transformer block.
     // For the supported graph implementations it is exactly the next layer input.
-    if (logit_lens_enabled && il >= 0 && std::strcmp(name, "l_out") == 0) {
+    // ffn_inp is the post-attention residual, before FFN normalization.
+    if (logit_lens_enabled && il >= 0 && (std::strcmp(name, "l_out") == 0 ||
+                                          (sublayer_sim_enabled && std::strcmp(name, "ffn_inp") == 0))) {
         const int64_t depth = il + 1;
         const int64_t start = (n_layer + 1) / 2;
         if (layer_sim_enabled || (depth >= start && ((depth - start) % 4 == 0 || depth == n_layer))) {
+            if (sublayer_sim_enabled) {
+                GGML_ASSERT(logit_lens_states.size() == (size_t) (2 * il + (std::strcmp(name, "l_out") == 0 ? 1 : 0)));
+            }
             GGML_ASSERT(cur->ne[0] == n_embd && cur->ne[1] == 1 && cur->ne[2] == 1 && cur->ne[3] == 1);
             logit_lens_states.push_back(cur);
         }
@@ -1638,7 +1645,8 @@ void llm_graph_context::build_logit_lens() const {
         return;
     }
     const int64_t start = (n_layer + 1) / 2;
-    const int64_t expected = layer_sim_enabled ? n_layer : 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
+    const int64_t expected = layer_sim_enabled ? n_layer * (sublayer_sim_enabled ? 2 : 1)
+        : 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
     GGML_ASSERT((int64_t) logit_lens_states.size() == expected);
 
     // Concatenate by columns, retaining original activations via graph dependencies.
@@ -1663,12 +1671,25 @@ void llm_graph_context::build_logit_lens() const {
         cols = std::move(next);
     }
     if (layer_sim_enabled) {
-        // No intermediate RMSNorm / vocabulary projection in this mode.
+        // Export unnormalized residual geometry; optionally project the tail below.
         auto * states = cols.front();
         ggml_set_name(states, "layer_sim-batch");
         res->t_logit_lens = states;
         ggml_set_output(states);
         ggml_build_forward_expand(gf, states);
+        if (sublayer_sim_enabled) {
+            // Project the last 8 full blocks at both residual boundaries, including
+            // the preceding block output as a baseline (2*tail+1 columns).
+            const int64_t tail = std::min<int64_t>(8, n_layer);
+            const int64_t first = 2 * (n_layer - tail);
+            auto * tail_states = ggml_view_2d(ctx0, states, n_embd, 2*tail+1, states->nb[1], first*states->nb[1]);
+            auto * tail_norm = build_norm(tail_states, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+            auto * tail_logits = build_lora_mm(model.output, tail_norm, model.output_s);
+            ggml_set_name(tail_logits, "sublayer_logits-batch");
+            res->t_logit_lens_aux = tail_logits;
+            ggml_set_output(tail_logits);
+            ggml_build_forward_expand(gf, tail_logits);
+        }
         return;
     }
     auto * lens_norm = build_norm(cols.front(), model.output_norm, nullptr, LLM_NORM_RMS, -1);
