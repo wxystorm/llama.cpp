@@ -973,7 +973,8 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
-    ggml_tensor * t_logit_lens  = nullptr; // optional [n_vocab, sampled_depths] or [n_embd, n_layer+1]
+    ggml_tensor * t_logit_lens  = nullptr; // optional [n_vocab, sampled_depths] or [n_embd, state_count]
+    ggml_tensor * t_logit_lens_aux = nullptr; // optional tail sublayer vocabulary projection
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -1107,6 +1108,7 @@ struct llm_graph_context {
     // Opt-in single-token decode measurement; never changes the model output.
     bool logit_lens_enabled = false;
     bool layer_sim_enabled = false;
+    bool sublayer_sim_enabled = false;
     mutable std::vector<ggml_tensor *> logit_lens_states;
     void build_logit_lens() const;
 
