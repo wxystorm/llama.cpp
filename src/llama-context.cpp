@@ -2461,7 +2461,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const char * lens_csv = std::getenv("LLAMA_LOGIT_LENS_CSV");
         if (lens_csv && *lens_csv && n_tokens_all == 1 && n_outputs_all == 1 && res->t_logit_lens) {
             auto * t = res->t_logit_lens;
-            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] == n_vocab && t->ne[2] == 1 && t->ne[3] == 1);
+            const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+            const bool layer_sim = mode && std::strcmp(mode, "layer-sim") == 0;
+            const int64_t width = layer_sim ? llama_model_n_embd(&model) : n_vocab;
+            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[2] == 1 && t->ne[3] == 1);
             GGML_ASSERT(ggml_is_contiguous(t));
             const size_t count = ggml_nelements(t);
             if (logit_lens_output.size() != count) {
