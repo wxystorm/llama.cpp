@@ -1120,6 +1120,7 @@ private:
     server_metrics metrics;
 
     std::ofstream lens_csv;
+    bool lens_similarity = false;
     std::string lens_tag;
     std::vector<int32_t> lens_depths;
     uint64_t lens_requests = 0;
@@ -1363,13 +1364,20 @@ private:
             const char * tag = std::getenv("LLAMA_LOGIT_LENS_TAG");
             lens_tag = tag && *tag ? tag : params_base.model.get_name();
             const int32_t L = llama_model_n_layer(model_tgt);
-            for (int32_t d = (L + 1) / 2; d < L; d += 4) {
-                lens_depths.push_back(d);
+            const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+            lens_similarity = mode && std::string(mode) == "layer-sim";
+            if (lens_similarity) {
+                lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,layer,total_layers,cos_prev,cos_final,cos_prev_final,delta_cos_final,rel_update,norm_prev,norm_current,request_id,request_number\n";
+                SRV_INF("Layer similarity enabled: %s, %d layers (including input h0 in comparisons)\n", lens_path, L);
+            } else {
+                for (int32_t d = (L + 1) / 2; d < L; d += 4) {
+                    lens_depths.push_back(d);
+                }
+                lens_depths.push_back(L);
+                lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,depth,total_layers,prefill_token_id,target_id,lens_top1,rank,is_eog,final_check_max_abs,raw_final_top1,request_id,request_number\n";
+                SRV_INF("Logit Lens enabled: %s, %zu measured depths\n", lens_path, lens_depths.size());
             }
-            lens_depths.push_back(L);
-            lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,depth,total_layers,prefill_token_id,target_id,lens_top1,rank,is_eog,final_check_max_abs,raw_final_top1,request_id,request_number\n";
             lens_csv.flush();
-            SRV_INF("Logit Lens enabled: %s, %zu measured depths\n", lens_path, lens_depths.size());
         }
 
         try {
@@ -2456,8 +2464,13 @@ private:
     void send_final_response(server_slot & slot) {
         if (lens_csv.is_open()) {
             lens_csv.flush();
-            SRV_INF("[LENS] request_id=%d positions=%d positions_total=%" PRIu64 " final_control_mismatch=%" PRIu64 "\n",
-                slot.task->id, std::max(0, (int) slot.stats.n_gen - 1), lens_positions, lens_control_mismatch);
+            if (lens_similarity) {
+                SRV_INF("[LAYER_SIM] request_id=%d positions=%d positions_total=%" PRIu64 "\n",
+                    slot.task->id, std::max(0, (int) slot.stats.n_gen - 1), lens_positions);
+            } else {
+                SRV_INF("[LENS] request_id=%d positions=%d positions_total=%" PRIu64 " final_control_mismatch=%" PRIu64 "\n",
+                    slot.task->id, std::max(0, (int) slot.stats.n_gen - 1), lens_positions, lens_control_mismatch);
+            }
         }
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
@@ -4872,6 +4885,64 @@ private:
         return true;
     }
 
+    // Compare the original (pre-final-norm) block residual streams h0,...,hL.
+    void record_layer_similarity(server_slot & slot, const float * states, int32_t columns) {
+        const int32_t L = llama_model_n_layer(model_tgt);
+        const int32_t D = llama_model_n_embd(model_tgt);
+        if (!states || columns != L + 1 || D <= 0) {
+            throw std::runtime_error("Layer similarity missing or invalid hidden-state matrix");
+        }
+        auto quote_csv = [](const std::string & s) {
+            std::string result = "\"";
+            for (char c : s) { if (c == '"') { result += '"'; } result += c; }
+            return result + '"';
+        };
+        const std::string model_csv = quote_csv(lens_tag);
+        const float * final_h = states + (size_t) L * D;
+        std::vector<double> norms(columns), cos_to_final(columns);
+        for (int32_t i = 0; i < columns; ++i) {
+            const float * h = states + (size_t) i * D;
+            double sq = 0, dot = 0;
+            for (int32_t j = 0; j < D; ++j) {
+                if (!std::isfinite(h[j])) {
+                    throw std::runtime_error("Layer similarity found nonfinite activations");
+                }
+                sq += double(h[j]) * h[j];
+                dot += double(h[j]) * final_h[j];
+            }
+            norms[i] = std::sqrt(sq);
+            cos_to_final[i] = dot;
+            if (!(norms[i] > 0)) {
+                throw std::runtime_error("Layer similarity found zero-norm activations");
+            }
+        }
+        for (int32_t i = 0; i < columns; ++i) {
+            cos_to_final[i] = std::clamp(cos_to_final[i] / (norms[i] * norms[L]), -1.0, 1.0);
+        }
+        // Each row corresponds to the update performed by block i (h_{i-1} -> h_i).
+        for (int32_t i = 1; i <= L; ++i) {
+            const float * prev = states + (size_t) (i - 1) * D;
+            const float * cur  = states + (size_t) i * D;
+            double dot = 0, diff_sq = 0;
+            for (int32_t j = 0; j < D; ++j) {
+                dot += double(prev[j]) * cur[j];
+                const double delta = double(cur[j]) - prev[j];
+                diff_sq += delta * delta;
+            }
+            const double cos_prev = std::clamp(dot / (norms[i-1] * norms[i]), -1.0, 1.0);
+            const double rel_update = std::sqrt(diff_sq) / norms[i-1];
+            lens_csv << model_csv << ",request_" << slot.task->id << ",server," << slot.stats.n_gen - 1
+                << ',' << slot.task->n_tokens() << ',' << slot.prompt.n_tokens()
+                << ',' << i << ',' << L << ',' << cos_prev << ',' << cos_to_final[i]
+                << ',' << cos_to_final[i-1] << ',' << cos_to_final[i] - cos_to_final[i-1]
+                << ',' << rel_update << ',' << norms[i-1] << ',' << norms[i]
+                << ',' << slot.task->id << ',' << lens_requests << '\n';
+        }
+        ++lens_positions;
+        if (lens_positions % 16 == 0) { lens_csv.flush(); }
+        if (!lens_csv) { throw std::runtime_error("Layer similarity CSV write failed"); }
+    }
+
     // Called after the ordinary server sampler, with the actual accepted token.
     // Sampling has already synchronized the context; export adds no graph callback.
     void record_logit_lens(server_slot & slot, llama_token id, int32_t tok_idx, int32_t n_batch_tokens) {
@@ -4890,6 +4961,10 @@ private:
         }
         int32_t columns = 0;
         const float * z = llama_get_logit_lens_logits(slot.ctx_tgt, &columns);
+        if (lens_similarity) {
+            record_layer_similarity(slot, z, columns);
+            return;
+        }
         const float * final = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
         const int32_t V = llama_vocab_n_tokens(vocab);
         if (!z || !final || columns != (int32_t) lens_depths.size() || id < 0 || id >= V) {
