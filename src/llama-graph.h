@@ -1103,6 +1103,12 @@ struct llm_graph_context {
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
 
+    // Opt-in single-token decode measurement; never changes the model output.
+    bool logit_lens_enabled = false;
+    mutable std::vector<ggml_tensor *> logit_lens_states;
+    void build_logit_lens() const;
+
+
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
         return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
