@@ -49,3 +49,29 @@ python3 examples/logit-lens/summarize.py "$OUT/qwen3-14b.csv" --out-dir "$OUT/qw
 ```
 
 Repeat with distinct tags/output names for other models. Check logs for successful completion and actual counts before summarizing. For cross-model analysis pass multiple completed probe CSVs; optionally supply their matching --baseline CSVs for validation. Coverage includes token-weighted and prompt-weighted hit rates, actual context size, rank percentiles, and smallest measured K reaching 90/95/99%. Per-prompt and per-bucket results are preserved. An answer that terminates at prefill has zero decode positions and is reported in the run log, not the coverage CSV.
+
+
+## llama-server (original HTTP request scripts, Windows PowerShell)
+
+Build the standard server target in the same experiment branch. No changes to request JSON or client scripts are required.
+
+```powershell
+cmake --build build-logit-lens-win --config Release --target llama-server -j 8
+$OUT = ".\results\logit-lens"
+New-Item -ItemType Directory -Force $OUT | Out-Null
+$env:LLAMA_LOGIT_LENS_CSV = (Join-Path (Resolve-Path $OUT).Path "qwen3-14b-server.csv")
+$env:LLAMA_LOGIT_LENS_TAG = "qwen3-14b-server"
+& .\build-logit-lens-win\bin\Release\llama-server.exe -m D:\models\Qwen3-14B-Q4_K_M.gguf -ngl 12 -c 4096 -b 2048 -ub 2048 -t 8 --parallel 1 --no-cont-batching --no-cache-prompt --no-context-shift --temp 0 --port 8080
+```
+
+Use your actual model path, VRAM settings, port and existing request script. For greedy comparison ensure the actual request does not override temperature or apply other sampling penalties. For a sampled run use a different tag and report the actual sampling settings. Probe records the token selected by the real sampler, not a separate greedy prediction. No speculative decoding or multimodal/embedding requests. One active sequence only; backend sampling is disabled in measurement mode to retain raw logits. Server samples the first next token from prefill but excludes it: a request with n_predict=128 produces up to 127 measured positions (129 generates up to 128). Stop on EOS and do not force padding.
+
+The batch LM Head projection is exported through the normal asynchronous decode output path, without the standalone eval callback. Server timing still includes instrumentation, so it is not a normal decode or speculative speed benchmark. The CSV saves request_id, chronological request_number, actual prompt_tokens, raw_final_top1 and ranks. No guess at dataset filename: match request_number against the client's order when requests are sequential and there are no retries or extra generation requests. To group by original length buckets use the existing client's prompt/request log; server rows use category=server.
+
+After all requests finish, in another PowerShell (or after stopping server):
+
+```powershell
+python .\examples\logit-lens\summarize.py ".\results\logit-lens\qwen3-14b-server.csv" --out-dir ".\results\logit-lens\qwen3-14b-server-summary"
+```
+
+The summarizer independently checks final raw argmax agreement. With non-greedy sampling, the final layer's sampled-token hit@1 need not be 100%. CSV has one row per depth per generated position; request completion flushes the file. Do not reuse an existing output path. When restarting normal inference remove the variables: `Remove-Item Env:LLAMA_LOGIT_LENS_CSV, Env:LLAMA_LOGIT_LENS_TAG -ErrorAction SilentlyContinue`.
