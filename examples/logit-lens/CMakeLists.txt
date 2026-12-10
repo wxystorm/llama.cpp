@@ -1,0 +1,5 @@
+set(TARGET llama-logit-lens)
+add_executable(${TARGET} logit-lens.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ggml Threads::Threads)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+install(TARGETS ${TARGET} RUNTIME)
