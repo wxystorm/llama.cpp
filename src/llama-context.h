@@ -87,6 +87,10 @@ struct llama_context {
         if (columns) { *columns = logit_lens_columns; }
         return logit_lens_columns > 0 ? logit_lens_output.data() : nullptr;
     }
+    const float * get_logit_lens_aux_logits(int32_t * columns) const {
+        if (columns) { *columns = logit_lens_aux_columns; }
+        return logit_lens_aux_columns > 0 ? logit_lens_aux_output.data() : nullptr;
+    }
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -343,6 +347,8 @@ private:
     // Only exported in server Logit Lens mode. Reused host storage for one logical decode token.
     std::vector<float> logit_lens_output;
     int32_t logit_lens_columns = 0;
+    std::vector<float> logit_lens_aux_output;
+    int32_t logit_lens_aux_columns = 0;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
