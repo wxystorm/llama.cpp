@@ -25,7 +25,7 @@ def load(paths):
     if not groups: raise SystemExit("No observations.")
     return groups
 
-def validate(g, name):
+def validate(g, name, allow_final_mismatch=False):
     positions = defaultdict(list)
     for (p,s,d),r in g.items(): positions[p,s].append(r)
     expected = None
@@ -41,8 +41,11 @@ def validate(g, name):
         # Server uses the actual sampled token, which may not be the raw greedy argmax.
         # Compare the two independently computed final argmax values instead.
         expected_top1=r.get("raw_final_top1",r["target_id"])
-        if r["lens_top1"]!=expected_top1 or ((r["rank"]==1)!=(r["target_id"]==r["lens_top1"])):
-            raise SystemExit(f"Final-layer control failed: {name} {pos}")
+        # A rank/ID inconsistency is always a data error, even when allowing numerical argmax changes.
+        if any((x["rank"]==1)!=(x["target_id"]==x["lens_top1"]) for x in rs):
+            raise SystemExit(f"Rank/ID consistency failed: {name} {pos}")
+        if r["lens_top1"]!=expected_top1 and not (allow_final_mismatch and isinstance(r.get("raw_final_top1"),int)):
+            raise SystemExit(f"Final-layer control failed: {name} {pos}; inspect mismatch, then use --allow-final-mismatch for server data if appropriate.")
     steps = defaultdict(list)
     for p,s in positions: steps[p].append(s)
     for p,ss in steps.items():
@@ -75,11 +78,12 @@ def main():
     p.add_argument("csv",nargs="+",type=Path);p.add_argument("--out-dir",type=Path,required=True)
     p.add_argument("--baseline",nargs="+",type=Path,help="Baseline files, matching model tags")
     p.add_argument("--exclude-eog",action="store_true")
+    p.add_argument("--allow-final-mismatch",action="store_true",help="Keep server samples with independently computed final argmax mismatch; report counts and preserve raw ranks. Structural checks remain strict.")
     a=p.parse_args(); groups=load(a.csv); base=load(a.baseline) if a.baseline else {}
     a.out_dir.mkdir(parents=True,exist_ok=True)
-    coverage=[]; by_prompt=[]; checks=[]
+    coverage=[]; by_prompt=[]; checks=[]; mismatches=[]
     for name,g in sorted(groups.items()):
-        target=validate(g,name)
+        target=validate(g,name,a.allow_final_mismatch)
         if a.baseline:
             if name not in base: raise SystemExit(f"Missing baseline for {name}")
             b=validate(base[name],name)
@@ -88,8 +92,14 @@ def main():
             print(f"{name}: baseline token mismatches={diff}, unmatched positions={missing}")
             if diff or missing: raise SystemExit("Baseline mismatch; do not interpret results until resolved.")
         final_rows=[r for r in g.values() if r["depth"]==r["total_layers"]]
+        bad=[r for r in final_rows if r["lens_top1"]!=r.get("raw_final_top1",r["target_id"])]
+        if bad:
+            print(f"WARNING {name}: final argmax mismatches={len(bad)}/{len(final_rows)} ({len(bad)/len(final_rows):.3%}); all recorded ranks retained.")
+            for r in bad:
+                mismatches.append({k:r.get(k,"") for k in ("model","prompt_id","step","target_id","lens_top1","raw_final_top1","rank","final_check_max_abs")})
         checks.append({"model":name,"positions":len(target),"final_depth_hit_at_1":sum(r["rank"]==1 for r in final_rows)/len(final_rows),
-                       "final_raw_argmax_agreement":1,"baseline_checked":bool(a.baseline),
+                       "final_raw_argmax_agreement":1-len(bad)/len(final_rows),"final_raw_argmax_mismatches":len(bad),
+                       "baseline_checked":bool(a.baseline),
                        "max_final_logit_abs_delta":max(float(r["final_check_max_abs"]) for r in g.values())})
         bucket=defaultdict(list); prompt_bucket=defaultdict(list)
         for r in g.values():
@@ -101,7 +111,7 @@ def main():
             coverage.append(dict(model=name,depth=d,total_layers=L,depth_fraction=round(d/L,6),category=c,**metrics(rs)))
         for (L,d,c,pid),rs in sorted(prompt_bucket.items()):
             by_prompt.append(dict(model=name,depth=d,total_layers=L,depth_fraction=round(d/L,6),category=c,prompt_id=pid,**metrics(rs)))
-    write(a.out_dir/"coverage.csv",coverage);write(a.out_dir/"by_prompt.csv",by_prompt);write(a.out_dir/"checks.csv",checks)
+    write(a.out_dir/"coverage.csv",coverage);write(a.out_dir/"by_prompt.csv",by_prompt);write(a.out_dir/"checks.csv",checks);write(a.out_dir/"final_mismatches.csv",mismatches)
     print("Model | layers | N | hit@1 | hit@2 | hit@4 | hit@8 | hit@16 | hit@32 | hit@64 | P95 rank")
     for r in coverage:
         if r["category"]=="ALL":
