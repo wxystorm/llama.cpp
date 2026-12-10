@@ -99,8 +99,12 @@ def main():
                           data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                           headers={"Content-Type": "application/json; charset=utf-8"})
                     start = time.monotonic()
-                    with opener.open(req, timeout=a.request_timeout) as res:
-                        result = json.load(res)
+                    try:
+                        with opener.open(req, timeout=a.request_timeout) as res:
+                            result = json.load(res)
+                    except urllib.error.HTTPError as exc:
+                        detail = exc.read().decode("utf-8", errors="replace")
+                        raise RuntimeError(f"HTTP {exc.code} for {path.name}: {detail}; see {log_path}") from exc
                     if "error" in result:
                         raise RuntimeError(f"request failed: {result['error']}")
                     t = result.get("timings", {})

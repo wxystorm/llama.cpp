@@ -5028,8 +5028,12 @@ private:
         const int32_t L = llama_model_n_layer(model_tgt);
         const int32_t V = llama_vocab_n_tokens(vocab);
         const float * raw = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
-        if (!z || !raw || columns != (int32_t) (4*lens_depths.size()+1) || id < 0 || id >= V) {
-            throw std::runtime_error("Skip-tail missing or invalid logits matrix");
+        const int32_t expected_cols = (int32_t) (4*lens_depths.size()+1);
+        if (!z || !raw || columns != expected_cols || id < 0 || id >= V) {
+            throw std::runtime_error(string_format(
+                "Skip-tail invalid logits matrix: probe=%s raw=%s columns=%d expected=%d tail=%d depths=%zu token=%d vocab=%d step=%d tok_idx=%d",
+                z ? "present" : "null", raw ? "present" : "null", columns, expected_cols,
+                lens_tail_layers, lens_depths.size(), id, V, (int) slot.stats.n_gen-1, tok_idx));
         }
         int32_t raw_top1=0;
         for (int32_t v=0; v<V; ++v) {

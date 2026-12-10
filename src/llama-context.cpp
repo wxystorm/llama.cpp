@@ -2460,6 +2460,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // Export the side projection with the usual decode output path. No eval callback
         // or per-layer synchronization; only one-token logical batches are supported.
         const char * lens_csv = std::getenv("LLAMA_LOGIT_LENS_CSV");
+        const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+        if (lens_csv && *lens_csv && lens_mode && std::strcmp(lens_mode, "skip-tail") == 0 &&
+                n_tokens_all == 1 && (!res->t_logit_lens || n_outputs_all != 1)) {
+            LLAMA_LOG_ERROR("%s: [SKIP_TAIL] missing probe graph output: tokens=%u outputs=%u graph_tensor=%s\n",
+                    __func__, (unsigned) n_tokens_all, (unsigned) n_outputs_all, res->t_logit_lens ? "present" : "null");
+        }
         if (lens_csv && *lens_csv && n_tokens_all == 1 && n_outputs_all == 1 && res->t_logit_lens) {
             auto * t = res->t_logit_lens;
             const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
