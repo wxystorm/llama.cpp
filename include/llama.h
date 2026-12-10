@@ -1148,8 +1148,9 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
-    // Experimental Logit Lens matrix from the last single-token logical decode batch.
-    // Enabled by LLAMA_LOGIT_LENS_CSV; layout [columns][n_vocab]. NULL if unavailable.
+    // Experimental probe matrix from the last single-token logical decode batch.
+    // Enabled by LLAMA_LOGIT_LENS_CSV; layout [columns][n_vocab], or [n_layer+1][n_embd]
+    // in LLAMA_LOGIT_LENS_MODE=layer-sim. NULL if unavailable.
     // Pointer remains valid until the next decode or context destruction.
     LLAMA_API const float * llama_get_logit_lens_logits(struct llama_context * ctx, int32_t * columns);
 
