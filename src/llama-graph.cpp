@@ -1612,6 +1612,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
         logit_lens_enabled = ((lens != nullptr && std::strcmp(lens, "1") == 0) || (lens_csv && *lens_csv))
             && n_tokens == 1 && n_outputs == 1
             && (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_QWEN3MOE || model.arch == LLM_ARCH_LLAMA);
+        const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+        layer_sim_enabled = logit_lens_enabled && lens_csv && *lens_csv && mode && std::strcmp(mode, "layer-sim") == 0;
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
@@ -1624,7 +1626,7 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (logit_lens_enabled && il >= 0 && std::strcmp(name, "l_out") == 0) {
         const int64_t depth = il + 1;
         const int64_t start = (n_layer + 1) / 2;
-        if (depth >= start && ((depth - start) % 4 == 0 || depth == n_layer)) {
+        if (layer_sim_enabled || (depth >= start && ((depth - start) % 4 == 0 || depth == n_layer))) {
             GGML_ASSERT(cur->ne[0] == n_embd && cur->ne[1] == 1 && cur->ne[2] == 1 && cur->ne[3] == 1);
             logit_lens_states.push_back(cur);
         }
@@ -1636,12 +1638,22 @@ void llm_graph_context::build_logit_lens() const {
         return;
     }
     const int64_t start = (n_layer + 1) / 2;
-    const int64_t expected = 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
+    const int64_t expected = layer_sim_enabled ? n_layer : 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
     GGML_ASSERT((int64_t) logit_lens_states.size() == expected);
 
     // Concatenate by columns, retaining original activations via graph dependencies.
     // Balanced concatenation avoids repeatedly copying a growing matrix.
     auto cols = logit_lens_states;
+    if (layer_sim_enabled) {
+        // Original residual stream entering layer 1, before block updates.
+        auto * h0 = res->get_layer_inp(0);
+        GGML_ASSERT(h0 && h0->ne[0] == n_embd && h0->ne[1] == 1 && h0->ne[2] == 1 && h0->ne[3] == 1);
+        cols.insert(cols.begin(), h0);
+        // Use F32 for both CPU and device graph outputs and host metric arithmetic.
+        for (auto * & h : cols) {
+            if (h->type != GGML_TYPE_F32) { h = ggml_cast(ctx0, h, GGML_TYPE_F32); }
+        }
+    }
     while (cols.size() > 1) {
         std::vector<ggml_tensor *> next;
         next.reserve((cols.size() + 1) / 2);
@@ -1649,6 +1661,15 @@ void llm_graph_context::build_logit_lens() const {
             next.push_back(i + 1 < cols.size() ? ggml_concat(ctx0, cols[i], cols[i + 1], 1) : cols[i]);
         }
         cols = std::move(next);
+    }
+    if (layer_sim_enabled) {
+        // No intermediate RMSNorm / vocabulary projection in this mode.
+        auto * states = cols.front();
+        ggml_set_name(states, "layer_sim-batch");
+        res->t_logit_lens = states;
+        ggml_set_output(states);
+        ggml_build_forward_expand(gf, states);
+        return;
     }
     auto * lens_norm = build_norm(cols.front(), model.output_norm, nullptr, LLM_NORM_RMS, -1);
     auto * lens_logits = build_lora_mm(model.output, lens_norm, model.output_s);
