@@ -75,3 +75,21 @@ python .\examples\logit-lens\summarize.py ".\results\logit-lens\qwen3-14b-server
 ```
 
 The summarizer independently checks final raw argmax agreement. With non-greedy sampling, the final layer's sampled-token hit@1 need not be 100%. CSV has one row per depth per generated position; request completion flushes the file. Do not reuse an existing output path. When restarting normal inference remove the variables: `Remove-Item Env:LLAMA_LOGIT_LENS_CSV, Env:LLAMA_LOGIT_LENS_TAG -ErrorAction SilentlyContinue`.
+
+
+## Per-layer hidden-state geometry (no extra LM Head)
+
+Use the same runner with `--mode layer-sim`. This exports the input residual stream h0 and the output of every Transformer block for one-token Decode, then computes cosine similarity to adjacent and final states, relative L2 update, norm, and progress toward final-state cosine. The ordinary output head remains intact; no intermediate vocabulary projections are run. These geometry metrics do not themselves measure information or causal layer importance.
+
+```powershell
+python -u .\examples\logit-lens\run_sharegpt50.py `
+  --mode layer-sim `
+  --server-exe ".\build-logit-lens-win\bin\Release\llama-server.exe" `
+  --model "D:\models\Qwen3-14B-Q4_K_M.gguf" `
+  --prompt-dir "E:\llama\datasets\sharegpt\sharegpt50_short" `
+  --out ".\results\logit-lens\qwen3-14b-layer-sim" `
+  --ngl 12 --ctx 4096 --batch 2048 --ubatch 2048 --threads 8 `
+  --port 18080 --per-group 2 --n-predict 33
+```
+
+This measures up to 320 actual Decode positions per model (10 prompts, 32 positions). Use a new output directory for every run. Results: `layer_similarity.csv` (raw), `layer_similarity_labeled.csv` (dataset filenames), `summary/by_layer.csv` (ALL and by bucket, means and percentiles), `summary/by_prompt.csv`, and `summary/checks.csv`. Final-layer cosine with itself must be 1. That check and full layer counts validate the metric pipeline, not generation equivalence. Compare against prior no-probe output tokens if needed. Rank mode is unchanged when `--mode` is omitted.
