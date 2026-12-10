@@ -2175,6 +2175,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     logit_lens_columns = 0;
+    logit_lens_aux_columns = 0;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2462,7 +2463,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (lens_csv && *lens_csv && n_tokens_all == 1 && n_outputs_all == 1 && res->t_logit_lens) {
             auto * t = res->t_logit_lens;
             const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
-            const bool layer_sim = mode && std::strcmp(mode, "layer-sim") == 0;
+            const bool layer_sim = mode && (std::strcmp(mode, "layer-sim") == 0 || std::strcmp(mode, "sublayer") == 0);
             const int64_t width = layer_sim ? llama_model_n_embd(&model) : n_vocab;
             GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[2] == 1 && t->ne[3] == 1);
             GGML_ASSERT(ggml_is_contiguous(t));
@@ -2475,6 +2476,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             GGML_ASSERT(backend != nullptr);
             ggml_backend_tensor_get_async(backend, t, logit_lens_output.data(), 0, ggml_nbytes(t));
             logit_lens_columns = (int32_t) t->ne[1];
+            if (auto * aux = res->t_logit_lens_aux) {
+                GGML_ASSERT(aux->type == GGML_TYPE_F32 && aux->ne[0] == n_vocab && aux->ne[2] == 1 && aux->ne[3] == 1);
+                GGML_ASSERT(ggml_is_contiguous(aux));
+                const size_t aux_count = ggml_nelements(aux);
+                if (logit_lens_aux_output.size() != aux_count) {
+                    if (!logit_lens_aux_output.empty()) { synchronize(); }
+                    logit_lens_aux_output.resize(aux_count);
+                }
+                auto aux_backend = ggml_backend_sched_get_tensor_backend(sched.get(), aux);
+                GGML_ASSERT(aux_backend != nullptr);
+                ggml_backend_tensor_get_async(aux_backend, aux, logit_lens_aux_output.data(), 0, ggml_nbytes(aux));
+                logit_lens_aux_columns = (int32_t) aux->ne[1];
+            }
         }
 
         // extract logits
@@ -4740,6 +4754,11 @@ float * llama_get_logits(llama_context * ctx) {
 const float * llama_get_logit_lens_logits(llama_context * ctx, int32_t * columns) {
     ctx->synchronize();
     return ctx->get_logit_lens_logits(columns);
+}
+
+const float * llama_get_logit_lens_aux_logits(llama_context * ctx, int32_t * columns) {
+    ctx->synchronize();
+    return ctx->get_logit_lens_aux_logits(columns);
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
