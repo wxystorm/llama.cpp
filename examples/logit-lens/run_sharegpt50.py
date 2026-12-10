@@ -21,7 +21,7 @@ def main():
     p.add_argument("--prompt-dir", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--tag", default=None)
-    p.add_argument("--mode", choices=("rank","layer-sim","sublayer"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
+    p.add_argument("--mode", choices=("rank","layer-sim","sublayer","skip-tail"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
@@ -41,7 +41,7 @@ def main():
     prompts = [(g, data / f"prompt_{g}_{i:02d}.txt") for g in GROUPS for i in range(1, a.per_group + 1)]
     for _, f in prompts:
         if not f.is_file(): p.error(f"missing prompt: {f}")
-    stem = {"rank":"ranks","layer-sim":"layer_similarity","sublayer":"sublayer"}[a.mode]
+    stem = {"rank":"ranks","layer-sim":"layer_similarity","sublayer":"sublayer","skip-tail":"skip_tail"}[a.mode]
     ranks, requests, log_path, summary, labeled = (out / x for x in (stem + ".csv", "requests.csv", "server.log", "summary", stem + "_labeled.csv"))
     if any(x.exists() for x in (ranks, requests, log_path, summary, labeled)):
         p.error(f"existing run artifacts at {out}; choose another --out")
@@ -61,6 +61,8 @@ def main():
            "-b", str(a.batch), "-ub", str(a.ubatch), "-t", str(a.threads),
            "--parallel", "1", "--no-cont-batching", "--no-cache-prompt",
            "--no-context-shift", "--temp", "0", "--host", "127.0.0.1", "--port", str(a.port)]
+    if a.mode == "skip-tail":
+        cmd += ["--kv-unified", "-ctk", "f16", "-ctv", "f16", "-fa", "on"]
     base = f"http://127.0.0.1:{a.port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     print("Server:", subprocess.list2cmdline(cmd), flush=True)
@@ -121,7 +123,7 @@ def main():
     # Preserve the raw server CSV and label a separate copy for per-group analysis.
     with ranks.open(encoding="utf-8", newline="") as src, labeled.open("w", encoding="utf-8", newline="") as dst:
         reader = csv.DictReader(src)
-        required = {"rank":"rank","layer-sim":"cos_prev","sublayer":"point"}[a.mode]
+        required = {"rank":"rank","layer-sim":"cos_prev","sublayer":"point","skip-tail":"path"}[a.mode]
         if not reader.fieldnames or "request_number" not in reader.fieldnames or required not in reader.fieldnames:
             raise RuntimeError("unexpected probe CSV format; rebuild the updated server")
         writer = csv.DictWriter(dst, fieldnames=reader.fieldnames)
@@ -137,7 +139,7 @@ def main():
             seen.add(index)
             writer.writerow(row)
         print(f"Probe observations available for {len(seen)}/{len(prompts)} prompts", flush=True)
-    summary_script = {"rank":"summarize.py","layer-sim":"summarize_similarity.py","sublayer":"summarize_sublayer.py"}[a.mode]
+    summary_script = {"rank":"summarize.py","layer-sim":"summarize_similarity.py","sublayer":"summarize_sublayer.py","skip-tail":"summarize_skip_tail.py"}[a.mode]
     subprocess.run([sys.executable, str(Path(__file__).resolve().with_name(summary_script)),
                     str(labeled), "--out-dir", str(summary)], check=True)
     print("Completed:", out, flush=True)

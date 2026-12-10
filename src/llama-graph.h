@@ -1109,6 +1109,8 @@ struct llm_graph_context {
     bool logit_lens_enabled = false;
     bool layer_sim_enabled = false;
     bool sublayer_sim_enabled = false;
+    bool skip_lens_enabled = false; // dense Qwen3: original tail weights on early residuals
+
     mutable std::vector<ggml_tensor *> logit_lens_states;
     void build_logit_lens() const;
 

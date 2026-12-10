@@ -1122,6 +1122,7 @@ private:
     std::ofstream lens_csv;
     bool lens_similarity = false;
     bool lens_sublayer = false;
+    bool lens_skip_tail = false;
     std::string lens_tag;
     std::vector<int32_t> lens_depths;
     uint64_t lens_requests = 0;
@@ -1226,6 +1227,13 @@ private:
         const char * lens_path = std::getenv("LLAMA_LOGIT_LENS_CSV");
         const bool lens_enabled = lens_path && *lens_path;
         if (lens_enabled) {
+            const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+            if (lens_mode && std::string(lens_mode) == "skip-tail") {
+                // One physical stream; private KV replacement uses physical cell indices.
+                params_base.kv_unified = true;
+                params_base.cache_type_k = GGML_TYPE_F16;
+                params_base.cache_type_v = GGML_TYPE_F16;
+            }
             const bool spec_enabled = params_base.speculative.has_dft() ||
                 std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
                     [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
@@ -1366,9 +1374,21 @@ private:
             lens_tag = tag && *tag ? tag : params_base.model.get_name();
             const int32_t L = llama_model_n_layer(model_tgt);
             const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+            lens_skip_tail = mode && std::string(mode) == "skip-tail";
             lens_sublayer = mode && std::string(mode) == "sublayer";
             lens_similarity = lens_sublayer || (mode && std::string(mode) == "layer-sim");
-            if (lens_sublayer) {
+            if (lens_skip_tail) {
+                if (architecture != "qwen3" || L < 16) {
+                    SRV_ERR("%s", "Skip-tail requires dense Qwen3 with at least 16 layers\n");
+                    return false;
+                }
+                lens_depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-2};
+                for (auto & d : lens_depths) { d = std::min(d, L-2); }
+                std::sort(lens_depths.begin(), lens_depths.end());
+                lens_depths.erase(std::unique(lens_depths.begin(), lens_depths.end()), lens_depths.end());
+                lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,depth,total_layers,path,target_id,lens_top1,rank,raw_final_top1,control_max_abs,control_vs_batched_abs,request_id,request_number\n";
+                SRV_INF("Skip-tail enabled: %d blocks, %zu depths, private current KV\n", L, lens_depths.size());
+            } else if (lens_sublayer) {
                 lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,layer,part,point,total_layers,cos_prev,cos_final,cos_prev_final,delta_cos_final,rel_update,norm_prev,norm_current,target_id,lens_top1,rank,raw_final_top1,final_check_max_abs,request_id,request_number\n";
                 SRV_INF("Sublayer probe enabled: %s, %d blocks, tail Top-K projection\n", lens_path, L);
             } else if (lens_similarity) {
@@ -4997,6 +5017,58 @@ private:
         if (!lens_csv) { throw std::runtime_error("Layer similarity CSV write failed"); }
     }
 
+    void record_skip_tail(server_slot & slot, const float * z, int32_t columns, llama_token id, int32_t tok_idx) {
+        const int32_t L = llama_model_n_layer(model_tgt);
+        const int32_t V = llama_vocab_n_tokens(vocab);
+        const float * raw = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+        if (!z || !raw || columns != (int32_t) (3*lens_depths.size()+1) || id < 0 || id >= V) {
+            throw std::runtime_error("Skip-tail missing or invalid logits matrix");
+        }
+        int32_t raw_top1=0;
+        for (int32_t v=0; v<V; ++v) {
+            if (!std::isfinite(raw[v])) { throw std::runtime_error("Nonfinite original logits"); }
+            if (raw[v]>raw[raw_top1]) { raw_top1=v; }
+        }
+        std::string model_csv = "\"";
+        for (char ch : lens_tag) { if (ch=='"') { model_csv+='"'; } model_csv+=ch; }
+        model_csv+='"';
+        for (int32_t col=0; col<columns; ++col) {
+            const bool final = col == columns-1;
+            const int32_t depth = final ? L : lens_depths[col/3];
+            const char * path = final ? "true_final" : (col%3==0 ? "direct" : col%3==1 ? "tail_ffn" : "tail_full");
+            const bool control = final || (depth==L-2 && col%3==2);
+            const float * scores=z+(size_t)col*V;
+            int32_t rank=1, top1=0;
+            double delta=0, delta_batched=0;
+            const float * batched_final=z+(size_t)(columns-1)*V;
+            for (int32_t v=0; v<V; ++v) {
+                if (!std::isfinite(scores[v])) { throw std::runtime_error("Nonfinite skip-tail logits"); }
+                if (scores[v]>scores[top1]) { top1=v; }
+                if (scores[v]>scores[id] || (scores[v]==scores[id] && v<id)) { ++rank; }
+                if (control) {
+                    delta=std::max(delta, std::abs(double(scores[v])-raw[v]));
+                    if (!std::isfinite(batched_final[v])) { throw std::runtime_error("Nonfinite batched final logits"); }
+                    delta_batched=std::max(delta_batched, std::abs(double(scores[v])-batched_final[v]));
+                }
+            }
+            if (control && top1!=raw_top1) {
+                ++lens_control_mismatch;
+                SRV_WRN("[SKIP_TAIL] control mismatch path=%s depth=%d request=%d step=%d raw=%d probe=%d delta=%g\n",
+                        path, depth, slot.task->id, (int)slot.stats.n_gen-1, raw_top1, top1, delta);
+            }
+            lens_csv << model_csv << ",request_" << slot.task->id << ",server," << slot.stats.n_gen-1
+                << ',' << slot.task->n_tokens() << ',' << slot.prompt.n_tokens()
+                << ',' << depth << ',' << L << ',' << path << ',' << id << ',' << top1 << ',' << rank << ',' << raw_top1 << ',';
+            if (control) { lens_csv << delta; }
+            lens_csv << ',';
+            if (control) { lens_csv << delta_batched; }
+            lens_csv << ',' << slot.task->id << ',' << lens_requests << '\n';
+        }
+        ++lens_positions;
+        if (lens_positions%16==0) { lens_csv.flush(); }
+        if (!lens_csv) { throw std::runtime_error("Skip-tail CSV write failed"); }
+    }
+
     // Called after the ordinary server sampler, with the actual accepted token.
     // Sampling has already synchronized the context; export adds no graph callback.
     void record_logit_lens(server_slot & slot, llama_token id, int32_t tok_idx, int32_t n_batch_tokens) {
@@ -5015,6 +5087,10 @@ private:
         }
         int32_t columns = 0;
         const float * z = llama_get_logit_lens_logits(slot.ctx_tgt, &columns);
+        if (lens_skip_tail) {
+            record_skip_tail(slot, z, columns, id, tok_idx);
+            return;
+        }
         if (lens_similarity) {
             record_layer_similarity(slot, z, columns, id, tok_idx);
             return;

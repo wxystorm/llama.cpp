@@ -1,4 +1,7 @@
 #include "models.h"
+#include "llama-kv-cache.h"
+#include "llama-impl.h"
+#include <algorithm>
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -147,6 +150,90 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         inpL = cur;
     }
     cur = inpL;
+
+    if (skip_lens_enabled) {
+        // The main graph is unchanged. Build additional speculative paths using
+        // original historical KV and private copies for the current token.
+        GGML_ASSERT(n_tokens == 1 && n_outputs == 1 && n_layer >= 16 && cparams.kv_unified);
+        const auto * kv = inp_attn->mctx;
+        const int L = n_layer;
+        std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-2};
+        for (auto & d : depths) { d = std::min(d, L-2); }
+        std::sort(depths.begin(), depths.end());
+        depths.erase(std::unique(depths.begin(), depths.end()), depths.end());
+
+        auto private_kv = [&](ggml_tensor * cache, ggml_tensor * current, int il, bool transposed) {
+            // All indices refer to the same physical cells in the unified cache.
+            // Materialize a new tensor even when the cache view is contiguous.
+            // SET_ROWS writes ONLY into that new allocation, never into the real cache.
+            if (transposed) {
+                cache = ggml_permute(ctx0, cache, 2, 1, 0, 3);
+            }
+            GGML_ASSERT(cache->ne[3] == 1 && current->ne[2] == 1 && current->ne[3] == 1);
+            GGML_ASSERT(cache->ne[0] == current->ne[0] && cache->ne[1] == current->ne[1]);
+            GGML_ASSERT(cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_F32);
+            const int64_t D = cache->ne[0], H = cache->ne[1], N = cache->ne[2];
+            auto * scratch = ggml_cont(ctx0, cache);
+            cb(scratch, "skip_tail_private_kv", il);
+            scratch = ggml_reshape_2d(ctx0, scratch, D*H, N);
+            auto * row = ggml_cont_2d(ctx0, current, D*H, 1);
+            auto * written = ggml_set_rows(ctx0, scratch, row, inp_attn->get_k_idxs());
+            return ggml_reshape_4d(ctx0, written, D, H, N, 1);
+        };
+
+        auto tail_ffn = [&](ggml_tensor * h, int il) {
+            const auto & layer = model.layers[il];
+            auto * z = build_norm(h, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+            z = build_ffn(z,
+                    layer.ffn_up,   nullptr, layer.ffn_up_s,
+                    layer.ffn_gate, nullptr, layer.ffn_gate_s,
+                    layer.ffn_down, nullptr, layer.ffn_down_s,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            return build_cvec(ggml_add(ctx0, h, z), il);
+        };
+        auto tail_block = [&](ggml_tensor * h, int il) {
+            const auto & layer = model.layers[il];
+            auto * norm = build_norm(h, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+            auto [q, k, v] = build_qkv(layer, norm, n_embd_head, n_head, n_head_kv, il);
+            q = build_rope(build_norm(q, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il), inp_pos, il);
+            k = build_rope(build_norm(k, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il), inp_pos, il);
+
+            if (inp_attn->self_k_rot[il]) {
+                q = llama_mul_mat_hadamard(ctx0, q, inp_attn->self_k_rot[il]);
+                k = llama_mul_mat_hadamard(ctx0, k, inp_attn->self_k_rot[il]);
+            }
+            if (inp_attn->self_v_rot[il]) {
+                v = llama_mul_mat_hadamard(ctx0, v, inp_attn->self_v_rot[il]);
+            }
+            auto * k_cache = kv->get_k(ctx0, il);
+            auto * v_cache = kv->get_v(ctx0, il);
+            k = private_kv(k_cache, k, il, false);
+            v = private_kv(v_cache, v, il, v_cache->nb[1] > v_cache->nb[2]);
+            auto * a = build_attn_mha(q, k, v, nullptr, inp_attn->self_attn_mask.raw,
+                    inp_attn->self_attn_mask.rows, nullptr, nullptr, 0, 1.0f/sqrtf(float(n_embd_head)), il);
+            if (inp_attn->self_v_rot[il]) {
+                a = llama_mul_mat_hadamard(ctx0, a, inp_attn->self_v_rot[il]);
+            }
+            a = build_lora_mm(layer.wo, a, layer.wo_s);
+            if (layer.wo_b) { a = ggml_add(ctx0, a, layer.wo_b); }
+            return tail_ffn(ggml_add(ctx0, h, a), il);
+        };
+
+        // For depth d, t_layer_inp[d] is the original output after d blocks.
+        // Three predictions per depth: direct, tail FFNs, full tail (private KV).
+        // L-2/full tail is a positive control: no blocks actually skipped.
+        for (int d : depths) {
+            auto * h = res->get_layer_inp(d);
+            GGML_ASSERT(h && h->ne[1] == 1);
+            logit_lens_states.push_back(h);
+            auto * f = tail_ffn(tail_ffn(h, L-2), L-1);
+            logit_lens_states.push_back(f);
+            auto * a = tail_block(tail_block(h, L-2), L-1);
+            logit_lens_states.push_back(a);
+        }
+        // Original final residual supplies a batched-head numerical control.
+        logit_lens_states.push_back(cur);
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

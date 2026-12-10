@@ -1614,6 +1614,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
             && n_tokens == 1 && n_outputs == 1
             && (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_QWEN3MOE || model.arch == LLM_ARCH_LLAMA);
         const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+        skip_lens_enabled = logit_lens_enabled && model.arch == LLM_ARCH_QWEN3 && lens_csv && *lens_csv && mode && std::strcmp(mode, "skip-tail") == 0;
         sublayer_sim_enabled = logit_lens_enabled && lens_csv && *lens_csv && mode && std::strcmp(mode, "sublayer") == 0;
         layer_sim_enabled = sublayer_sim_enabled || (logit_lens_enabled && lens_csv && *lens_csv && mode && std::strcmp(mode, "layer-sim") == 0);
     }
@@ -1626,7 +1627,7 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     // l_out is the residual stream after the entire Transformer block.
     // For the supported graph implementations it is exactly the next layer input.
     // ffn_inp is the post-attention residual, before FFN normalization.
-    if (logit_lens_enabled && il >= 0 && (std::strcmp(name, "l_out") == 0 ||
+    if (logit_lens_enabled && !skip_lens_enabled && il >= 0 && (std::strcmp(name, "l_out") == 0 ||
                                           (sublayer_sim_enabled && std::strcmp(name, "ffn_inp") == 0))) {
         const int64_t depth = il + 1;
         const int64_t start = (n_layer + 1) / 2;
@@ -1647,7 +1648,11 @@ void llm_graph_context::build_logit_lens() const {
     const int64_t start = (n_layer + 1) / 2;
     const int64_t expected = layer_sim_enabled ? n_layer * (sublayer_sim_enabled ? 2 : 1)
         : 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
-    GGML_ASSERT((int64_t) logit_lens_states.size() == expected);
+    if (skip_lens_enabled) {
+        GGML_ASSERT(logit_lens_states.size() >= 4 && (logit_lens_states.size()-1)%3 == 0);
+    } else {
+        GGML_ASSERT((int64_t) logit_lens_states.size() == expected);
+    }
 
     // Concatenate by columns, retaining original activations via graph dependencies.
     // Balanced concatenation avoids repeatedly copying a growing matrix.
