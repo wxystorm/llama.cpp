@@ -1148,6 +1148,11 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Experimental Logit Lens matrix from the last single-token logical decode batch.
+    // Enabled by LLAMA_LOGIT_LENS_CSV; layout [columns][n_vocab]. NULL if unavailable.
+    // Pointer remains valid until the next decode or context destruction.
+    LLAMA_API const float * llama_get_logit_lens_logits(struct llama_context * ctx, int32_t * columns);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously
