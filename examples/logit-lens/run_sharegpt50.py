@@ -22,6 +22,7 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--tag", default=None)
     p.add_argument("--mode", choices=("rank","layer-sim","sublayer","skip-tail"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
+    p.add_argument("--tail-layers", type=int, choices=(2,3), default=2, help="number of original tail blocks for skip-tail mode")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
@@ -57,6 +58,8 @@ def main():
     env["LLAMA_LOGIT_LENS_TAG"] = a.tag or model.stem
     env.pop("LLAMA_LOGIT_LENS", None)
     env["LLAMA_LOGIT_LENS_MODE"] = a.mode
+    if a.mode == "skip-tail":
+        env["LLAMA_LOGIT_LENS_TAIL_LAYERS"] = str(a.tail_layers)
     cmd = [str(exe), "-m", str(model), "-ngl", a.ngl, "-c", str(a.ctx),
            "-b", str(a.batch), "-ub", str(a.ubatch), "-t", str(a.threads),
            "--parallel", "1", "--no-cont-batching", "--no-cache-prompt",

@@ -1649,7 +1649,7 @@ void llm_graph_context::build_logit_lens() const {
     const int64_t expected = layer_sim_enabled ? n_layer * (sublayer_sim_enabled ? 2 : 1)
         : 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
     if (skip_lens_enabled) {
-        GGML_ASSERT(logit_lens_states.size() >= 4 && (logit_lens_states.size()-1)%3 == 0);
+        GGML_ASSERT(logit_lens_states.size() >= 5 && (logit_lens_states.size()-1)%4 == 0);
     } else {
         GGML_ASSERT((int64_t) logit_lens_states.size() == expected);
     }

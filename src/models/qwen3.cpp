@@ -2,6 +2,8 @@
 #include "llama-kv-cache.h"
 #include "llama-impl.h"
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -157,8 +159,11 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         GGML_ASSERT(n_tokens == 1 && n_outputs == 1 && n_layer >= 16 && cparams.kv_unified);
         const auto * kv = inp_attn->mctx;
         const int L = n_layer;
-        std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-2};
-        for (auto & d : depths) { d = std::min(d, L-2); }
+        const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
+        const int tail = tail_env && std::strcmp(tail_env, "3") == 0 ? 3 : 2;
+        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0);
+        std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-tail};
+        for (auto & d : depths) { d = std::min(d, L-tail); }
         std::sort(depths.begin(), depths.end());
         depths.erase(std::unique(depths.begin(), depths.end()), depths.end());
 
@@ -191,7 +196,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             return build_cvec(ggml_add(ctx0, h, z), il);
         };
-        auto tail_block = [&](ggml_tensor * h, int il) {
+        auto tail_attn = [&](ggml_tensor * h, int il) {
             const auto & layer = model.layers[il];
             auto * norm = build_norm(h, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
             auto [q, k, v] = build_qkv(layer, norm, n_embd_head, n_head, n_head_kv, il);
@@ -216,20 +221,29 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
             }
             a = build_lora_mm(layer.wo, a, layer.wo_s);
             if (layer.wo_b) { a = ggml_add(ctx0, a, layer.wo_b); }
-            return tail_ffn(ggml_add(ctx0, h, a), il);
+            return ggml_add(ctx0, h, a);
         };
 
         // For depth d, t_layer_inp[d] is the original output after d blocks.
-        // Three predictions per depth: direct, tail FFNs, full tail (private KV).
-        // L-2/full tail is a positive control: no blocks actually skipped.
+        // Four predictions per depth: direct, FFN-only, attention-only, full tail.
+        // L-tail/full tail is a positive control: no blocks actually skipped.
         for (int d : depths) {
             auto * h = res->get_layer_inp(d);
             GGML_ASSERT(h && h->ne[1] == 1);
+            auto * f = h;
+            auto * a = h;
+            auto * full = h;
+            for (int il = L-tail; il < L; ++il) {
+                f = tail_ffn(f, il);
+                auto * a_res = tail_attn(a, il);
+                // Both paths share the first attention result.
+                full = tail_ffn(il == L-tail ? a_res : tail_attn(full, il), il);
+                a = build_cvec(a_res, il);
+            }
             logit_lens_states.push_back(h);
-            auto * f = tail_ffn(tail_ffn(h, L-2), L-1);
             logit_lens_states.push_back(f);
-            auto * a = tail_block(tail_block(h, L-2), L-1);
             logit_lens_states.push_back(a);
+            logit_lens_states.push_back(full);
         }
         // Original final residual supplies a batched-head numerical control.
         logit_lens_states.push_back(cur);

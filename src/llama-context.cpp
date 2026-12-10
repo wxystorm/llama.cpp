@@ -3015,6 +3015,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    // Skip-tail adds up to seven independent sets of tail attention/FFN probes.
+    // Reserve their tensor metadata even for small models; the normal graph is unchanged.
+    const char * lens_csv = std::getenv("LLAMA_LOGIT_LENS_CSV");
+    const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
+    if (model.arch == LLM_ARCH_QWEN3 && lens_csv && *lens_csv && lens_mode && std::strcmp(lens_mode, "skip-tail") == 0) {
+        res += 4096;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;

@@ -1123,6 +1123,7 @@ private:
     bool lens_similarity = false;
     bool lens_sublayer = false;
     bool lens_skip_tail = false;
+    int lens_tail_layers = 2;
     std::string lens_tag;
     std::vector<int32_t> lens_depths;
     uint64_t lens_requests = 0;
@@ -1229,6 +1230,12 @@ private:
         if (lens_enabled) {
             const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
             if (lens_mode && std::string(lens_mode) == "skip-tail") {
+                const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
+                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3") {
+                    SRV_ERR("%s", "Skip-tail requires 2 or 3 tail layers\n");
+                    return false;
+                }
+                lens_tail_layers = tail_env && std::string(tail_env) == "3" ? 3 : 2;
                 // One physical stream; private KV replacement uses physical cell indices.
                 params_base.kv_unified = true;
                 params_base.cache_type_k = GGML_TYPE_F16;
@@ -1382,12 +1389,12 @@ private:
                     SRV_ERR("%s", "Skip-tail requires dense Qwen3 with at least 16 layers\n");
                     return false;
                 }
-                lens_depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-2};
-                for (auto & d : lens_depths) { d = std::min(d, L-2); }
+                lens_depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-lens_tail_layers};
+                for (auto & d : lens_depths) { d = std::min(d, L-lens_tail_layers); }
                 std::sort(lens_depths.begin(), lens_depths.end());
                 lens_depths.erase(std::unique(lens_depths.begin(), lens_depths.end()), lens_depths.end());
-                lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,depth,total_layers,path,target_id,lens_top1,rank,raw_final_top1,control_max_abs,control_vs_batched_abs,request_id,request_number\n";
-                SRV_INF("Skip-tail enabled: %d blocks, %zu depths, private current KV\n", L, lens_depths.size());
+                lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,depth,total_layers,tail_layers,path,target_id,lens_top1,rank,raw_final_top1,control_max_abs,control_vs_batched_abs,request_id,request_number\n";
+                SRV_INF("Skip-tail enabled: %d blocks, %d tail layers, %zu depths, private current KV\n", L, lens_tail_layers, lens_depths.size());
             } else if (lens_sublayer) {
                 lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,layer,part,point,total_layers,cos_prev,cos_final,cos_prev_final,delta_cos_final,rel_update,norm_prev,norm_current,target_id,lens_top1,rank,raw_final_top1,final_check_max_abs,request_id,request_number\n";
                 SRV_INF("Sublayer probe enabled: %s, %d blocks, tail Top-K projection\n", lens_path, L);
@@ -5021,7 +5028,7 @@ private:
         const int32_t L = llama_model_n_layer(model_tgt);
         const int32_t V = llama_vocab_n_tokens(vocab);
         const float * raw = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
-        if (!z || !raw || columns != (int32_t) (3*lens_depths.size()+1) || id < 0 || id >= V) {
+        if (!z || !raw || columns != (int32_t) (4*lens_depths.size()+1) || id < 0 || id >= V) {
             throw std::runtime_error("Skip-tail missing or invalid logits matrix");
         }
         int32_t raw_top1=0;
@@ -5034,9 +5041,10 @@ private:
         model_csv+='"';
         for (int32_t col=0; col<columns; ++col) {
             const bool final = col == columns-1;
-            const int32_t depth = final ? L : lens_depths[col/3];
-            const char * path = final ? "true_final" : (col%3==0 ? "direct" : col%3==1 ? "tail_ffn" : "tail_full");
-            const bool control = final || (depth==L-2 && col%3==2);
+            const int32_t depth = final ? L : lens_depths[col/4];
+            static const char * paths[] = {"direct", "tail_ffn", "tail_attn", "tail_full"};
+            const char * path = final ? "true_final" : paths[col%4];
+            const bool control = final || (depth==L-lens_tail_layers && col%4==3);
             const float * scores=z+(size_t)col*V;
             int32_t rank=1, top1=0;
             double delta=0, delta_batched=0;
@@ -5058,7 +5066,7 @@ private:
             }
             lens_csv << model_csv << ",request_" << slot.task->id << ",server," << slot.stats.n_gen-1
                 << ',' << slot.task->n_tokens() << ',' << slot.prompt.n_tokens()
-                << ',' << depth << ',' << L << ',' << path << ',' << id << ',' << top1 << ',' << rank << ',' << raw_top1 << ',';
+                << ',' << depth << ',' << L << ',' << lens_tail_layers << ',' << path << ',' << id << ',' << top1 << ',' << rank << ',' << raw_top1 << ',';
             if (control) { lens_csv << delta; }
             lens_csv << ',';
             if (control) { lens_csv << delta_batched; }
