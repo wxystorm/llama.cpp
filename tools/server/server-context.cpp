@@ -1121,6 +1121,7 @@ private:
 
     std::ofstream lens_csv;
     bool lens_similarity = false;
+    bool lens_sublayer = false;
     std::string lens_tag;
     std::vector<int32_t> lens_depths;
     uint64_t lens_requests = 0;
@@ -1365,8 +1366,12 @@ private:
             lens_tag = tag && *tag ? tag : params_base.model.get_name();
             const int32_t L = llama_model_n_layer(model_tgt);
             const char * mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
-            lens_similarity = mode && std::string(mode) == "layer-sim";
-            if (lens_similarity) {
+            lens_sublayer = mode && std::string(mode) == "sublayer";
+            lens_similarity = lens_sublayer || (mode && std::string(mode) == "layer-sim");
+            if (lens_sublayer) {
+                lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,layer,part,point,total_layers,cos_prev,cos_final,cos_prev_final,delta_cos_final,rel_update,norm_prev,norm_current,target_id,lens_top1,rank,raw_final_top1,final_check_max_abs,request_id,request_number\n";
+                SRV_INF("Sublayer probe enabled: %s, %d blocks, tail Top-K projection\n", lens_path, L);
+            } else if (lens_similarity) {
                 lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,layer,total_layers,cos_prev,cos_final,cos_prev_final,delta_cos_final,rel_update,norm_prev,norm_current,request_id,request_number\n";
                 SRV_INF("Layer similarity enabled: %s, %d layers (including input h0 in comparisons)\n", lens_path, L);
             } else {
@@ -2464,7 +2469,7 @@ private:
     void send_final_response(server_slot & slot) {
         if (lens_csv.is_open()) {
             lens_csv.flush();
-            if (lens_similarity) {
+            if (lens_similarity && !lens_sublayer) {
                 SRV_INF("[LAYER_SIM] request_id=%d positions=%d positions_total=%" PRIu64 "\n",
                     slot.task->id, std::max(0, (int) slot.stats.n_gen - 1), lens_positions);
             } else {
@@ -4886,10 +4891,11 @@ private:
     }
 
     // Compare the original (pre-final-norm) block residual streams h0,...,hL.
-    void record_layer_similarity(server_slot & slot, const float * states, int32_t columns) {
+    void record_layer_similarity(server_slot & slot, const float * states, int32_t columns, llama_token id, int32_t tok_idx) {
         const int32_t L = llama_model_n_layer(model_tgt);
         const int32_t D = llama_model_n_embd(model_tgt);
-        if (!states || columns != L + 1 || D <= 0) {
+        const int32_t M = lens_sublayer ? 2*L : L;
+        if (!states || columns != M + 1 || D <= 0) {
             throw std::runtime_error("Layer similarity missing or invalid hidden-state matrix");
         }
         auto quote_csv = [](const std::string & s) {
@@ -4898,7 +4904,7 @@ private:
             return result + '"';
         };
         const std::string model_csv = quote_csv(lens_tag);
-        const float * final_h = states + (size_t) L * D;
+        const float * final_h = states + (size_t) M * D;
         std::vector<double> norms(columns), cos_to_final(columns);
         for (int32_t i = 0; i < columns; ++i) {
             const float * h = states + (size_t) i * D;
@@ -4917,10 +4923,32 @@ private:
             }
         }
         for (int32_t i = 0; i < columns; ++i) {
-            cos_to_final[i] = std::clamp(cos_to_final[i] / (norms[i] * norms[L]), -1.0, 1.0);
+            cos_to_final[i] = std::clamp(cos_to_final[i] / (norms[i] * norms[M]), -1.0, 1.0);
         }
-        // Each row corresponds to the update performed by block i (h_{i-1} -> h_i).
-        for (int32_t i = 1; i <= L; ++i) {
+        // Optional tail predictions: same original LM Head and normal sampler as rank mode.
+        const int32_t tail = std::min(8, L);
+        const int32_t first = 2*(L-tail);
+        const int32_t V = llama_vocab_n_tokens(vocab);
+        int32_t aux_cols = 0, raw_top1 = 0;
+        const float * aux = nullptr;
+        double final_delta = 0;
+        if (lens_sublayer) {
+            aux = llama_get_logit_lens_aux_logits(slot.ctx_tgt, &aux_cols);
+            const float * raw = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+            if (!aux || !raw || aux_cols != 2*tail+1 || id < 0 || id >= V) {
+                throw std::runtime_error("Sublayer probe missing tail vocabulary projection");
+            }
+            const float * last = aux + (size_t) (aux_cols-1)*V;
+            for (int32_t v = 0; v < V; ++v) {
+                if (!std::isfinite(raw[v]) || !std::isfinite(last[v])) {
+                    throw std::runtime_error("Sublayer probe found nonfinite final logits");
+                }
+                if (raw[v] > raw[raw_top1]) { raw_top1=v; }
+                final_delta = std::max(final_delta, std::abs(double(last[v])-raw[v]));
+            }
+        }
+        // In sublayer mode, columns alternate post-attention / post-FFN residual states.
+        for (int32_t i = 1; i <= M; ++i) {
             const float * prev = states + (size_t) (i - 1) * D;
             const float * cur  = states + (size_t) i * D;
             double dot = 0, diff_sq = 0;
@@ -4932,11 +4960,37 @@ private:
             const double cos_prev = std::clamp(dot / (norms[i-1] * norms[i]), -1.0, 1.0);
             const double rel_update = std::sqrt(diff_sq) / norms[i-1];
             lens_csv << model_csv << ",request_" << slot.task->id << ",server," << slot.stats.n_gen - 1
-                << ',' << slot.task->n_tokens() << ',' << slot.prompt.n_tokens()
-                << ',' << i << ',' << L << ',' << cos_prev << ',' << cos_to_final[i]
+                << ',' << slot.task->n_tokens() << ',' << slot.prompt.n_tokens();
+            if (lens_sublayer) {
+                lens_csv << ',' << (i+1)/2 << ',' << (i%2 ? "attn" : "ffn") << ',' << i;
+            } else {
+                lens_csv << ',' << i;
+            }
+            lens_csv << ',' << L << ',' << cos_prev << ',' << cos_to_final[i]
                 << ',' << cos_to_final[i-1] << ',' << cos_to_final[i] - cos_to_final[i-1]
-                << ',' << rel_update << ',' << norms[i-1] << ',' << norms[i]
-                << ',' << slot.task->id << ',' << lens_requests << '\n';
+                << ',' << rel_update << ',' << norms[i-1] << ',' << norms[i];
+            if (lens_sublayer) {
+                lens_csv << ',' << id;
+                if (i >= first) {
+                    const float * scores = aux + (size_t) (i-first)*V;
+                    int32_t rank=1, top1=0;
+                    const float target=scores[id];
+                    for (int32_t v=0; v<V; ++v) {
+                        if (!std::isfinite(scores[v])) { throw std::runtime_error("Sublayer probe found nonfinite logits"); }
+                        if (scores[v] > scores[top1]) { top1=v; }
+                        if (scores[v] > target || (scores[v]==target && v<id)) { ++rank; }
+                    }
+                    if (i==M && top1!=raw_top1) {
+                        ++lens_control_mismatch;
+                        SRV_WRN("[SUBLAYER] final argmax mismatch request=%d step=%d raw=%d probe=%d delta=%g\n",
+                            slot.task->id, (int) slot.stats.n_gen-1, raw_top1, top1, final_delta);
+                    }
+                    lens_csv << ',' << top1 << ',' << rank << ',' << raw_top1 << ',' << final_delta;
+                } else {
+                    lens_csv << ",,,,";
+                }
+            }
+            lens_csv << ',' << slot.task->id << ',' << lens_requests << '\n';
         }
         ++lens_positions;
         if (lens_positions % 16 == 0) { lens_csv.flush(); }
@@ -4962,7 +5016,7 @@ private:
         int32_t columns = 0;
         const float * z = llama_get_logit_lens_logits(slot.ctx_tgt, &columns);
         if (lens_similarity) {
-            record_layer_similarity(slot, z, columns);
+            record_layer_similarity(slot, z, columns, id, tok_idx);
             return;
         }
         const float * final = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
