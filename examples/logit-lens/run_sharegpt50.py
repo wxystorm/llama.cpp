@@ -21,6 +21,7 @@ def main():
     p.add_argument("--prompt-dir", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--tag", default=None)
+    p.add_argument("--mode", choices=("rank","layer-sim"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
@@ -40,7 +41,8 @@ def main():
     prompts = [(g, data / f"prompt_{g}_{i:02d}.txt") for g in GROUPS for i in range(1, a.per_group + 1)]
     for _, f in prompts:
         if not f.is_file(): p.error(f"missing prompt: {f}")
-    ranks, requests, log_path, summary, labeled = (out / x for x in ("ranks.csv", "requests.csv", "server.log", "summary", "ranks_labeled.csv"))
+    stem = "layer_similarity" if a.mode == "layer-sim" else "ranks"
+    ranks, requests, log_path, summary, labeled = (out / x for x in (stem + ".csv", "requests.csv", "server.log", "summary", stem + "_labeled.csv"))
     if any(x.exists() for x in (ranks, requests, log_path, summary, labeled)):
         p.error(f"existing run artifacts at {out}; choose another --out")
     out.mkdir(parents=True, exist_ok=True)
@@ -54,6 +56,7 @@ def main():
     env["LLAMA_LOGIT_LENS_CSV"] = str(ranks)
     env["LLAMA_LOGIT_LENS_TAG"] = a.tag or model.stem
     env.pop("LLAMA_LOGIT_LENS", None)
+    env["LLAMA_LOGIT_LENS_MODE"] = a.mode
     cmd = [str(exe), "-m", str(model), "-ngl", a.ngl, "-c", str(a.ctx),
            "-b", str(a.batch), "-ub", str(a.ubatch), "-t", str(a.threads),
            "--parallel", "1", "--no-cont-batching", "--no-cache-prompt",
@@ -118,8 +121,9 @@ def main():
     # Preserve the raw server CSV and label a separate copy for per-group analysis.
     with ranks.open(encoding="utf-8", newline="") as src, labeled.open("w", encoding="utf-8", newline="") as dst:
         reader = csv.DictReader(src)
-        if not reader.fieldnames or "request_number" not in reader.fieldnames:
-            raise RuntimeError("unexpected rank CSV format; rebuild the updated server")
+        required = "cos_prev" if a.mode == "layer-sim" else "rank"
+        if not reader.fieldnames or "request_number" not in reader.fieldnames or required not in reader.fieldnames:
+            raise RuntimeError("unexpected probe CSV format; rebuild the updated server")
         writer = csv.DictWriter(dst, fieldnames=reader.fieldnames)
         writer.writeheader()
         seen = set()
@@ -132,8 +136,9 @@ def main():
             row["category"] = str(g)
             seen.add(index)
             writer.writerow(row)
-        print(f"Rank observations available for {len(seen)}/{len(prompts)} prompts", flush=True)
-    subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("summarize.py")),
+        print(f"Probe observations available for {len(seen)}/{len(prompts)} prompts", flush=True)
+    summary_script = "summarize_similarity.py" if a.mode == "layer-sim" else "summarize.py"
+    subprocess.run([sys.executable, str(Path(__file__).resolve().with_name(summary_script)),
                     str(labeled), "--out-dir", str(summary)], check=True)
     print("Completed:", out, flush=True)
 
