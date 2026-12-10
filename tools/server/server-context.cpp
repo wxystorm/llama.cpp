@@ -33,6 +33,8 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <cmath>
+#include <cstdlib>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -314,6 +316,7 @@ struct server_slot {
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
+    llama_token lens_prefill_token = LLAMA_TOKEN_NULL;
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
@@ -1116,6 +1119,13 @@ private:
 
     server_metrics metrics;
 
+    std::ofstream lens_csv;
+    std::string lens_tag;
+    std::vector<int32_t> lens_depths;
+    uint64_t lens_requests = 0;
+    uint64_t lens_positions = 0;
+    uint64_t lens_control_mismatch = 0;
+
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
     int64_t  t_decode_start  = 0; // start of the last submitted decode
@@ -1211,6 +1221,17 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        const char * lens_path = std::getenv("LLAMA_LOGIT_LENS_CSV");
+        const bool lens_enabled = lens_path && *lens_path;
+        if (lens_enabled) {
+            const bool spec_enabled = params_base.speculative.has_dft() ||
+                std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                    [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
+            if (params_base.n_parallel != 1 || spec_enabled || params_base.embedding || !params_base.mmproj.path.empty()) {
+                SRV_ERR("%s", "Logit Lens requires --parallel 1, ordinary text generation, no speculative decoding\n");
+                return false;
+            }
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1321,6 +1342,35 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        if (lens_enabled && !lens_csv.is_open()) {
+            char arch[128] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            const std::string architecture(arch);
+            if (architecture != "qwen3" && architecture != "qwen3moe" && architecture != "llama") {
+                SRV_ERR("unsupported Logit Lens architecture: %s\n", arch);
+                return false;
+            }
+            if (std::filesystem::exists(lens_path)) {
+                SRV_ERR("Logit Lens output exists; choose a new path: %s\n", lens_path);
+                return false;
+            }
+            lens_csv.open(lens_path);
+            if (!lens_csv) {
+                SRV_ERR("cannot open Logit Lens CSV: %s\n", lens_path);
+                return false;
+            }
+            const char * tag = std::getenv("LLAMA_LOGIT_LENS_TAG");
+            lens_tag = tag && *tag ? tag : params_base.model.get_name();
+            const int32_t L = llama_model_n_layer(model_tgt);
+            for (int32_t d = (L + 1) / 2; d < L; d += 4) {
+                lens_depths.push_back(d);
+            }
+            lens_depths.push_back(L);
+            lens_csv << "model,prompt_id,category,step,prompt_tokens,context_tokens,depth,total_layers,prefill_token_id,target_id,lens_top1,rank,is_eog,final_check_max_abs,raw_final_top1,request_id,request_number\n";
+            lens_csv.flush();
+            SRV_INF("Logit Lens enabled: %s, %zu measured depths\n", lens_path, lens_depths.size());
+        }
 
         try {
             decision.init(model_tgt);
@@ -2067,7 +2117,7 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            bool use_backend_sampling = task.params.sampling.backend_sampling && !lens_csv.is_open();
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -2404,6 +2454,11 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        if (lens_csv.is_open()) {
+            lens_csv.flush();
+            SRV_INF("[LENS] request_id=%d positions=%d positions_total=%" PRIu64 " final_control_mismatch=%" PRIu64 "\n",
+                slot.task->id, std::max(0, (int) slot.stats.n_gen - 1), lens_positions, lens_control_mismatch);
+        }
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -4817,6 +4872,79 @@ private:
         return true;
     }
 
+    // Called after the ordinary server sampler, with the actual accepted token.
+    // Sampling has already synchronized the context; export adds no graph callback.
+    void record_logit_lens(server_slot & slot, llama_token id, int32_t tok_idx, int32_t n_batch_tokens) {
+        if (!lens_csv.is_open()) {
+            return;
+        }
+        if (slot.stats.n_gen == 0) {
+            slot.lens_prefill_token = id;
+            ++lens_requests;
+            SRV_INF("[LENS] request_id=%d request_number=%" PRIu64 " prompt_tokens=%d prefill_token_id=%d\n",
+                slot.task->id, lens_requests, (int) slot.task->n_tokens(), id);
+            return; // prediction from the last prefill position is not Decode
+        }
+        if (n_batch_tokens != 1 || tok_idx != 0) {
+            throw std::runtime_error("Logit Lens expected a single-token logical decode batch");
+        }
+        int32_t columns = 0;
+        const float * z = llama_get_logit_lens_logits(slot.ctx_tgt, &columns);
+        const float * final = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+        const int32_t V = llama_vocab_n_tokens(vocab);
+        if (!z || !final || columns != (int32_t) lens_depths.size() || id < 0 || id >= V) {
+            throw std::runtime_error("Logit Lens missing or invalid decode projection");
+        }
+        int32_t raw_top1 = 0;
+        double delta = 0;
+        const float * last = z + (size_t) (columns - 1) * V;
+        for (int32_t v = 0; v < V; ++v) {
+            if (!std::isfinite(final[v]) || !std::isfinite(last[v])) {
+                throw std::runtime_error("Logit Lens found nonfinite final logits");
+            }
+            if (final[v] > final[raw_top1]) { raw_top1 = v; }
+            delta = std::max(delta, std::abs(double(last[v]) - final[v]));
+        }
+        auto quote_csv = [](const std::string & s) {
+            std::string result = "\"";
+            for (char c : s) { if (c == '"') { result += '"'; } result += c; }
+            return result + '"';
+        };
+        const std::string model_csv = quote_csv(lens_tag);
+        const int L = lens_depths.back();
+        const int eog = llama_vocab_is_eog(vocab, id) ? 1 : 0;
+        for (int32_t col = 0; col < columns; ++col) {
+            const float * scores = z + (size_t) col * V;
+            const float target = scores[id];
+            int32_t rank = 1;
+            int32_t top1 = 0;
+            for (int32_t v = 0; v < V; ++v) {
+                if (!std::isfinite(scores[v])) {
+                    throw std::runtime_error("Logit Lens found nonfinite intermediate logits");
+                }
+                if (scores[v] > scores[top1]) { top1 = v; }
+                if (scores[v] > target || (scores[v] == target && v < id)) { ++rank; }
+            }
+            if (col == columns - 1 && top1 != raw_top1) {
+                ++lens_control_mismatch;
+                SRV_WRN("[LENS] final argmax mismatch request=%d step=%d raw=%d lens=%d delta=%g\n",
+                    slot.task->id, (int) slot.stats.n_gen - 1, raw_top1, top1, delta);
+            }
+            lens_csv << model_csv << ",request_" << slot.task->id << ",server," << slot.stats.n_gen - 1
+                << ',' << slot.task->n_tokens() << ',' << slot.prompt.n_tokens()
+                << ',' << lens_depths[col] << ',' << L << ',' << slot.lens_prefill_token << ',' << id
+                << ',' << top1 << ',' << rank << ',' << eog << ',' << delta << ',' << raw_top1
+                << ',' << slot.task->id << ',' << lens_requests << '\n';
+        }
+        ++lens_positions;
+        if (lens_positions % 16 == 0) {
+            lens_csv.flush();
+        }
+        if (!lens_csv) {
+            throw std::runtime_error("Logit Lens CSV write failed");
+        }
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
@@ -4898,6 +5026,8 @@ private:
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
+
+            record_logit_lens(slot, id, tok_idx, n_batch_tokens);
 
             slot.i_batch = -1;
 
