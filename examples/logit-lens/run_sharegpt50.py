@@ -21,7 +21,7 @@ def main():
     p.add_argument("--prompt-dir", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--tag", default=None)
-    p.add_argument("--mode", choices=("rank","layer-sim"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
+    p.add_argument("--mode", choices=("rank","layer-sim","sublayer"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
@@ -41,7 +41,7 @@ def main():
     prompts = [(g, data / f"prompt_{g}_{i:02d}.txt") for g in GROUPS for i in range(1, a.per_group + 1)]
     for _, f in prompts:
         if not f.is_file(): p.error(f"missing prompt: {f}")
-    stem = "layer_similarity" if a.mode == "layer-sim" else "ranks"
+    stem = {"rank":"ranks","layer-sim":"layer_similarity","sublayer":"sublayer"}[a.mode]
     ranks, requests, log_path, summary, labeled = (out / x for x in (stem + ".csv", "requests.csv", "server.log", "summary", stem + "_labeled.csv"))
     if any(x.exists() for x in (ranks, requests, log_path, summary, labeled)):
         p.error(f"existing run artifacts at {out}; choose another --out")
@@ -121,7 +121,7 @@ def main():
     # Preserve the raw server CSV and label a separate copy for per-group analysis.
     with ranks.open(encoding="utf-8", newline="") as src, labeled.open("w", encoding="utf-8", newline="") as dst:
         reader = csv.DictReader(src)
-        required = "cos_prev" if a.mode == "layer-sim" else "rank"
+        required = {"rank":"rank","layer-sim":"cos_prev","sublayer":"point"}[a.mode]
         if not reader.fieldnames or "request_number" not in reader.fieldnames or required not in reader.fieldnames:
             raise RuntimeError("unexpected probe CSV format; rebuild the updated server")
         writer = csv.DictWriter(dst, fieldnames=reader.fieldnames)
@@ -137,7 +137,7 @@ def main():
             seen.add(index)
             writer.writerow(row)
         print(f"Probe observations available for {len(seen)}/{len(prompts)} prompts", flush=True)
-    summary_script = "summarize_similarity.py" if a.mode == "layer-sim" else "summarize.py"
+    summary_script = {"rank":"summarize.py","layer-sim":"summarize_similarity.py","sublayer":"summarize_sublayer.py"}[a.mode]
     subprocess.run([sys.executable, str(Path(__file__).resolve().with_name(summary_script)),
                     str(labeled), "--out-dir", str(summary)], check=True)
     print("Completed:", out, flush=True)
