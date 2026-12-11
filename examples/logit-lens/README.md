@@ -130,8 +130,10 @@ Use `--mode skip-tail --tail-layers 8 --tail-mixed` to measure `tail_attn6_full2
 ## Isolated CUDA stage batch profiling (dense Qwen3)
 
 `llama-gpu-stage-bench` loads only the requested first N Transformer blocks
-from the original GGUF, directly into CUDA0. No CPU execution backend, llama
-context, embedding or LM head is used. This deliberately avoids automatic
+from the original GGUF, directly into CUDA0. The official scheduler requires
+a CPU backend handle for bookkeeping, but all graph inputs and nodes are
+explicitly assigned to CUDA0 and verified as one CUDA split (no CPU compute
+or fallback). No llama context, embedding or LM head is used. This deliberately avoids automatic
 CPU op offload and the 6 GiB GPU's inability to hold all of Qwen3-32B.
 The Qwen3 attention width uses head_count * head_dim (not hidden_size).
 
@@ -155,3 +157,13 @@ readback. CSV fields report median/p90/min/max latency, resident weight/KV/
 workspace bytes, file read time and synchronous weight upload time separately.
 These are synthetic single-sequence forward timings, not independent
 speculative-branch timings or a full-system dual-bank transfer benchmark.
+
+For debugging a CUDA illegal memory access, the tool reports its current
+phase on stderr; `--trace` instead executes one operator at a time with
+synchronization and prints each operator before/after execution. It produces
+no performance samples. If necessary, run a separate process with
+`GGML_CUDA_DISABLE_FUSION=1`, `GGML_CUDA_DISABLE_GRAPHS=1` and/or
+`CUDA_LAUNCH_BLOCKING=1`. Remove these environment variables before the
+normal benchmark. The scheduler records CUDA fusion allocation dependencies
+before allocating graph workspace; synthetic input buffers are kept live and
+refreshed outside every measured forward.

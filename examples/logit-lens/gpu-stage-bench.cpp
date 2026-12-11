@@ -1,5 +1,5 @@
 // Isolated dense Qwen3 prefix benchmark: real GGUF layer weights, one CUDA
-// backend, synthetic hidden states and F16 history, no embedding/LM head.
+// execution backend, synthetic hidden states and F16 history, no embedding/LM head.
 // The layer graph mirrors src/models/qwen3.cpp's attention + SwiGLU path.
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -30,15 +30,17 @@ static void require(bool ok, const std::string & why) {
 struct options {
     std::string model;
     int layers = 4, batch = 1, kv = 512, warmups = 3, repeats = 20;
+    bool trace = false;
 };
 static options parse(int argc, char **argv) {
     options o;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         if (k == "--help" || k == "-h") {
-            std::cout << "llama-gpu-stage-bench --model FILE [--layers N] [--batch N] [--kv TOTAL] [--warmups N] [--repeats N]\n";
+            std::cout << "llama-gpu-stage-bench --model FILE [--layers N] [--batch N] [--kv TOTAL] [--warmups N] [--repeats N] [--trace]\n";
             std::exit(0);
         }
+        if (k == "--trace") { o.trace = true; continue; }
         require(i+1 < argc, "missing value: "+k);
         std::string v = argv[++i];
         if (k == "--model") o.model = v;
@@ -137,6 +139,7 @@ static int run(options a) {
                 w.v->ne[1]==hk && w.o->ne[0]==hq && w.o->ne[1]==d,"attention weight shape mismatch");
         ls.push_back(w);
     }
+    std::cerr << "[GPU_STAGE] allocate/load weights layers=" << a.layers << " batch=" << a.batch << " kv=" << a.kv << std::endl;
     ptr<ggml_backend_buffer,ggml_backend_buffer_free> wb(ggml_backend_alloc_ctx_tensors(weights.get(),bn),ggml_backend_buffer_free);
     require(bool(wb),"GPU weight allocation failed; reduce --layers");
     ggml_backend_buffer_set_usage(wb.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -157,6 +160,7 @@ static int run(options a) {
         upload_ms+=ms(t);
     }
     std::vector<char>().swap(staging);
+    std::cerr << "[GPU_STAGE] initialize KV" << std::endl;
     ptr<ggml_backend_buffer,ggml_backend_buffer_free> kb(ggml_backend_alloc_ctx_tensors(kv.get(),bn),ggml_backend_buffer_free);
     require(bool(kb),"GPU KV allocation failed");
     ggml_backend_buffer_clear(kb.get(),0);
@@ -175,7 +179,12 @@ static int run(options a) {
     auto * pos=ggml_new_tensor_1d(c,GGML_TYPE_I32,b);
     auto * ids=ggml_new_tensor_1d(c,GGML_TYPE_I64,b);
     auto * mask=ggml_new_tensor_2d(c,GGML_TYPE_F16,a.kv,b);
-    for(auto * t:{input,pos,ids,mask}) ggml_set_input(t);
+    ggml_set_name(input,"stage_input");
+    ggml_set_name(pos,"stage_positions");
+    ggml_set_name(ids,"stage_kv_indices");
+    ggml_set_name(mask,"stage_mask");
+    // These addresses and contents must survive every replay of the graph.
+    for(auto * t:{input,pos,ids,mask}) { ggml_set_input(t); ggml_set_output(t); }
     auto * x=input;
     for(auto w:ls) {
         auto * norm=ggml_mul(c,ggml_rms_norm(c,x,eps),w.an);
@@ -205,12 +214,33 @@ static int run(options a) {
     }
     ggml_set_output(x);
     ggml_build_forward_expand(graph,x);
-    ptr<ggml_gallocr,ggml_gallocr_free> allocator(ggml_gallocr_new(ggml_backend_get_default_buffer_type(bn)),ggml_gallocr_free);
-    require(bool(allocator)&&ggml_gallocr_alloc_graph(allocator.get(),graph),"GPU graph allocation failed");
+    // Use the real scheduler's backend graph_optimize pass before allocating.
+    // CUDA fusion registers extra allocation lifetimes (e.g. gate/up/GLU).
+    // A raw gallocr allocation skips those dependencies and is not safe here.
+    // The API requires CPU as the last backend; we explicitly place every
+    // node/input on CUDA and reject any split or node that would use CPU.
+    std::cerr << "[GPU_STAGE] allocate CUDA graph" << std::endl;
+    auto cpu_dev=ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    require(cpu_dev!=nullptr,"scheduler requires CPU backend registration");
+    ptr<ggml_backend,ggml_backend_free> cpu(ggml_backend_dev_init(cpu_dev,nullptr),ggml_backend_free);
+    require(bool(cpu),"scheduler CPU registration failed");
+    ggml_backend_t backends[]={bn,cpu.get()};
+    ptr<ggml_backend_sched,ggml_backend_sched_free> sched(
+        ggml_backend_sched_new(backends,nullptr,2,nodes*2,false,false),ggml_backend_sched_free);
+    require(bool(sched),"GPU scheduler allocation failed");
+    for(auto * t:{input,pos,ids,mask}) ggml_backend_sched_set_tensor_backend(sched.get(),t,bn);
     for(int i=0;i<ggml_graph_n_nodes(graph);++i) {
         auto * t=ggml_graph_node(graph,i);
         require(ggml_backend_supports_op(bn,t),std::string("CUDA unsupported operation: ")+ggml_op_name(t->op));
+        ggml_backend_sched_set_tensor_backend(sched.get(),t,bn);
     }
+    require(ggml_backend_sched_alloc_graph(sched.get(),graph),"GPU graph allocation failed");
+    require(ggml_backend_sched_get_n_splits(sched.get())==1,"expected exactly one CUDA split");
+    for(int i=0;i<ggml_graph_n_nodes(graph);++i)
+        require(ggml_backend_sched_get_tensor_backend(sched.get(),ggml_graph_node(graph,i))==bn,"CPU graph node rejected");
+    for(auto * t:{input,pos,ids,mask})
+        require(ggml_backend_sched_get_tensor_backend(sched.get(),t)==bn,"CPU graph input rejected");
+    std::cerr << "[GPU_STAGE] CUDA-only graph verified; nodes=" << ggml_graph_n_nodes(graph) << std::endl;
     std::vector<float> in(d*b),out(d*b);
     for(size_t i=0;i<in.size();++i) in[i]=.02f*std::sin(float(i%101));
     std::vector<int32_t> positions(b);
@@ -220,15 +250,34 @@ static int run(options a) {
         positions[j]=h+j; indices[j]=h+j;
         for(int i=0;i<a.kv;++i) masks[j*a.kv+i]=ggml_fp32_to_fp16(i<=h+j?0.f:-INFINITY);
     }
-    ggml_backend_tensor_set(input,in.data(),0,in.size()*sizeof(float));
-    ggml_backend_tensor_set(pos,positions.data(),0,positions.size()*sizeof(int32_t));
-    ggml_backend_tensor_set(ids,indices.data(),0,indices.size()*sizeof(int64_t));
-    ggml_backend_tensor_set(mask,masks.data(),0,masks.size()*sizeof(ggml_fp16_t));
-    ggml_backend_synchronize(bn);
+    auto prepare=[&](){
+        ggml_backend_tensor_set(input,in.data(),0,in.size()*sizeof(float));
+        ggml_backend_tensor_set(pos,positions.data(),0,positions.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(ids,indices.data(),0,indices.size()*sizeof(int64_t));
+        ggml_backend_tensor_set(mask,masks.data(),0,masks.size()*sizeof(ggml_fp16_t));
+        ggml_backend_synchronize(bn);
+    };
+    if(a.trace) {
+        // Diagnostic per-op synchronization, not valid performance samples.
+        ggml_backend_sched_set_eval_callback(sched.get(),[](ggml_tensor * t,bool ask,void *) {
+            if(ask) std::cerr << "[GPU_STAGE_TRACE] begin " << ggml_op_name(t->op)
+                             << " name=" << t->name << " shape=" << t->ne[0] << 'x' << t->ne[1] << 'x' << t->ne[2] << std::endl;
+            else std::cerr << "[GPU_STAGE_TRACE] done " << ggml_op_name(t->op) << std::endl;
+            return true;
+        },nullptr);
+        prepare();
+        require(ggml_backend_sched_graph_compute_async(sched.get(),graph)==GGML_STATUS_SUCCESS,"CUDA trace failed");
+        ggml_backend_synchronize(bn);
+        std::cerr << "[GPU_STAGE_TRACE] PASS (no performance samples)" << std::endl;
+        return 0;
+    }
     std::vector<double> times;
     for(int r=-a.warmups;r<a.repeats;++r) {
+        if(r<=0) std::cerr << "[GPU_STAGE] " << (r<0?"warmup":"measure") << " repeat=" << r << std::endl;
+        // Refresh all synthetic inputs outside the measured interval.
+        prepare();
         auto t=clock_type::now();
-        auto status=ggml_backend_graph_compute(bn,graph);
+        auto status=ggml_backend_sched_graph_compute_async(sched.get(),graph);
         ggml_backend_synchronize(bn);
         require(status==GGML_STATUS_SUCCESS,"CUDA forward failed (no fallback)");
         if(r>=0) times.push_back(ms(t));
@@ -236,7 +285,7 @@ static int run(options a) {
     ggml_backend_tensor_get(x,out.data(),0,out.size()*sizeof(float));
     for(float v:out) require(std::isfinite(v),"non-finite output");
     std::cout<<"layers,batch,kv_total,history_tokens,repeats,median_ms,p90_ms,min_ms,max_ms,weight_bytes,kv_bytes,workspace_bytes,file_read_ms,weight_upload_ms\n"
-             <<a.layers<<','<<b<<','<<a.kv<<','<<h<<','<<a.repeats<<','<<quantile(times,.5)<<','<<quantile(times,.9)<<','<<*std::min_element(times.begin(),times.end())<<','<<*std::max_element(times.begin(),times.end())<<','<<ggml_backend_buffer_get_size(wb.get())<<','<<ggml_backend_buffer_get_size(kb.get())<<','<<ggml_gallocr_get_buffer_size(allocator.get(),0)<<','<<read_ms<<','<<upload_ms<<'\n';
+             <<a.layers<<','<<b<<','<<a.kv<<','<<h<<','<<a.repeats<<','<<quantile(times,.5)<<','<<quantile(times,.9)<<','<<*std::min_element(times.begin(),times.end())<<','<<*std::max_element(times.begin(),times.end())<<','<<ggml_backend_buffer_get_size(wb.get())<<','<<ggml_backend_buffer_get_size(kb.get())<<','<<ggml_backend_sched_get_buffer_size(sched.get(),bn)<<','<<read_ms<<','<<upload_ms<<'\n';
     return 0;
 }
 int main(int argc,char **argv) {
