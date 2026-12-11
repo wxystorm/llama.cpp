@@ -27,7 +27,7 @@ def main():
                     r[k]=int(r[k])
                 r["legacy"] = "tail_layers" not in r
                 r["tail_layers"] = int(r.get("tail_layers",2))
-                if r["tail_layers"] not in (2,3):
+                if r["tail_layers"] not in (2,3,4):
                     raise SystemExit(f"Unsupported tail length: {r}")
                 if r["rank"]<1 or (r["rank"]==1)!=(r["target_id"]==r["lens_top1"]):
                     raise SystemExit(f"Invalid rank: {r}")

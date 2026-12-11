@@ -160,8 +160,8 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         const auto * kv = inp_attn->mctx;
         const int L = n_layer;
         const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-        const int tail = tail_env && std::strcmp(tail_env, "3") == 0 ? 3 : 2;
-        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0);
+        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0 || std::strcmp(tail_env, "4") == 0);
+        const int tail = tail_env ? std::atoi(tail_env) : 2;
         std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-tail};
         for (auto & d : depths) { d = std::min(d, L-tail); }
         std::sort(depths.begin(), depths.end());

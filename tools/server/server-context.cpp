@@ -1231,11 +1231,11 @@ private:
             const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
             if (lens_mode && std::string(lens_mode) == "skip-tail") {
                 const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3") {
-                    SRV_ERR("%s", "Skip-tail requires 2 or 3 tail layers\n");
+                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3" && std::string(tail_env) != "4") {
+                    SRV_ERR("%s", "Skip-tail requires 2, 3 or 4 tail layers\n");
                     return false;
                 }
-                lens_tail_layers = tail_env && std::string(tail_env) == "3" ? 3 : 2;
+                lens_tail_layers = tail_env ? std::atoi(tail_env) : 2;
                 // One physical stream; private KV replacement uses physical cell indices.
                 params_base.kv_unified = true;
                 params_base.cache_type_k = GGML_TYPE_F16;

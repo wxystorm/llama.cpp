@@ -110,3 +110,7 @@ Output: `skip_tail_labeled.csv`, `summary/by_depth_path.csv` (hit rates, P95, pa
 ### Extended skip-tail experiment
 
 Use `--mode skip-tail --tail-layers 3 --per-group 2 --n-predict 33` for up to 320 measured Decode positions across ten prompts. For 64 layers the start depths are 30, 40, 48, 52, 56, 60, and 61 (no-skip control). In addition to the previous three paths, `tail_attn` runs only the chosen final attention sublayers, with their original attention normalization, Q/K/V, RoPE, output projection and residual updates; no FFN. `tail_full` runs the full chosen tail. Both attention paths use verified historical KV and independent copies for the current token. `--tail-layers 2` is still available (default). K remains 1, 2, 4, 8, 16, 32, and 64. The output includes the tail length and an additional `FIRST_PER_GROUP` summary category for the original five prompts. The summarizer accepts earlier two-layer CSVs as well.
+
+### Four-layer tail experiment
+
+Use `--mode skip-tail --tail-layers 4 --per-group 2 --n-predict 33` with a fresh output directory for a matched comparison with the three-layer run. For Qwen3-32B (64 layers), probe depths are 30, 40, 48, 52, 56 and 60 (no-skip full-tail control); the retained tail comprises layers 61–64. The four paths and K values are unchanged. The full model still generates the reference sequence; the probe uses its verified history and does not measure end-to-end speculative latency. Both runs can be passed to `summarize_skip_tail.py` together to report each tail length separately.

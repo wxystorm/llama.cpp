@@ -22,7 +22,7 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--tag", default=None)
     p.add_argument("--mode", choices=("rank","layer-sim","sublayer","skip-tail"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
-    p.add_argument("--tail-layers", type=int, choices=(2,3), default=2, help="number of original tail blocks for skip-tail mode")
+    p.add_argument("--tail-layers", type=int, choices=(2,3,4), default=2, help="number of original tail blocks for skip-tail mode")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
