@@ -9,6 +9,7 @@ from summarize_similarity import write, percentile
 
 K = (1, 2, 4, 8, 16, 32, 64)
 PATHS = ("direct", "tail_ffn", "tail_attn", "tail_full")
+MIXED_PATH = "tail_attn2_full2"
 LEGACY_PATHS = ("direct", "tail_ffn", "tail_full")
 
 def depths(L, tail):
@@ -29,6 +30,9 @@ def main():
                 r["tail_layers"] = int(r.get("tail_layers",2))
                 if r["tail_layers"] not in (2,3,4):
                     raise SystemExit(f"Unsupported tail length: {r}")
+                r["tail_mixed"] = int(r.get("tail_mixed", 0))
+                if r["tail_mixed"] not in (0,1) or (r["tail_mixed"] and (r["legacy"] or r["tail_layers"] != 4)):
+                    raise SystemExit(f"Invalid mixed tail configuration: {r}")
                 if r["rank"]<1 or (r["rank"]==1)!=(r["target_id"]==r["lens_top1"]):
                     raise SystemExit(f"Invalid rank: {r}")
                 control = r["path"]=="true_final" or (r["path"]=="tail_full" and r["depth"]==r["total_layers"]-r["tail_layers"])
@@ -51,10 +55,12 @@ def main():
         first=next(iter(rows.values()))
         L=first["total_layers"]
         paths=LEGACY_PATHS if first["legacy"] else PATHS
+        if first["tail_mixed"]:
+            paths=(*paths,MIXED_PATH)
         expected={(d,path) for d in depths(L,tail) for path in paths}|{(L,"true_final")}
         if L<16 or set(rows)!=expected:
             raise SystemExit(f"Incomplete or invalid paths: {model} {pid} {step}")
-        if len({(r["total_layers"],r["tail_layers"],r["legacy"],r["category"],r["prompt_tokens"],r["context_tokens"],r["target_id"],r["raw_final_top1"]) for r in rows.values()})!=1:
+        if len({(r["total_layers"],r["tail_layers"],r["legacy"],r["tail_mixed"],r["category"],r["prompt_tokens"],r["context_tokens"],r["target_id"],r["raw_final_top1"]) for r in rows.values()})!=1:
             raise SystemExit(f"Metadata inconsistent: {model} {pid} {step}")
         steps[model,tail,pid].append(step)
         final=rows[L,"true_final"]
@@ -82,7 +88,7 @@ def main():
         if r["batched_final_argmax_mismatches"]:
             print("WARNING: inspect no-skip control before interpreting earlier depths.")
     result=[]
-    order={path:i for i,path in enumerate((*PATHS,"true_final"))}
+    order={path:i for i,path in enumerate((*PATHS,MIXED_PATH,"true_final"))}
     for (model,L,tail,d,path,cat),pairs in sorted(buckets.items(),key=lambda item:(*item[0][:4],order[item[0][4]],item[0][5])):
         n=len(pairs)
         ranks=[r["rank"] for r,_ in pairs]

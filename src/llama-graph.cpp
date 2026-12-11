@@ -1649,7 +1649,9 @@ void llm_graph_context::build_logit_lens() const {
     const int64_t expected = layer_sim_enabled ? n_layer * (sublayer_sim_enabled ? 2 : 1)
         : 1 + (n_layer - start) / 4 + ((n_layer - start) % 4 != 0);
     if (skip_lens_enabled) {
-        GGML_ASSERT(logit_lens_states.size() >= 5 && (logit_lens_states.size()-1)%4 == 0);
+        const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
+        const size_t paths = mixed_env && std::strcmp(mixed_env, "1") == 0 ? 5 : 4;
+        GGML_ASSERT(logit_lens_states.size() >= paths+1 && (logit_lens_states.size()-1)%paths == 0);
     } else {
         GGML_ASSERT((int64_t) logit_lens_states.size() == expected);
     }

@@ -114,3 +114,7 @@ Use `--mode skip-tail --tail-layers 3 --per-group 2 --n-predict 33` for up to 32
 ### Four-layer tail experiment
 
 Use `--mode skip-tail --tail-layers 4 --per-group 2 --n-predict 33` with a fresh output directory for a matched comparison with the three-layer run. For Qwen3-32B (64 layers), probe depths are 30, 40, 48, 52, 56 and 60 (no-skip full-tail control); the retained tail comprises layers 61–64. The four paths and K values are unchanged. The full model still generates the reference sequence; the probe uses its verified history and does not measure end-to-end speculative latency. Both runs can be passed to `summarize_skip_tail.py` together to report each tail length separately.
+
+### Mixed attention/full tail
+
+Add `--tail-mixed` to `--mode skip-tail --tail-layers 4` to record one additional path (`tail_attn2_full2`): the first two of the final four blocks run attention with residual only, then the final two blocks run attention and FFN normally (Qwen3-32B: A61, A62, A63/F63, A64/F64). The mixed branch shares the first three attention evaluations with the attention-only probe, uses verified historical KV and private current-token KV, and leaves the ordinary generation unchanged. The four existing paths, controls, depths and K values are retained. Use a fresh output directory; previous CSV files remain supported when summarized separately.

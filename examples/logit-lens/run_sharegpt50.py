@@ -23,6 +23,7 @@ def main():
     p.add_argument("--tag", default=None)
     p.add_argument("--mode", choices=("rank","layer-sim","sublayer","skip-tail"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
     p.add_argument("--tail-layers", type=int, choices=(2,3,4), default=2, help="number of original tail blocks for skip-tail mode")
+    p.add_argument("--tail-mixed", action="store_true", help="also measure the last four blocks as two attention-only then two full blocks")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
@@ -36,6 +37,8 @@ def main():
     a = p.parse_args()
     if a.n_predict < 2 or min(a.ctx, a.batch, a.ubatch, a.threads) < 1 or not (1 <= a.port <= 65535):
         p.error("invalid decode/search configuration; n-predict must be at least 2")
+    if a.tail_mixed and (a.mode != "skip-tail" or a.tail_layers != 4):
+        p.error("--tail-mixed requires --mode skip-tail --tail-layers 4")
     exe, model, data, out = (v.resolve() for v in (a.server_exe, a.model, a.prompt_dir, a.out))
     for f in (exe, model):
         if not f.is_file(): p.error(f"file not found: {f}")
@@ -57,6 +60,9 @@ def main():
     env["LLAMA_LOGIT_LENS_CSV"] = str(ranks)
     env["LLAMA_LOGIT_LENS_TAG"] = a.tag or model.stem
     env.pop("LLAMA_LOGIT_LENS", None)
+    env.pop("LLAMA_LOGIT_LENS_TAIL_MIXED", None)
+    if a.tail_mixed:
+        env["LLAMA_LOGIT_LENS_TAIL_MIXED"] = "1"
     env["LLAMA_LOGIT_LENS_MODE"] = a.mode
     if a.mode == "skip-tail":
         env["LLAMA_LOGIT_LENS_TAIL_LAYERS"] = str(a.tail_layers)
@@ -137,6 +143,8 @@ def main():
         writer.writeheader()
         seen = set()
         for row in reader:
+            if a.mode == "skip-tail" and int(row.get("tail_mixed", 0)) != int(a.tail_mixed):
+                raise RuntimeError("skip-tail mixed flag mismatch; rebuild the updated server")
             index = int(row["request_number"])
             if not 1 <= index <= len(prompts):
                 raise RuntimeError(f"unexpected request_number={index}; check that no other client used the server")

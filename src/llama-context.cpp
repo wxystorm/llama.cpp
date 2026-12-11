@@ -3027,7 +3027,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
     if (model.arch == LLM_ARCH_QWEN3 && lens_csv && *lens_csv && lens_mode && std::strcmp(lens_mode, "skip-tail") == 0) {
         const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-        res += tail_env && std::strcmp(tail_env, "4") == 0 ? 6144 : 4096;
+        const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
+        const bool mixed = mixed_env && std::strcmp(mixed_env, "1") == 0;
+        res += mixed ? 8192 : (tail_env && std::strcmp(tail_env, "4") == 0 ? 6144 : 4096);
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

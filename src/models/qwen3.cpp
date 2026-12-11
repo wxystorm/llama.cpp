@@ -162,6 +162,9 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
         GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0 || std::strcmp(tail_env, "4") == 0);
         const int tail = tail_env ? std::atoi(tail_env) : 2;
+        const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
+        const bool mixed = mixed_env && std::strcmp(mixed_env, "1") == 0;
+        GGML_ASSERT(!mixed || tail == 4);
         std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-tail};
         for (auto & d : depths) { d = std::min(d, L-tail); }
         std::sort(depths.begin(), depths.end());
@@ -225,7 +228,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         };
 
         // For depth d, t_layer_inp[d] is the original output after d blocks.
-        // Four predictions per depth: direct, FFN-only, attention-only, full tail.
+        // Four baseline predictions plus optional attention-2/full-2 mixed tail.
         // L-tail/full tail is a positive control: no blocks actually skipped.
         for (int d : depths) {
             auto * h = res->get_layer_inp(d);
@@ -233,17 +236,27 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
             auto * f = h;
             auto * a = h;
             auto * full = h;
+            ggml_tensor * mix = nullptr;
             for (int il = L-tail; il < L; ++il) {
                 f = tail_ffn(f, il);
                 auto * a_res = tail_attn(a, il);
                 // Both paths share the first attention result.
                 full = tail_ffn(il == L-tail ? a_res : tail_attn(full, il), il);
+                if (mixed && il >= L-2) {
+                    // Reuse the first three attention results (through layer L-1).
+                    // Then execute FFN of layer L-1 and the full last layer.
+                    mix = tail_ffn(il == L-2 ? a_res : tail_attn(mix, il), il);
+                }
                 a = build_cvec(a_res, il);
             }
             logit_lens_states.push_back(h);
             logit_lens_states.push_back(f);
             logit_lens_states.push_back(a);
             logit_lens_states.push_back(full);
+            if (mixed) {
+                GGML_ASSERT(mix);
+                logit_lens_states.push_back(mix);
+            }
         }
         // Original final residual supplies a batched-head numerical control.
         logit_lens_states.push_back(cur);
