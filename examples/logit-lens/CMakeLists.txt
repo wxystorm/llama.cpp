@@ -3,3 +3,8 @@ add_executable(${TARGET} logit-lens.cpp)
 target_link_libraries(${TARGET} PRIVATE llama ggml Threads::Threads)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 install(TARGETS ${TARGET} RUNTIME)
+
+add_executable(llama-gpu-stage-bench gpu-stage-bench.cpp)
+target_link_libraries(llama-gpu-stage-bench PRIVATE ggml)
+target_compile_features(llama-gpu-stage-bench PRIVATE cxx_std_17)
+install(TARGETS llama-gpu-stage-bench RUNTIME)

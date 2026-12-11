@@ -126,3 +126,32 @@ Use `--mode skip-tail --tail-layers 6 --tail-mixed` to add `tail_attn4_full2`: a
 ### Eight-layer mixed tail with additional depths
 
 Use `--mode skip-tail --tail-layers 8 --tail-mixed` to measure `tail_attn6_full2`: attention only in layers L-7 through L-2, then the last two full layers. For Qwen3-32B the tail spans layers 57–64. Probe depths are 30, 36, 40, 44, 48, 52 and 56 (no-skip full-tail control). The two extra depths apply only to tail length 8; old 2/3/4/6-tail CSVs retain their original expected depths. All five paths use the same reference token sequence and private current-token KV; no PC/phone partition changes are made.
+
+## Isolated CUDA stage batch profiling (dense Qwen3)
+
+`llama-gpu-stage-bench` loads only the requested first N Transformer blocks
+from the original GGUF, directly into CUDA0. No CPU execution backend, llama
+context, embedding or LM head is used. This deliberately avoids automatic
+CPU op offload and the 6 GiB GPU's inability to hold all of Qwen3-32B.
+The Qwen3 attention width uses head_count * head_dim (not hidden_size).
+
+Build `llama-gpu-stage-bench` with GGML_CUDA=ON and LLAMA_BUILD_EXAMPLES=ON.
+For example, on Windows from this repository:
+
+```powershell
+cmake --build build-logit-lens-win --config Release --target llama-gpu-stage-bench -j 8
+.\build-logit-lens-win\bin\Release\llama-gpu-stage-bench.exe --model E:\llama\models\Qwen3-32B-Q4_K_M.gguf --layers 8 --batch 4 --kv 512 --warmups 3 --repeats 20
+```
+
+The benchmark uses a deterministic synthetic hidden-state input and populated
+F16 historical K/V, causal attention over consecutive token positions and real
+quantized weights. `--kv` is the **total attention read span**, including the
+current batch, fixed at a multiple of 256 to hold the KV tensor geometry
+constant across batch sizes; the history has `kv - batch` positions.
+The timed interval starts after weights, KV, graph and inputs are prepared,
+and includes synchronized device execution of all N layers, including KV
+writes. It excludes disk reads, weight upload, input upload, and output
+readback. CSV fields report median/p90/min/max latency, resident weight/KV/
+workspace bytes, file read time and synchronous weight upload time separately.
+These are synthetic single-sequence forward timings, not independent
+speculative-branch timings or a full-system dual-bank transfer benchmark.
