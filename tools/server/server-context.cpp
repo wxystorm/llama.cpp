@@ -1232,15 +1232,15 @@ private:
             const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
             if (lens_mode && std::string(lens_mode) == "skip-tail") {
                 const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3" && std::string(tail_env) != "4" && std::string(tail_env) != "6") {
-                    SRV_ERR("%s", "Skip-tail requires 2, 3, 4 or 6 tail layers\n");
+                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3" && std::string(tail_env) != "4" && std::string(tail_env) != "6" && std::string(tail_env) != "8") {
+                    SRV_ERR("%s", "Skip-tail requires 2, 3, 4, 6 or 8 tail layers\n");
                     return false;
                 }
                 lens_tail_layers = tail_env ? std::atoi(tail_env) : 2;
                 const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
                 lens_tail_mixed = mixed_env && std::string(mixed_env) == "1";
-                if (lens_tail_mixed && lens_tail_layers != 4 && lens_tail_layers != 6) {
-                    SRV_ERR("%s", "Mixed skip-tail requires 4 or 6 tail layers\n");
+                if (lens_tail_mixed && lens_tail_layers != 4 && lens_tail_layers != 6 && lens_tail_layers != 8) {
+                    SRV_ERR("%s", "Mixed skip-tail requires 4, 6 or 8 tail layers\n");
                     return false;
                 }
                 // One physical stream; private KV replacement uses physical cell indices.
@@ -1397,6 +1397,10 @@ private:
                     return false;
                 }
                 lens_depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-lens_tail_layers};
+                if (lens_tail_layers == 8) {
+                    lens_depths.push_back(9*L/16);
+                    lens_depths.push_back(11*L/16);
+                }
                 for (auto & d : lens_depths) { d = std::min(d, L-lens_tail_layers); }
                 std::sort(lens_depths.begin(), lens_depths.end());
                 lens_depths.erase(std::unique(lens_depths.begin(), lens_depths.end()), lens_depths.end());
@@ -5055,6 +5059,7 @@ private:
             const bool final = col == columns-1;
             const int32_t depth = final ? L : lens_depths[col/paths_per_depth];
             const char * paths[] = {"direct", "tail_ffn", "tail_attn", "tail_full",
+                lens_tail_layers == 8 ? "tail_attn6_full2" :
                 lens_tail_layers == 6 ? "tail_attn4_full2" : "tail_attn2_full2"};
             const int32_t path_idx = col%paths_per_depth;
             const char * path = final ? "true_final" : paths[path_idx];

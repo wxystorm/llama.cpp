@@ -160,12 +160,16 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         const auto * kv = inp_attn->mctx;
         const int L = n_layer;
         const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0 || std::strcmp(tail_env, "4") == 0 || std::strcmp(tail_env, "6") == 0);
+        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0 || std::strcmp(tail_env, "4") == 0 || std::strcmp(tail_env, "6") == 0 || std::strcmp(tail_env, "8") == 0);
         const int tail = tail_env ? std::atoi(tail_env) : 2;
         const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
         const bool mixed = mixed_env && std::strcmp(mixed_env, "1") == 0;
-        GGML_ASSERT(!mixed || tail == 4 || tail == 6);
+        GGML_ASSERT(!mixed || tail == 4 || tail == 6 || tail == 8);
         std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-tail};
+        if (tail == 8) {
+            depths.push_back(9*L/16);  // 36/64
+            depths.push_back(11*L/16); // 44/64
+        }
         for (auto & d : depths) { d = std::min(d, L-tail); }
         std::sort(depths.begin(), depths.end());
         depths.erase(std::unique(depths.begin(), depths.end()), depths.end());

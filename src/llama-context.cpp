@@ -3030,8 +3030,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
         const bool mixed = mixed_env && std::strcmp(mixed_env, "1") == 0;
         const bool tail6 = tail_env && std::strcmp(tail_env, "6") == 0;
-        // The six-block variants need additional graph metadata for the extra probes.
-        res += tail6 ? (mixed ? 12288 : 9216) :
+        const bool tail8 = tail_env && std::strcmp(tail_env, "8") == 0;
+        // Eight blocks and two additional depths require more graph metadata.
+        res += tail8 ? (mixed ? 20480 : 16384) :
+                tail6 ? (mixed ? 12288 : 9216) :
                 (mixed ? 8192 : (tail_env && std::strcmp(tail_env, "4") == 0 ? 6144 : 4096));
     }
 

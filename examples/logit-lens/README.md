@@ -122,3 +122,7 @@ Add `--tail-mixed` to `--mode skip-tail --tail-layers 4` to record one additiona
 ### Six-layer mixed tail
 
 Use `--mode skip-tail --tail-layers 6 --tail-mixed` to add `tail_attn4_full2`: attention only in layers L-5 through L-2, then both attention and FFN in layers L-1 and L. For Qwen3-32B the tail spans layers 59–64 and the start depths are 30, 40, 48, 52, 56, 58 (no-skip full-tail control). The four baseline paths and K values are unchanged, and the mixed path reuses its first five attention evaluations with the attention-only probe. Use the same prompt and generation length settings as the earlier run for a matched comparison.
+
+### Eight-layer mixed tail with additional depths
+
+Use `--mode skip-tail --tail-layers 8 --tail-mixed` to measure `tail_attn6_full2`: attention only in layers L-7 through L-2, then the last two full layers. For Qwen3-32B the tail spans layers 57–64. Probe depths are 30, 36, 40, 44, 48, 52 and 56 (no-skip full-tail control). The two extra depths apply only to tail length 8; old 2/3/4/6-tail CSVs retain their original expected depths. All five paths use the same reference token sequence and private current-token KV; no PC/phone partition changes are made.

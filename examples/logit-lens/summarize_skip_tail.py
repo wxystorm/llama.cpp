@@ -9,11 +9,14 @@ from summarize_similarity import write, percentile
 
 K = (1, 2, 4, 8, 16, 32, 64)
 PATHS = ("direct", "tail_ffn", "tail_attn", "tail_full")
-MIXED_PATHS = {4: "tail_attn2_full2", 6: "tail_attn4_full2"}
+MIXED_PATHS = {4: "tail_attn2_full2", 6: "tail_attn4_full2", 8: "tail_attn6_full2"}
 LEGACY_PATHS = ("direct", "tail_ffn", "tail_full")
 
 def depths(L, tail):
-    return sorted(set(min(d,L-tail) for d in (L//2-2,5*L//8,3*L//4,13*L//16,7*L//8,15*L//16,L-tail)))
+    points = [L//2-2,5*L//8,3*L//4,13*L//16,7*L//8,15*L//16,L-tail]
+    if tail == 8:
+        points.extend((9*L//16,11*L//16))
+    return sorted(set(min(d,L-tail) for d in points))
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -28,7 +31,7 @@ def main():
                     r[k]=int(r[k])
                 r["legacy"] = "tail_layers" not in r
                 r["tail_layers"] = int(r.get("tail_layers",2))
-                if r["tail_layers"] not in (2,3,4,6):
+                if r["tail_layers"] not in (2,3,4,6,8):
                     raise SystemExit(f"Unsupported tail length: {r}")
                 r["tail_mixed"] = int(r.get("tail_mixed", 0))
                 if r["tail_mixed"] not in (0,1) or (r["tail_mixed"] and (r["legacy"] or r["tail_layers"] not in MIXED_PATHS)):
