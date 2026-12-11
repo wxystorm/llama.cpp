@@ -160,11 +160,11 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         const auto * kv = inp_attn->mctx;
         const int L = n_layer;
         const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0 || std::strcmp(tail_env, "4") == 0);
+        GGML_ASSERT(!tail_env || std::strcmp(tail_env, "2") == 0 || std::strcmp(tail_env, "3") == 0 || std::strcmp(tail_env, "4") == 0 || std::strcmp(tail_env, "6") == 0);
         const int tail = tail_env ? std::atoi(tail_env) : 2;
         const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
         const bool mixed = mixed_env && std::strcmp(mixed_env, "1") == 0;
-        GGML_ASSERT(!mixed || tail == 4);
+        GGML_ASSERT(!mixed || tail == 4 || tail == 6);
         std::vector<int> depths = {L/2-2, 5*L/8, 3*L/4, 13*L/16, 7*L/8, 15*L/16, L-tail};
         for (auto & d : depths) { d = std::min(d, L-tail); }
         std::sort(depths.begin(), depths.end());
@@ -228,7 +228,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         };
 
         // For depth d, t_layer_inp[d] is the original output after d blocks.
-        // Four baseline predictions plus optional attention-2/full-2 mixed tail.
+        // Four baseline predictions plus optional attention-only prefix of the tail followed by two full blocks.
         // L-tail/full tail is a positive control: no blocks actually skipped.
         for (int d : depths) {
             auto * h = res->get_layer_inp(d);
@@ -243,7 +243,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                 // Both paths share the first attention result.
                 full = tail_ffn(il == L-tail ? a_res : tail_attn(full, il), il);
                 if (mixed && il >= L-2) {
-                    // Reuse the first three attention results (through layer L-1).
+                    // Reuse the first tail-1 attention results (through layer L-1).
                     // Then execute FFN of layer L-1 and the full last layer.
                     mix = tail_ffn(il == L-2 ? a_res : tail_attn(mix, il), il);
                 }

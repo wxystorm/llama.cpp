@@ -118,3 +118,7 @@ Use `--mode skip-tail --tail-layers 4 --per-group 2 --n-predict 33` with a fresh
 ### Mixed attention/full tail
 
 Add `--tail-mixed` to `--mode skip-tail --tail-layers 4` to record one additional path (`tail_attn2_full2`): the first two of the final four blocks run attention with residual only, then the final two blocks run attention and FFN normally (Qwen3-32B: A61, A62, A63/F63, A64/F64). The mixed branch shares the first three attention evaluations with the attention-only probe, uses verified historical KV and private current-token KV, and leaves the ordinary generation unchanged. The four existing paths, controls, depths and K values are retained. Use a fresh output directory; previous CSV files remain supported when summarized separately.
+
+### Six-layer mixed tail
+
+Use `--mode skip-tail --tail-layers 6 --tail-mixed` to add `tail_attn4_full2`: attention only in layers L-5 through L-2, then both attention and FFN in layers L-1 and L. For Qwen3-32B the tail spans layers 59–64 and the start depths are 30, 40, 48, 52, 56, 58 (no-skip full-tail control). The four baseline paths and K values are unchanged, and the mixed path reuses its first five attention evaluations with the attention-only probe. Use the same prompt and generation length settings as the earlier run for a matched comparison.

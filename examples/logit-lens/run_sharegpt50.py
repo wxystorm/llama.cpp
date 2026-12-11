@@ -22,8 +22,8 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--tag", default=None)
     p.add_argument("--mode", choices=("rank","layer-sim","sublayer","skip-tail"), default="rank", help="Vocabulary rank probe or per-layer residual stream similarity")
-    p.add_argument("--tail-layers", type=int, choices=(2,3,4), default=2, help="number of original tail blocks for skip-tail mode")
-    p.add_argument("--tail-mixed", action="store_true", help="also measure the last four blocks as two attention-only then two full blocks")
+    p.add_argument("--tail-layers", type=int, choices=(2,3,4,6), default=2, help="number of original tail blocks for skip-tail mode")
+    p.add_argument("--tail-mixed", action="store_true", help="also measure the tail as attention-only blocks followed by two full blocks (tail length 4 or 6)")
     p.add_argument("--ngl", default="12")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--batch", type=int, default=2048)
@@ -37,8 +37,8 @@ def main():
     a = p.parse_args()
     if a.n_predict < 2 or min(a.ctx, a.batch, a.ubatch, a.threads) < 1 or not (1 <= a.port <= 65535):
         p.error("invalid decode/search configuration; n-predict must be at least 2")
-    if a.tail_mixed and (a.mode != "skip-tail" or a.tail_layers != 4):
-        p.error("--tail-mixed requires --mode skip-tail --tail-layers 4")
+    if a.tail_mixed and (a.mode != "skip-tail" or a.tail_layers not in (4,6)):
+        p.error("--tail-mixed requires --mode skip-tail --tail-layers 4 or 6")
     exe, model, data, out = (v.resolve() for v in (a.server_exe, a.model, a.prompt_dir, a.out))
     for f in (exe, model):
         if not f.is_file(): p.error(f"file not found: {f}")

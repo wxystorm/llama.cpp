@@ -9,7 +9,7 @@ from summarize_similarity import write, percentile
 
 K = (1, 2, 4, 8, 16, 32, 64)
 PATHS = ("direct", "tail_ffn", "tail_attn", "tail_full")
-MIXED_PATH = "tail_attn2_full2"
+MIXED_PATHS = {4: "tail_attn2_full2", 6: "tail_attn4_full2"}
 LEGACY_PATHS = ("direct", "tail_ffn", "tail_full")
 
 def depths(L, tail):
@@ -28,10 +28,10 @@ def main():
                     r[k]=int(r[k])
                 r["legacy"] = "tail_layers" not in r
                 r["tail_layers"] = int(r.get("tail_layers",2))
-                if r["tail_layers"] not in (2,3,4):
+                if r["tail_layers"] not in (2,3,4,6):
                     raise SystemExit(f"Unsupported tail length: {r}")
                 r["tail_mixed"] = int(r.get("tail_mixed", 0))
-                if r["tail_mixed"] not in (0,1) or (r["tail_mixed"] and (r["legacy"] or r["tail_layers"] != 4)):
+                if r["tail_mixed"] not in (0,1) or (r["tail_mixed"] and (r["legacy"] or r["tail_layers"] not in MIXED_PATHS)):
                     raise SystemExit(f"Invalid mixed tail configuration: {r}")
                 if r["rank"]<1 or (r["rank"]==1)!=(r["target_id"]==r["lens_top1"]):
                     raise SystemExit(f"Invalid rank: {r}")
@@ -56,7 +56,7 @@ def main():
         L=first["total_layers"]
         paths=LEGACY_PATHS if first["legacy"] else PATHS
         if first["tail_mixed"]:
-            paths=(*paths,MIXED_PATH)
+            paths=(*paths,MIXED_PATHS[tail])
         expected={(d,path) for d in depths(L,tail) for path in paths}|{(L,"true_final")}
         if L<16 or set(rows)!=expected:
             raise SystemExit(f"Incomplete or invalid paths: {model} {pid} {step}")
@@ -88,7 +88,7 @@ def main():
         if r["batched_final_argmax_mismatches"]:
             print("WARNING: inspect no-skip control before interpreting earlier depths.")
     result=[]
-    order={path:i for i,path in enumerate((*PATHS,MIXED_PATH,"true_final"))}
+    order={path:i for i,path in enumerate((*PATHS,*MIXED_PATHS.values(),"true_final"))}
     for (model,L,tail,d,path,cat),pairs in sorted(buckets.items(),key=lambda item:(*item[0][:4],order[item[0][4]],item[0][5])):
         n=len(pairs)
         ranks=[r["rank"] for r,_ in pairs]

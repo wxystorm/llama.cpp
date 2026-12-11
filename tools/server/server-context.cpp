@@ -1232,15 +1232,15 @@ private:
             const char * lens_mode = std::getenv("LLAMA_LOGIT_LENS_MODE");
             if (lens_mode && std::string(lens_mode) == "skip-tail") {
                 const char * tail_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_LAYERS");
-                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3" && std::string(tail_env) != "4") {
-                    SRV_ERR("%s", "Skip-tail requires 2, 3 or 4 tail layers\n");
+                if (tail_env && std::string(tail_env) != "2" && std::string(tail_env) != "3" && std::string(tail_env) != "4" && std::string(tail_env) != "6") {
+                    SRV_ERR("%s", "Skip-tail requires 2, 3, 4 or 6 tail layers\n");
                     return false;
                 }
                 lens_tail_layers = tail_env ? std::atoi(tail_env) : 2;
                 const char * mixed_env = std::getenv("LLAMA_LOGIT_LENS_TAIL_MIXED");
                 lens_tail_mixed = mixed_env && std::string(mixed_env) == "1";
-                if (lens_tail_mixed && lens_tail_layers != 4) {
-                    SRV_ERR("%s", "Mixed skip-tail requires 4 tail layers\n");
+                if (lens_tail_mixed && lens_tail_layers != 4 && lens_tail_layers != 6) {
+                    SRV_ERR("%s", "Mixed skip-tail requires 4 or 6 tail layers\n");
                     return false;
                 }
                 // One physical stream; private KV replacement uses physical cell indices.
@@ -5054,7 +5054,8 @@ private:
         for (int32_t col=0; col<columns; ++col) {
             const bool final = col == columns-1;
             const int32_t depth = final ? L : lens_depths[col/paths_per_depth];
-            static const char * paths[] = {"direct", "tail_ffn", "tail_attn", "tail_full", "tail_attn2_full2"};
+            const char * paths[] = {"direct", "tail_ffn", "tail_attn", "tail_full",
+                lens_tail_layers == 6 ? "tail_attn4_full2" : "tail_attn2_full2"};
             const int32_t path_idx = col%paths_per_depth;
             const char * path = final ? "true_final" : paths[path_idx];
             const bool control = final || (depth==L-lens_tail_layers && path_idx==3);
