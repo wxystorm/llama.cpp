@@ -128,7 +128,7 @@ def hardware_config(args, layout):
     return {
         "format": 1, "policy": POLICY, "backend": "native-autonomous",
         "prompt_mode": "RAW" if args.model_size == "24b" else "CHAT",
-        "synthetic_input": "RAW_PREFIX" if args.model_size == "24b" else "EXACT_CHAT",
+        "synthetic_input": "RAW_PREFIX" if args.model_size in ("24b", "70b") else "EXACT_CHAT",
         "model": file_id(args.model), "model_size": args.model_size,
         "model_layers": args.model_layers, "cpu_layers": args.cpu_layers,
         "pc_layers": layout, "cuda_layers": layout - args.cpu_layers,
@@ -252,7 +252,7 @@ def holdout_points(b, maximum):
 
 
 def exact_prompt(args, root, total):
-    raw = getattr(args, "model_size", None) == "24b"
+    raw = getattr(args, "model_size", None) in ("24b", "70b")
     path = root / "prompts" / f"synthetic-{total}.txt"
     meta = path.with_suffix(".json")
     def metadata():
@@ -384,7 +384,7 @@ class Measurements:
 
     def run(self, phase, cuts, repeat):
         total = sum(cuts)
-        raw = getattr(self.args, "model_size", None) == "24b"
+        raw = getattr(self.args, "model_size", None) in ("24b", "70b")
         prompt = self.prompt(total)
         job = {"phase": phase, "cuts": list(cuts), "repeat": repeat,
                "prompt_sha256": digest_bytes(prompt.encode("utf-8"))}

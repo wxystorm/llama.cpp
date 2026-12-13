@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real dense Qwen3-14B/32B full-Prefill native Phone A/B.
+"""Real dense Qwen3 and Llama full-Prefill native Phone A/B.
 
 Legacy and native runs use the SAME raw prompt and token schedule.
 Native mode changes the actual llama.cpp model graph, not just a smoke RPC.
@@ -29,15 +29,15 @@ def arguments() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--exe", required=True, help="rebuilt native-branch llama-cli.exe")
     p.add_argument("--model", required=True)
-    p.add_argument("--model-size", choices=("auto", "14b", "24b", "32b"), default="auto",
+    p.add_argument("--model-size", choices=("auto", "14b", "24b", "32b", "70b"), default="auto",
                    help="verify actual dense GGUF model; default auto-detect")
     p.add_argument("--rpc", required=True, help="same endpoint used for --rpc")
     p.add_argument("--prompt-file", required=True)
     p.add_argument("--sessions", type=int, choices=(1, 2, 3, 4), default=1)
     p.add_argument("--pc-layers", type=int, default=None,
-                   help="first Phone HTP layer (14B 1..39, 32B 1..63)")
+                   help="first Phone HTP layer (14B 1..39, 32B 1..63, 70B 16..79)")
     p.add_argument("--cpu-layers", type=int, default=None,
-                   help="PC CPU prefix; auto 16 for 14B / 44 for 32B")
+                   help="PC CPU prefix; auto 16 for 14B / 44 for 32B / 64 for 70B")
     p.add_argument("--cuda-layers", type=int, default=None,
                    help="number of PC CUDA layers, derives CPU count")
     p.add_argument("--phone-layers", type=int, default=None,

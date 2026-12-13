@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact Qwen3 14B/32B and dense Llama/Mistral 24B native contract.
+"""Exact Qwen3 14B/32B and dense Llama 70B / Mistral 24B native contract.
 
 Read GGUF metadata, not the filename. The HTP executor consumes the same
 metadata-derived tensor shapes as the original Jupiter model. No Decode.
@@ -27,6 +27,8 @@ class ModelLayout:
 
     @property
     def label(self) -> str:
+        if self.family == "70b":
+            return "Llama-3.3-70B"
         return "Mistral-Small-3.2-24B" if self.family == "24b" else f"Qwen3-{self.family.upper()}"
 
     @property
@@ -40,6 +42,8 @@ class ModelLayout:
 
     @property
     def default_cpu_layers(self) -> int:
+        if self.family == "70b":
+            return 64
         return 25 if self.family == "24b" else 16 if self.layers == 40 else 44
 
     @property
@@ -65,10 +69,13 @@ def inspect_model(path: Path, family: str = "auto") -> ModelLayout:
     kv_heads = model.attention_head_count_kv
     hidden = model.embedding_length
     head_dim = model.attention_key_length or model.rope_dimension_count
+    if not head_dim and (model.architecture, layers, hidden, heads) == ("llama", 80, 8192, 64):
+        head_dim = hidden // heads
     value_dim = model.attention_value_length or head_dim
     shape = (model.architecture, layers, hidden, heads, kv_heads, head_dim)
     supported = {
         ("qwen3", 40, 5120, 40, 8, 128): "14b",
+        ("llama", 80, 8192, 64, 8, 128): "70b",
         ("llama", 40, 5120, 32, 8, 128): "24b",
         ("qwen3", 64, 5120, 64, 8, 128): "32b",
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command Qwen3-14B/32B Phone-owned Prefill suite over ShareGPT prompts.
+"""One-command dense Phone-owned Prefill suite over ShareGPT prompts.
 
 Per Prompt: exact chat-templated Token count -> valid Chunk/KV plan ->
 one selected native mode OR optional same-shape warmup + Sync/Autonomous A/B
@@ -159,8 +159,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--skip-legacy-logits-check", action="store_true",
                    help="resident Stage2/3 timing only; tolerate nonfinite legacy logits, "
                         "never weaken native output checks")
-    p.add_argument("--model", required=True, help="dense Qwen3-14B/32B or Mistral-Small-3.2-24B GGUF")
-    p.add_argument("--model-size", choices=("auto", "14b", "24b", "32b"),
+    p.add_argument("--model", required=True, help="dense Qwen3-14B/32B, Mistral-Small-3.2-24B or Llama-3.3-70B GGUF")
+    p.add_argument("--model-size", choices=("auto", "14b", "24b", "32b", "70b"),
                    default="auto", help="verify GGUF architecture; default auto")
     p.add_argument("--rpc", required=True, help="running Phone host:port")
     p.add_argument("--prompts-dir", required=True,
@@ -171,12 +171,12 @@ def parse_args() -> argparse.Namespace:
                         "0,128,256,512,1024 (5x10=50); 'all' opts in to "
                         "other groups including 2048")
     p.add_argument("--out-dir", default=None,
-                   help="default: jupiter-autonomous-{14b|24b|32b}-dp-2048")
+                   help="default: jupiter-autonomous-{14b|24b|32b|70b}-dp-2048")
     p.add_argument("--layouts", default=None,
-                   help="first Phone layer: 14B 1..39; 32B 1..63; "
+                   help="first Phone layer: 14B 1..39; 32B 1..63; 70B 16..79; "
                         "CPU prefix and HTP memory constraints still apply")
     p.add_argument("--cpu-layers", type=int, default=None,
-                   help="PC CPU layers (default 16 for 14B, 44 for 32B)")
+                   help="PC CPU layers (default 16 for 14B, 44 for 32B, 64 for 70B)")
     p.add_argument("--cuda-layers", type=int, default=None,
                    help="PC CUDA layers; derives CPU when not explicitly set")
     p.add_argument("--phone-layers", type=int, default=None,
@@ -654,6 +654,11 @@ def stage2_for_layout(args: argparse.Namespace, cases: list[dict],
                 "--repeats", str(args.stage2_repeats),
                 "--out-dir", str(stage2), "--resume",
             ]
+            if getattr(args, "model_size", None) == "70b":
+                # Include widths above the historical 128 limit in the b sweep.
+                sizes = [x for x in offline.x_grid(args.max_chunk)
+                         if x == sample["tokens"] or x <= sample["tokens"] - 8]
+                command.extend(["--candidates", ",".join(map(str, sizes))])
             print(f"[PHONE_SUITE_STAGE2] layout={layout}"
                   f" sample={sample['name']} tokens={sample['tokens']}"
                   " policy=MEASURED_MINIMUM_B status=RUN", flush=True)
@@ -1092,6 +1097,8 @@ def run() -> int:
         cuda_layers=args.cuda_layers, phone_layers=args.phone_layers)
     args.model_size = model.family
     args.model_layers = model.layers
+    if args.model_size == "70b" and (not args.resident_server or args.legacy_calibration):
+        raise ValueError("70B requires the native resident server with mmap")
     if args.model_size == "24b":
         if not args.resident_server and not args.dry_run:
             raise ValueError("24B raw Prompt benchmark requires -UseServer")
@@ -1160,7 +1167,7 @@ def run() -> int:
             and args.pattern == "prompt_*_*.txt"):
         counts = {g: sum(group_of(p) == g for p in files) for g in groups}
         if any(n != 10 for n in counts.values()):
-            raise ValueError(f"ShareGPT40 requires exactly 10 prompts per "
+            raise ValueError(f"ShareGPT50 requires exactly 10 prompts per "
                              f"group 0/128/256/512/1024; found {counts}")
     if args.expected_count and len(files) != args.expected_count:
         raise ValueError(f"Expected {args.expected_count} unique Prompts, "

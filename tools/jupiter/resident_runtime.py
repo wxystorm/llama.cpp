@@ -296,6 +296,11 @@ class ResidentServer:
                            prompt_mode="RAW" if getattr(args, "model_size", None) == "24b" else "CHAT",
                            legacy_timing_only=bool(not native and
                                getattr(args, "skip_legacy_logits_check", False)))
+        if getattr(args, "model_size", None) == "70b":
+            self.config["mmap"] = True
+            if calibration and getattr(args, "sequence_policy", None) == "jupiter-offline-dp":
+                # Synthetic widths can be shorter than the Llama chat template.
+                self.config["prompt_mode"] = "RAW"
         self.exe = Path(args.resident_server).resolve()
         self.log = Path(output) / "resident-runtime" / (
             ("native-calibration" if calibration else "native" if native else "legacy")
@@ -333,6 +338,8 @@ class ResidentServer:
                "-b", str(cfg["batch"]), "-ub", str(cfg["ubatch"]),
                "-t", str(cfg["threads"]), "--flash-attn", "on", "--no-warmup",
                "-lv", "4", "--host", "127.0.0.1", "--port", "0", "--api-key", self.key]
+        if cfg.get("mmap"):
+            cmd.extend(["--mmap", "--fit", "off", "-ctk", "f16", "-ctv", "f16", "--timeout", str(self.timeout)])
         options = dict(stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT, env=env)
         if os.name == "nt":
             options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
