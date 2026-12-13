@@ -15,6 +15,7 @@ extern "C" {
 #define GGML_RPC_PHONE_OWNED_CALIBRATION_FLAG 2u
 // Keep calibration at bit 1; bit 2 identifies Llama dense layer math.
 #define GGML_RPC_PHONE_OWNED_LLAMA_DENSE_FLAG 4u
+#define GGML_RPC_PHONE_OWNED_SHARED_ROPE_FLAG 8u
 
 #ifdef  __cplusplus
 static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");

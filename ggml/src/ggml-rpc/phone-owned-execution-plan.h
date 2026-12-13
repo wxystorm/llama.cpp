@@ -28,6 +28,8 @@ inline bool is_calibration_flags(uint32_t flags) {
 }
 // Calibration is a parent cache namespace; Llama math is a distinct bit.
 static constexpr uint32_t k_flag_llama_dense = 4u;
+// Older executors must reject plans requiring GGUF frequency factors.
+static constexpr uint32_t k_flag_shared_rope = 8u;
 static constexpr uint32_t k_rope_norm = 0; // GGML_ROPE_TYPE_NORMAL
 static constexpr uint32_t k_rope_neox = 2; // GGML_ROPE_TYPE_NEOX
 static constexpr uint32_t k_f16 = 1;      // GGML_TYPE_F16
@@ -109,7 +111,7 @@ inline region_plan single_layer_plan(
     region_plan child = parent;
     child.version = k_plan_version;
     // Calibration stays parent-only; architecture must survive Pn -> P1.
-    child.flags = k_flag_flash_attn | (parent.flags & k_flag_llama_dense);
+    child.flags = k_flag_flash_attn | (parent.flags & (k_flag_llama_dense | k_flag_shared_rope));
     child.region = internal_layer_region(parent, offset);
     child.layer = parent.layer + offset;
     return child;
@@ -172,7 +174,8 @@ inline bool validate(const region_plan & p, const char * & reason) {
     reason = "NONE";
     const uint32_t layers = layer_count(p);
     const uint32_t math_flags = k_flag_flash_attn |
-        (is_llama_dense(p) ? k_flag_llama_dense : 0u);
+        (is_llama_dense(p) ? k_flag_llama_dense : 0u) |
+        (is_llama_dense(p) && p.n_embd == 8192 ? k_flag_shared_rope : 0u);
     const bool legacy = p.version == k_plan_version &&
         (p.flags & ~k_flag_calibration) == math_flags;
     const bool multi = p.version == k_multi_plan_version &&

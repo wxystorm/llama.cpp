@@ -108,11 +108,12 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     const bool phone_native = !embed && params.jupiter_phone_owned_op != nullptr;
     const int phone_first = phone_native ? params.jupiter_phone_first_layer : int(n_layer);
     if (phone_native) {
-        GGML_ASSERT(n_layer == 40 && n_embd == 5120 &&
-                    n_head == 32 && n_head_kv == 8 && n_embd_head == 128 &&
+        GGML_ASSERT(((n_layer == 40 && n_embd == 5120 && n_head == 32) ||
+                     (n_layer == 80 && n_embd == 8192 && n_head == 64)) &&
+                    n_head_kv == 8 && n_embd_head == 128 &&
                     phone_first > 0 && phone_first < int(n_layer) &&
                     int(n_layer) - phone_first <= 64 &&
-                    "Jupiter native Llama/Mistral-24B suffix contract");
+                    "Jupiter native dense Llama suffix contract");
     }
 
     inpL = build_inp_embd(model.tok_embd);

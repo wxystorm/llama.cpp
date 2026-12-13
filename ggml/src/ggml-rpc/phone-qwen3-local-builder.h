@@ -36,6 +36,7 @@ struct layer_weights {
     ggml_tensor * ffn_gate_b = nullptr;
     ggml_tensor * ffn_up_b = nullptr;
     ggml_tensor * ffn_down_b = nullptr;
+    ggml_tensor * rope_factors = nullptr;
 };
 
 struct graph_result {
@@ -107,6 +108,13 @@ inline bool validate_weights(const ggml_phone_owned::region_plan & p,
         return t && t->ne[0] == n0 && t->ne[1] == n1 &&
             t->ne[2] == 1 && t->ne[3] == 1;
     };
+    if (ggml_phone_owned::is_llama_dense(p) && p.n_embd == 8192 &&
+            (p.n_heads != 64 || p.n_heads_kv != 8 || p.head_dim != 128 ||
+             !vec(w.rope_factors, 64) || w.rope_factors->type != GGML_TYPE_F32 ||
+             !w.ffn_gate || w.ffn_gate->ne[1] != 28672)) {
+        reason = "LLAMA70B_INVALID_SHAPE_OR_ROPE_FACTORS";
+        return false;
+    }
     if (!vec(w.attn_norm, d) || !mat(w.wq, d, hq) ||
             !mat(w.wk, d, hk) || !mat(w.wv, d, hk) ||
             !mat(w.wo, hq, d) || !vec(w.ffn_norm, d) ||
@@ -255,11 +263,11 @@ inline bool build_graph(ggml_context * ctx,
         q = ggml_mul(ctx, ggml_rms_norm(ctx, q, p.rms_norm_eps), w.q_norm);
         k = ggml_mul(ctx, ggml_rms_norm(ctx, k, p.rms_norm_eps), w.k_norm);
     }
-    q = ggml_rope_ext(ctx, q, pos, nullptr, p.head_dim, p.rope_type,
+    q = ggml_rope_ext(ctx, q, pos, w.rope_factors, p.head_dim, p.rope_type,
                        p.n_ctx_orig, p.rope_freq_base, p.rope_freq_scale,
                        p.rope_ext_factor, p.rope_attn_factor,
                        p.rope_beta_fast, p.rope_beta_slow);
-    k = ggml_rope_ext(ctx, k, pos, nullptr, p.head_dim, p.rope_type,
+    k = ggml_rope_ext(ctx, k, pos, w.rope_factors, p.head_dim, p.rope_type,
                        p.n_ctx_orig, p.rope_freq_base, p.rope_freq_scale,
                        p.rope_ext_factor, p.rope_attn_factor,
                        p.rope_beta_fast, p.rope_beta_slow);

@@ -1315,23 +1315,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             hparams.n_embd_head_k() == 128;
         // Mistral Small 3.2 text GGUF uses the dense Llama architecture.
         // Keep this gate narrow; arbitrary Llama/MoE/SWA math is not native.
-        const bool native_llama24_shape = arch == LLM_ARCH_LLAMA &&
-            n_layer_all == 40 && hparams.n_embd == 5120 &&
-            hparams.n_head() == 32 && hparams.n_head_kv() == 8 &&
+        const bool native_llama_shape = arch == LLM_ARCH_LLAMA &&
+            ((n_layer_all == 40 && hparams.n_embd == 5120 && hparams.n_head() == 32) ||
+             (n_layer_all == 80 && hparams.n_embd == 8192 && hparams.n_head() == 64 &&
+              hparams.n_ff() == 28672)) && hparams.n_head_kv() == 8 &&
             hparams.n_embd_head_k() == 128 && hparams.n_embd_head_v() == 128 &&
             hparams.n_rot() == 128 && hparams.n_expert == 0 &&
             !hparams.use_kq_norm && !hparams.is_swa_any() &&
             hparams.rope_type == LLAMA_ROPE_TYPE_NORM;
         if (jupiter_phone_native &&
-                (!(native_qwen3_shape || native_llama24_shape) || jupiter_pc_layers <= 0 ||
+                (!(native_qwen3_shape || native_llama_shape) || jupiter_pc_layers <= 0 ||
                  jupiter_pc_layers >= n_layer_all ||
                  n_layer_all - jupiter_pc_layers > 64)) {
             throw std::runtime_error(
                 "Jupiter native Phone-owned Prefill requires dense Qwen3-14B"
-                " (40 layers), Qwen3-32B (64 layers), or Llama/Mistral-24B"
-                " (40 layers, Q32/KV8), with a contiguous"
+                " (40 layers), Qwen3-32B (64 layers), Llama/Mistral-24B"
+                " (40 layers, Q32/KV8), or Llama-3.3-70B (80 layers, Q64/KV8), with a contiguous"
                 " Phone suffix bounded by the 64-layer RPC descriptor,"
-                " a nonempty PC prefix, and 5120 hidden features");
+                " and a nonempty PC prefix");
         }
         if (split_mode != LLAMA_SPLIT_MODE_LAYER) {
             throw std::runtime_error("LLAMA_JUPITER_PREFILL requires --split-mode layer");

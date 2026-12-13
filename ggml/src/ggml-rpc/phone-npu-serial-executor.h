@@ -127,7 +127,7 @@ public:
                           uint32_t layer,
                           std::string & reason,
                           model_load_stats & stats,
-                          bool llama_dense = false) {
+                          bool llama_dense = false, bool shared_rope = false) {
         reason.clear();
         stats = {};
         if (backend_ == nullptr || local.get_info == nullptr ||
@@ -171,10 +171,12 @@ public:
         }
         std::unordered_map<
             std::string, std::unique_ptr<persistent_tensor>> pending;
+        if (shared_rope) { suffixes.push_back("rope_freqs.weight"); }
         for (const char * suffix : suffixes) {
             char name[GGML_MAX_NAME] = {};
-            const int written = std::snprintf(
-                name, sizeof(name), "blk.%u.%s", layer, suffix);
+            const int written = std::strcmp(suffix, "rope_freqs.weight") == 0 ?
+                std::snprintf(name, sizeof(name), "%s", suffix) :
+                std::snprintf(name, sizeof(name), "blk.%u.%s", layer, suffix);
             if (written <= 0 ||
                     static_cast<size_t>(written) >= sizeof(name)) {
                 reason = "HTP_MODEL_LOAD_NAME_TOO_LONG";
@@ -323,7 +325,11 @@ public:
         ggml_phone_qwen3::layer_weights weights {};
         const auto find_weight = [&](const char * suffix) -> ggml_tensor * {
             char name[GGML_MAX_NAME] = {};
-            std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            if (std::strcmp(suffix, "rope_freqs.weight") == 0) {
+                std::snprintf(name, sizeof(name), "%s", suffix);
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            }
             ggml_tensor * selected = nullptr;
             for (const auto & entry : model_weights_) {
                 ggml_tensor * tensor = entry.second->tensor;
@@ -348,6 +354,7 @@ public:
         weights.q_norm = find_weight("attn_q_norm.weight");
         weights.k_norm = find_weight("attn_k_norm.weight");
         if (ggml_phone_owned::is_llama_dense(plan)) {
+            if (plan.n_embd == 8192) { weights.rope_factors = find_weight("rope_freqs.weight"); }
             weights.wq_b = find_weight("attn_q.bias");
             weights.wk_b = find_weight("attn_k.bias");
             weights.wv_b = find_weight("attn_v.bias");
@@ -478,7 +485,11 @@ public:
         ggml_phone_qwen3::layer_weights w {};
         const auto load = [&](const char * suffix) -> ggml_tensor * {
             char name[GGML_MAX_NAME] = {};
-            std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            if (std::strcmp(suffix, "rope_freqs.weight") == 0) {
+                std::snprintf(name, sizeof(name), "%s", suffix);
+            } else {
+                std::snprintf(name, sizeof(name), "blk.%u.%s", plan.layer, suffix);
+            }
             for (const auto & entry : model_weights_) {
                 ggml_tensor * t = entry.second->tensor;
                 if (t && std::strcmp(t->name, name) == 0 &&
@@ -500,6 +511,7 @@ public:
         w.q_norm = load("attn_q_norm.weight");
         w.k_norm = load("attn_k_norm.weight");
         if (ggml_phone_owned::is_llama_dense(plan)) {
+            if (plan.n_embd == 8192) { w.rope_factors = load("rope_freqs.weight"); }
             w.wq_b = load("attn_q.bias");
             w.wk_b = load("attn_k.bias");
             w.wv_b = load("attn_v.bias");

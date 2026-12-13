@@ -251,6 +251,7 @@ struct jupiter_phone_owned_native_state {
     ggml_backend_rpc_phone_owned_auto_push_t auto_push_fn = nullptr;
     ggml_backend_rpc_phone_owned_auto_p2c_wait_t auto_p2c_fn = nullptr;
     uint64_t run_id = 0;
+    uint32_t hidden_width = 0;
     uint32_t total_tokens = 0;
     uint32_t chunk_tokens = 0;
     uint32_t chunk_count = 0;
@@ -374,9 +375,11 @@ struct jupiter_phone_owned_native_state {
             hp.n_head_kv() == 8 && hp.n_embd_head_k() == 128 &&
             ((model_layers == 40 && hp.n_head() == 40) ||
              (model_layers == 64 && hp.n_head() == 64));
-        const bool supported_dense_llama24 =
-            model.arch == LLM_ARCH_LLAMA && model_layers == 40 &&
-            hp.n_embd == 5120 && hp.n_head() == 32 && hp.n_head_kv() == 8 &&
+        const bool supported_dense_llama =
+            model.arch == LLM_ARCH_LLAMA &&
+            ((model_layers == 40 && hp.n_embd == 5120 && hp.n_head() == 32) ||
+             (model_layers == 80 && hp.n_embd == 8192 && hp.n_head() == 64 &&
+              hp.n_ff() == 28672)) && hp.n_head_kv() == 8 &&
             hp.n_embd_head_k() == 128 && hp.n_embd_head_v() == 128 &&
             hp.n_rot() == 128 && hp.n_expert == 0 && !hp.use_kq_norm &&
             !hp.is_swa_any() && hp.rope_type == LLAMA_ROPE_TYPE_NORM &&
@@ -385,7 +388,7 @@ struct jupiter_phone_owned_native_state {
             hp.f_attn_out_scale == 0.0f && hp.f_attn_value_scale == 0.0f &&
             (hp.f_attention_scale == 0.0f ||
              std::abs(hp.f_attention_scale - 1.0f / std::sqrt(128.0f)) < 1e-6f);
-        if (!(supported_dense_qwen3 || supported_dense_llama24) ||
+        if (!(supported_dense_qwen3 || supported_dense_llama) ||
                 native_first <= 0 || native_first >= model_layers ||
                 model_layers - native_first > 64 ||
                 !cparams.flash_attn || cparams.n_ctx != native_ctx ||
@@ -394,29 +397,35 @@ struct jupiter_phone_owned_native_state {
                 first_chunk == 0 || first_chunk > tokens ||
                 first_chunk > 4096 ||
                 !model.output || !model.output_norm) {
-            fail("UNSUPPORTED_DENSE_14B_24B_32B_FRESH_PREFILL_SHAPE_OR_KV");
+            fail("UNSUPPORTED_DENSE_14B_24B_32B_70B_FRESH_PREFILL_SHAPE_OR_KV");
             return false;
         }
-        if (supported_dense_llama24) {
+        if (supported_dense_llama) {
             for (int il = native_first; il < model_layers; ++il) {
                 const auto & layer = model.layers[il];
                 // Reject unrepresented math rather than silently dropping it.
-                // Mistral uses separate Q/K/V projections, optional biases,
-                // and no learned RoPE factors or quantization scale tensors.
-                if (hp.n_head(il) != 32 || hp.n_head_kv(il) != 8 ||
+                // Llama 3.3 GGUF stores shared per-frequency scaling factors.
+                const auto * factors = model.get_rope_factors(cparams, il);
+                if (model_layers == 80 ?
+                        (!factors || factors != layer.rope_freqs || factors->type != GGML_TYPE_F32 ||
+                         factors->ne[0] != 64 || ggml_nelements(factors) != 64 || hp.n_ff(il) != 28672) :
+                        factors != nullptr) {
+                    fail("UNSUPPORTED_LLAMA_ROPE_FACTORS_OR_FFN");
+                    return false;
+                }
+                if (hp.n_head(il) != hp.n_head() || hp.n_head_kv(il) != 8 ||
                         hp.n_embd_head_k(il) != 128 ||
                         hp.n_embd_head_v(il) != 128 || hp.n_rot(il) != 128 ||
                         !layer.wq || !layer.wk || !layer.wv || !layer.wo ||
                         !layer.ffn_up || !layer.ffn_gate || !layer.ffn_down ||
                         layer.wqkv || layer.ffn_gate_inp ||
                         layer.attn_q_norm || layer.attn_k_norm ||
-                        model.get_rope_factors(cparams, il) ||
                         layer.wq_s || layer.wk_s || layer.wv_s || layer.wo_s ||
                         layer.ffn_up_s || layer.ffn_gate_s || layer.ffn_down_s ||
                         layer.wq_in_s || layer.wk_in_s || layer.wv_in_s ||
                         layer.wo_in_s || layer.ffn_up_in_s ||
                         layer.ffn_gate_in_s || layer.ffn_down_in_s) {
-                    fail("UNSUPPORTED_LLAMA24_SUFFIX_LAYER_MATH");
+                    fail("UNSUPPORTED_LLAMA_SUFFIX_LAYER_MATH");
                     return false;
                 }
             }
@@ -486,8 +495,9 @@ struct jupiter_phone_owned_native_state {
         // count in the upper flag bits. Do not encode a one-layer v3 plan.
         plan.version = phone_layers == 1 ? 2 : 3;
         plan.flags = phone_layers == 1 ? 1 : 1 | (phone_layers << 16);
-        if (supported_dense_llama24) {
+        if (supported_dense_llama) {
             plan.flags |= GGML_RPC_PHONE_OWNED_LLAMA_DENSE_FLAG;
+            if (model_layers == 80) { plan.flags |= GGML_RPC_PHONE_OWNED_SHARED_ROPE_FLAG; }
         }
         const char * calibration = std::getenv("LLAMA_JUPITER_RESIDENT_NATIVE_CALIBRATION");
         if (calibration && std::atoi(calibration) != 0) {
@@ -551,7 +561,7 @@ struct jupiter_phone_owned_native_state {
         plan.n_heads_kv = hp.n_head_kv();
         plan.head_dim = hp.n_embd_head_k();
         plan.n_kv = cparams.n_ctx_seq;
-        plan.rope_type = supported_dense_llama24 ?
+        plan.rope_type = supported_dense_llama ?
             GGML_ROPE_TYPE_NORMAL : GGML_ROPE_TYPE_NEOX;
         plan.n_ctx_orig = cparams.n_ctx_orig_yarn;
         plan.kv_type = 1; // GGML_TYPE_F16
@@ -575,6 +585,7 @@ struct jupiter_phone_owned_native_state {
             return false;
         }
         run_id = plan.run_id;
+        hidden_width = plan.n_embd;
         total_tokens = tokens;
         chunk_tokens = first_chunk;
         prepared = true;
@@ -644,7 +655,8 @@ struct jupiter_phone_owned_native_state {
                 !src || !dst || !src->data || !dst->data ||
                 src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
-                src->ne[0] != 5120 || dst->ne[0] != 5120 ||
+                src->ne[0] != state->hidden_width || dst->ne[0] != state->hidden_width ||
+                !ggml_is_matrix(src) || !ggml_is_matrix(dst) ||
                 src->ne[1] != dst->ne[1] ||
                 ggml_nbytes(src) != ggml_nbytes(dst) ||
                 state->next_chunk >= state->chunk_count) {
@@ -658,7 +670,7 @@ struct jupiter_phone_owned_native_state {
             zero_output();
             return;
         }
-        const size_t n_floats = size_t(expected_tokens)*5120;
+        const size_t n_floats = size_t(expected_tokens) * state->hidden_width;
         // In calibration, the CPU custom node includes queue admission,
         // network transfer and final P2C wait. None are CPU math. Measure
         // the complete callback once and subtract it from the tagged split.

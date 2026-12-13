@@ -338,6 +338,7 @@ struct rpc_msg_phone_owned_chunk_profile {
     double wall_ms;
 };
 static_assert(sizeof(rpc_msg_phone_owned_chunk_profile) == 48, "profile wire ABI");
+static_assert(ggml_phone_owned::k_flag_shared_rope == GGML_RPC_PHONE_OWNED_SHARED_ROPE_FLAG, "RPC RoPE flag mismatch");
 static_assert(ggml_phone_owned::k_flag_calibration ==
               GGML_RPC_PHONE_OWNED_CALIBRATION_FLAG, "calibration flag ABI");
 struct rpc_msg_phone_owned_reset_req {
@@ -3542,7 +3543,8 @@ bool rpc_server::phone_owned_prepare(
         const int64_t load_begin_us = ggml_time_us();
         if (!owner.load_model_layer(
                 local_tensor_source, child.layer, reason, load,
-                ggml_phone_owned::is_llama_dense(child))) {
+                ggml_phone_owned::is_llama_dense(child),
+                (child.flags & ggml_phone_owned::k_flag_shared_rope) != 0)) {
             GGML_LOG_ERROR("[JUPITER_PHONE_OWNED] PREPARE_REJECT"
                            " layer=%u device=%u reason=%s\n",
                            child.layer, device, reason.c_str());
@@ -3599,7 +3601,7 @@ bool rpc_server::phone_owned_prepare(
 // This reads already-materialized layer output from run_native_prefill_chunk;
 // it does not rebuild the Graph, change KV or introduce an RPC opcode.
 static bool jupiter_phone_owned_dump_stage(
-        uint32_t layer, uint32_t chunk,
+        uint32_t layer, uint32_t chunk, uint32_t width,
         const std::vector<float> & values) {
     const char * directory =
         std::getenv("GGML_RPC_PHONE_OWNED_STAGE_DUMP_DIR");
@@ -3608,7 +3610,7 @@ static bool jupiter_phone_owned_dump_stage(
     if (!directory || !*directory) {
         return true;
     }
-    if (values.empty() || values.size() % 5120 != 0) {
+    if (values.empty() || !width || values.size() % width != 0) {
         GGML_LOG_ERROR(
             "[JUPITER_PHONE_STAGE_DUMP] layer=%u chunk=%u"
             " status=FAIL reason=BAD_ACTIVATION_SHAPE\n",
@@ -3652,7 +3654,7 @@ static bool jupiter_phone_owned_dump_stage(
     GGML_LOG_INFO(
         "[JUPITER_PHONE_STAGE_DUMP] layer=%u chunk=%u tokens=%zu"
         " nonfinite=%zu rms=%.7f path=%s status=PASS\n",
-        layer, chunk, values.size()/5120, nonfinite,
+        layer, chunk, values.size()/width, nonfinite,
         std::sqrt(double(square_sum/values.size())),
         file.string().c_str());
     return true;
@@ -3713,7 +3715,7 @@ bool rpc_server::phone_owned_run(
         rsp.compute_ms += st.htp_compute_ms;
         rsp.output_copy_ms += st.output_copy_ms;
         if (!jupiter_phone_owned_dump_stage(
-                plan.layer + offset, req.chunk, next)) {
+                plan.layer + offset, req.chunk, plan.n_embd, next)) {
             return false;
         }
         activation.swap(next);
