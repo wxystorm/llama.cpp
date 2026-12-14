@@ -31,3 +31,21 @@ layer and token count at phone_pct=0. Do not add the standalone timings to it.
 No residual add, RMSNorm, attention scores, weight transfer, RPC or hidden-state
 streaming is timed. The output RMS check catches zero and non-finite results only.
 The phone down benchmark may include a fused residual add.
+
+## Android HTP companion
+
+From the repo root, with the existing Android Hexagon CMake cache, run
+`bash tools/gpu-projection-bench/package-htp.sh`. Copy build-phone-npu/ffn-htp.tar.gz
+to Termux, extract it into a fresh private directory and run
+`bash run-htp.sh "$HOME/models/Qwen3-32B-Q4_K_M.gguf"` there.
+Add a second argument `smoke` for the short check only. With no arguments the script
+looks for exactly one matching GGUF under ~/models. Use the same file as for CUDA.
+Run with the phone RPC server stopped. This is a one-session HTP0 measurement.
+
+The CLI follows the CUDA argument order. HTP accepts phone_pct 1 through 100.
+It reads the remaining gate/up rows and the remaining K blocks of each down row.
+npu_ff is the local intermediate width. Inputs are synthetic. HTP times only FFN,
+with the same graph boundaries and no residual add. There is no CPU fallback.
+At a matching layer, token count and share, compare ffn_chain on each device
+against GPU phone_pct=0. The extra 5 and 15 percent rows need matching CUDA runs.
+No network transfer, joint execution or end-to-end speedup is measured.

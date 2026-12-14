@@ -218,6 +218,14 @@ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
 
+# Keep the standalone phone benchmark available in minimal Android builds.
+if (GGML_HEXAGON)
+    add_executable(htp-ffn-split-bench EXCLUDE_FROM_ALL tools/gpu-projection-bench/main.cpp)
+    target_compile_definitions(htp-ffn-split-bench PRIVATE BENCH_HTP=1)
+    target_compile_features(htp-ffn-split-bench PRIVATE cxx_std_17)
+    target_link_libraries(htp-ffn-split-bench PRIVATE ggml)
+endif()
+
 if (LLAMA_BUILD_APP)
     add_subdirectory(app)
 endif()
