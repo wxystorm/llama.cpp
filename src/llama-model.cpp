@@ -2366,9 +2366,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] /= split_sum;
     }
 
+    const int dual_end = dual_split() > 0 ? dual_split() : n_layer_all;
+    const int dual_begin = dual_split() < 0 ? -dual_split() : 0;
+    if (dual_split() && n_gpu_layers > 0 && (n_gpu_layers > dual_end - dual_begin || devices.empty())) {
+        throw std::runtime_error("dual-llama: invalid local offload count or missing device");
+    }
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
     const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
+        // Dual NGL counts local transformer blocks only. Keep the head on CPU.
+        if (dual_split()) {
+            const int offset = il - (dual_end - n_gpu_layers);
+            if (offset < 0 || offset >= n_gpu_layers) {
+                return {cpu_dev, &pimpl->cpu_buft_list};
+            }
+            auto * dev = devices.at(size_t(offset) * devices.size() / n_gpu_layers).dev;
+            return {dev, &pimpl->gpu_buft_list.at(dev)};
+        }
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il >= 0 && il < n_layer_all && !hybrid_layer_modes.empty()) {
             const llama_hybrid_layer_mode hybrid_mode = hybrid_layer_mode(il);
@@ -2791,7 +2805,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ctx_buf_maps.emplace_back(ctx, buf_map);
     }
 
-    if (llama_supports_gpu_offload()) {
+    if (!dual_split() && llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
 
         int n_repeating = n_gpu;
@@ -2823,6 +2837,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    if (dual_split()) {
+        for (int il = dual_end - n_gpu_layers; il < dual_end; ++il) {
+            const auto & layer = layers[il];
+            auto * dev = dev_layer(il);
+            int resident = 0;
+            for (auto * w : {layer.wo, layer.ffn_gate, layer.ffn_up, layer.ffn_down}) {
+                if (w && w->buffer && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) == dev) {
+                    ++resident;
+                }
+            }
+            LLAMA_LOG_INFO("DUAL_LAYER layer=%d device=%s resident_wo_ffn=%d/4\n",
+                           il, ggml_backend_dev_name(dev), resident);
+            if (!resident) {
+                throw std::runtime_error("dual-llama: no Wo/FFN weights on requested device");
+            }
         }
     }
 

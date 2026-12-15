@@ -49,3 +49,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for split in (1, 2, 3):
         exercise(sys.argv[1], path, split, split)
     exercise(sys.argv[1], path, 2, 1)
+
+    invalid = subprocess.run(
+        [sys.argv[1], "phone", path, "2", "127.0.0.1", "19621", "2", "--htp", "3"],
+        capture_output=True, timeout=10)
+    if not invalid.returncode or b"more HTP sessions than phone layers" not in invalid.stderr:
+        raise RuntimeError("invalid HTP session count was not rejected")
+    print("PASS excess HTP sessions rejected")

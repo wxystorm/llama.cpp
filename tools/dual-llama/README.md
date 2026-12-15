@@ -1,6 +1,6 @@
-# Dual llama CPU pilot for dense Qwen3
+# Dual llama for dense Qwen3
 
-One process per endpoint, one request per connection. The phone runs token embedding and blocks [0,K) on CPU. The PC tokenizes raw text, sends token IDs, feeds returned unnormalized FP32 hidden rows into blocks [K,N), and runs the output head and greedy sampling. Both ranks open identical local GGUF files and create independent llama contexts with KV storage filtered to their own blocks. Nonlocal block tensors are skipped. The PC also maps the token embedding table for the standard dual-input graph and tied output support. This is a fixed split, with no ring planner, HTP, RPC or async prebuild.
+One process per endpoint, one request per connection. The phone runs token embedding and blocks [0,K) on CPU or HTP. The PC tokenizes raw text, sends token IDs, feeds returned unnormalized FP32 hidden rows into blocks [K,N), and runs the output head and greedy sampling. Both ranks open identical local GGUF files and create independent llama contexts with KV storage filtered to their own blocks. Nonlocal block tensors are skipped. The PC also maps the token embedding table for the standard dual-input graph and tied output support. This is a fixed split, with no ring planner, RPC or async prebuild.
 
 ## Build
 
@@ -9,14 +9,14 @@ Use a fresh build directory on each endpoint. Rebuild libllama and its clients t
 Android Termux with CMake, clang and make installed, or Linux:
 
 ```sh
-cmake -S . -B build-dual -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_RPC=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF
+cmake -S . -B build-dual -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_CUDA=OFF -DGGML_RPC=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF
 cmake --build build-dual --target llama-dual -j 4
 ```
 
 Windows PowerShell with a Visual Studio generator:
 
 ```powershell
-cmake -S . -B build-dual -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=OFF
+cmake -S . -B build-dual -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_CUDA=OFF -DGGML_RPC=OFF -DBUILD_SHARED_LIBS=OFF
 cmake --build build-dual --config Release --target llama-dual -j 6
 ```
 
@@ -33,7 +33,7 @@ On Windows pass .\\build-dual\\bin\\Release\\llama-dual.exe. The test generates 
 ## Run
 
 ```text
-llama-dual phone MODEL K BIND_IP PORT THREADS
+llama-dual phone MODEL K BIND_IP PORT THREADS [--htp SESSIONS]
 llama-dual pc MODEL K PHONE_IP PORT THREADS NGL PREDICT PROMPT [--check]
 ```
 
@@ -58,3 +58,42 @@ Then on PC:
 For LAN use the phone's local IPv4 on both sides instead of loopback and skip adb. Use the exact same model on both ends. The handshake checks dimensions, size and split, not a file hash. The first test should use a small model. The optional --check loads a second full CPU model on PC and requires relative L2 <= 1e-4. It is intended for local CPU regression, not different quantization kernels across hardware.
 
 Context capacity is 2048, chunk size 128, one sequence, greedy generation, no chat template. DUAL_DONE reports processed positions (the last sampled ID is not fed back). Restart the worker per prompt. Remove the forwarding rule when finished with `adb forward --remove tcp:19621`.
+
+## CUDA PC with either CPU or Hexagon phone
+
+Windows (Visual Studio, CUDA Toolkit):
+
+```powershell
+cmake -S . -B build-dual-cuda -DGGML_CUDA=ON -DGGML_RPC=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build build-dual-cuda --config Release --target llama-dual -j 6
+```
+
+For CPU phone use the existing Termux command with the phone's LAN IPv4.
+For HTP, cross-compile in the Snapdragon SDK environment with ANDROID_NDK_ROOT,
+HEXAGON_SDK_ROOT and HEXAGON_TOOLS_ROOT set. Use the matching v79 DSP library
+for Snapdragon 8 Elite. Place the GGUF at the example path or substitute yours.
+
+```sh
+cmake --preset arm64-android-snapdragon-release -B build-dual-htp -DGGML_CUDA=OFF -DGGML_HEXAGON=ON -DGGML_OPENCL=OFF -DGGML_RPC=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DANDROID_STL=c++_static
+cmake --build build-dual-htp --target llama-dual htp-v79 -j 4
+adb shell mkdir -p /data/local/tmp/dual
+adb push build-dual-htp/bin/llama-dual build-dual-htp/ggml/src/ggml-hexagon/libggml-htp-v79.so /data/local/tmp/dual/
+adb shell 'cd /data/local/tmp/dual && chmod 755 llama-dual && LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH=$PWD GGML_HEXAGON_NDEV=4 ./llama-dual phone /data/local/tmp/Qwen3-32B-Q4_K_M.gguf 4 192.168.1.100 19621 6 --htp 4'
+```
+
+Replace 192.168.1.100 on both sides with the phone LAN IPv4. After DUAL_READY:
+
+```powershell
+.\build-dual-cuda\bin\Release\llama-dual.exe pc E:\llama\models\Qwen3-32B-Q4_K_M.gguf 4 192.168.1.100 19621 8 8 4 "The capital of France is"
+```
+
+NGL=8 places blocks 56..63 on CUDA0 for 64 blocks. NGL=0 selects PC CPU.
+Embedding and output weights stay on CPU. Phone --htp S uses HTP0 through
+HTP(S-1) for K consecutive prefix blocks, assigning block i to floor(i*S/K).
+Set GGML_HEXAGON_NDEV=S before starting the worker (1 <= S <= min(K,16)).
+These are sequential layer groups with device-local KV, not simultaneous replicas.
+Choose K to fit memory. There is no adaptive memory planner.
+DUAL_PLAN shows requested placement. DUAL_LAYER reports actual resident
+Wo, gate, up and down weight counts per accelerated block. Missing devices or
+zero resident matrices fail startup. Some operators can still run on CPU.
+Use GGML_HEXAGON_PROFILE=1 for DSP profiling when verifying execution.

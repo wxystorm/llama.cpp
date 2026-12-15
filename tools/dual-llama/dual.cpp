@@ -103,11 +103,27 @@ struct connection {
 };
 
 struct runner {
+    std::vector<ggml_backend_dev_t> devices;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
     int dim, vocab;
-    runner(const char * path, int split, int threads, int ngl) {
+    runner(const char * path, int split, int threads, int ngl, int sessions = 0) {
+        const int count = sessions ? sessions : int(ngl > 0);
+        for (int i = 0; i < count; ++i) {
+            const std::string name = sessions ? "HTP" + std::to_string(i) : "CUDA0";
+            auto * dev = ggml_backend_dev_by_name(name.c_str());
+            if (!dev) {
+                throw std::runtime_error(name + (sessions ?
+                    " unavailable: check Hexagon build, DSP libraries and GGML_HEXAGON_NDEV" :
+                    " unavailable: check CUDA build and driver or set NGL=0"));
+            }
+            devices.push_back(dev);
+        }
+        devices.push_back(nullptr);
         auto mp = llama_model_default_params();
+        mp.devices = devices.data();
+        mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        mp.no_host = true;
         mp.n_gpu_layers = ngl;
         mp.dual_qwen3_split = split;
         mp.use_mmap = true;
@@ -142,16 +158,20 @@ struct runner {
 int run(int argc, char ** argv) {
     const bool phone = argc >= 2 && !strcmp(argv[1], "phone");
     const bool pc = argc >= 2 && !strcmp(argv[1], "pc");
-    require((phone && argc == 7) || (pc && (argc == 10 || (argc == 11 && !strcmp(argv[10], "--check")))),
-            "phone MODEL K BIND_IP PORT THREADS | pc MODEL K PHONE_IP PORT THREADS NGL PREDICT PROMPT [--check]");
+    const bool htp = phone && argc == 9 && !strcmp(argv[7], "--htp");
+    require((phone && (argc == 7 || htp)) || (pc && (argc == 10 || (argc == 11 && !strcmp(argv[10], "--check")))),
+            "phone MODEL K BIND_IP PORT THREADS [--htp SESSIONS] | pc MODEL K PHONE_IP PORT THREADS NGL PREDICT PROMPT [--check]");
     const int k = number(argv[3], 1, 1024);
     const int port = number(argv[5], 1, 65535);
     const int threads = number(argv[6], 1, 256);
-    const int ngl = phone ? 0 : number(argv[7], 0, 1024);
+    const int sessions = htp ? number(argv[8], 1, 16) : 0;
+    require(sessions <= k, "more HTP sessions than phone layers");
+    const int ngl = phone ? (htp ? k : 0) : number(argv[7], 0, 1024);
     const int predict = phone ? 0 : number(argv[8], 1, capacity);
-    runner local(argv[2], phone ? k : -k, threads, ngl);
+    runner local(argv[2], phone ? k : -k, threads, ngl, sessions);
     const int layers = llama_model_n_layer(local.model.get());
-    require(ngl <= layers - k, "NGL exceeds PC layer count");
+    fprintf(stderr, "DUAL_PLAN role=%s layers=%d..%d backend=%s offloaded_blocks=%d sessions=%d\n",
+            argv[1], phone ? 0 : k, phone ? k-1 : layers-1, htp ? "HTP" : ngl ? "CUDA0" : "CPU", ngl, sessions);
     std::unique_ptr<runner> reference;
     if (argc == 11) { reference.reset(new runner(argv[2], 0, threads, 0)); }
 
