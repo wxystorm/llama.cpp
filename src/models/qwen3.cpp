@@ -2,6 +2,7 @@
 #include "models.h"
 
 #include <cstdlib>
+#include <cstdio>
 
 static int qwen3_ffn_chunk_count() {
     constexpr int default_chunks = 2;
@@ -44,11 +45,24 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
+    // Skip remote blocks (including optional scales and packed QKV) before
+    // creating tensors. Account for them like the loader's TENSOR_SKIP path.
+    if (dual_split()) {
+        for (const auto & entry : ml->weights_map) {
+            int il = -1;
+            if (std::sscanf(entry.first.c_str(), "blk.%d.", &il) == 1 && !owns_block(il)) {
+                ml->size_data -= ggml_nbytes(entry.second.tensor);
+                ++ml->n_created;
+            }
+        }
+    }
+
     // output
-    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    const int skip_head = dual_split() > 0 ? TENSOR_SKIP : 0;
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, skip_head);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED | skip_head);
     // if output is NULL, init from the input tok embed
-    if (output == NULL) {
+    if (!skip_head && output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
@@ -56,6 +70,9 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
     cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_cls_out }, TENSOR_NOT_REQUIRED);
 
     for (int i = 0; i < n_layer; ++i) {
+        if (!owns_block(i)) {
+            continue;
+        }
         auto & layer = layers[i];
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
@@ -82,10 +99,12 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     const bool stage_graph       = params.hybrid_layer_end >= 0;
-    const int  layer_begin       = stage_graph ? params.hybrid_layer_begin : 0;
-    const int  layer_end         = stage_graph ? params.hybrid_layer_end : n_layer;
+    const int split = model.dual_split();
+    GGML_ASSERT(!split || !stage_graph);
+    const int  layer_begin       = stage_graph ? params.hybrid_layer_begin : std::max(0, -split);
+    const int  layer_end         = stage_graph ? params.hybrid_layer_end : (split > 0 ? split : n_layer);
     const bool hidden_input      = stage_graph && params.hybrid_hidden_input;
-    const bool build_output_head = !stage_graph || params.hybrid_output_head;
+    const bool build_output_head = split <= 0 && (!stage_graph || params.hybrid_output_head);
     const bool embedding_only    = stage_graph && params.hybrid_embedding_only;
     // The terminal PC-only Head consumes a single Phone-produced l_out.
     // An empty layer interval is legal ONLY for the final RMSNorm/LM Head.
@@ -98,7 +117,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     GGML_ASSERT(layer_begin >= 0 &&
                 (layer_begin < layer_end || head_only) &&
                 layer_end <= n_layer);
-    GGML_ASSERT(layer_begin == 0 || hidden_input);
+    GGML_ASSERT(layer_begin == 0 || hidden_input || split < 0);
     GGML_ASSERT(!build_output_head || layer_end == n_layer);
     GGML_ASSERT(!hidden_input || (ubatch.token == nullptr && ubatch.embd != nullptr));
     GGML_ASSERT(!embedding_only || (layer_begin == 0 && !hidden_input));
@@ -385,6 +404,12 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     }
     cur = inpL;
 
+    if (split > 0) {
+        // Raw residual stream, before output RMSNorm. Return every row.
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
     if (!build_output_head) {
         res->t_stage_output = cur;
         ggml_build_forward_expand(gf, cur);

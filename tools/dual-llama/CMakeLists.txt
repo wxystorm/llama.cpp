@@ -1,0 +1,6 @@
+add_executable(llama-dual dual.cpp)
+target_link_libraries(llama-dual PRIVATE llama Threads::Threads)
+target_compile_features(llama-dual PRIVATE cxx_std_17)
+if (WIN32)
+    target_link_libraries(llama-dual PRIVATE ws2_32)
+endif()

@@ -1642,6 +1642,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // per-arch hparams
     load_arch_hparams(ml);
+    if (dual_split() && (arch != LLM_ARCH_QWEN3 || std::abs(int64_t(dual_split())) >= int64_t(hparams.n_layer()))) {
+        throw std::runtime_error("dual-llama requires dense Qwen3 and a split inside the model");
+    }
 
     // A fixed Region Ring plan must be installed before layer ownership is
     // derived below. Doing this after load_hparams() would leave the default
@@ -2192,6 +2195,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // keeps immutable weights cached between RUNs, but KV/Chunk graphs are
     // intentionally still registered per request.
     std::future<bool> phone_early_weights;
+#ifdef LLAMA_REGION_RPC_LINKED
     const char * early_rpc = std::getenv("LLAMA_REGION_RING_PHONE_EARLY_WEIGHT_RPC");
     const char * htp_only = std::getenv("LLAMA_REGION_RING_PHONE_HTP_ONLY");
     if (early_rpc && *early_rpc &&
@@ -2295,6 +2299,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+#endif
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
@@ -2686,7 +2691,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(dual_split() == 0, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -3514,6 +3519,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
                 } else {
                     llama_kv_cache::layer_filter_cb filter = nullptr;
+                    if (dual_split()) {
+                        filter = [this](uint32_t il) { return owns_block(il); };
+                    }
                     llama_memory_i::layer_reuse_cb reuse = nullptr;
                     llama_kv_cache::layer_share_cb share = nullptr;
 
@@ -3639,7 +3647,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
-    if (params.hybrid_output_head) {
+    if (params.hybrid_output_head && dual_split() <= 0) {
         // add on pooling layer
         llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 
@@ -3686,6 +3694,7 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.dual_qwen3_split            =*/ 0,
     };
 
     return result;

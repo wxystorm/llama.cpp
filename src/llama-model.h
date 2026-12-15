@@ -589,6 +589,12 @@ struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
+    int32_t dual_split() const { return params.dual_qwen3_split; }
+    bool owns_block(int64_t il) const {
+        const int64_t k = dual_split();
+        return k == 0 || (k > 0 ? il < k : il >= -k);
+    }
+
     std::string name = "n/a";
 
     llama_hparams hparams = {};

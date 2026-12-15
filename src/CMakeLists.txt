@@ -61,3 +61,7 @@ if (BUILD_SHARED_LIBS)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)
     target_compile_definitions(llama PUBLIC  LLAMA_SHARED)
 endif()
+
+if (GGML_RPC)
+    target_compile_definitions(llama PRIVATE LLAMA_REGION_RPC_LINKED)
+endif()

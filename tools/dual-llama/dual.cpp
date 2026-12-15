@@ -1,0 +1,254 @@
+// One trusted TCP peer, one sequence. Both peers use the same local GGUF.
+#ifdef _WIN32
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using fd_t = SOCKET;
+static constexpr fd_t invalid_fd = INVALID_SOCKET;
+#else
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using fd_t = int;
+static constexpr fd_t invalid_fd = -1;
+#endif
+
+#include "llama.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr int capacity = 2048;
+constexpr int chunk = 128;
+constexpr uint32_t magic = 0x51445731;
+
+void require(bool ok, const char * msg) {
+    if (!ok) { throw std::runtime_error(msg); }
+}
+
+int number(const char * str, int lo, int hi) {
+    size_t used;
+    int v = std::stoi(str, &used);
+    require(!str[used] && lo <= v && v <= hi, "invalid numeric argument");
+    return v;
+}
+
+struct connection {
+    fd_t fd = invalid_fd;
+    connection() = default;
+    connection(const connection &) = delete;
+    connection & operator=(const connection &) = delete;
+    ~connection() {
+        if (fd == invalid_fd) { return; }
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+    }
+
+    void open(const char * ip, int port, bool phone) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(uint16_t(port));
+        require(inet_pton(AF_INET, ip, &addr.sin_addr) == 1, "expected IPv4 address");
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        require(fd != invalid_fd, "socket failed");
+        if (phone) {
+            connection listener;
+            std::swap(fd, listener.fd);
+#ifndef _WIN32
+            int reuse = 1;
+            setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
+            require(bind(listener.fd, (sockaddr *)&addr, sizeof(addr)) == 0, "bind failed");
+            require(listen(listener.fd, 1) == 0, "listen failed");
+            fprintf(stderr, "DUAL_READY %s:%d\n", ip, port);
+            fd = accept(listener.fd, nullptr, nullptr);
+            require(fd != invalid_fd, "accept failed");
+        } else {
+            require(connect(fd, (sockaddr *)&addr, sizeof(addr)) == 0, "connect failed");
+        }
+#ifdef _WIN32
+        DWORD timeout = 300000;
+#else
+        timeval timeout{300, 0};
+#endif
+        for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+            require(setsockopt(fd, SOL_SOCKET, opt, (const char *)&timeout, sizeof(timeout)) == 0, "timeout setup failed");
+        }
+    }
+
+    void transfer(void * data, size_t bytes, bool sending) {
+        char * p = static_cast<char *>(data);
+        while (bytes) {
+            int n = int(std::min<size_t>(bytes, 1 << 20));
+#ifdef MSG_NOSIGNAL
+            constexpr int flags = MSG_NOSIGNAL;
+#else
+            constexpr int flags = 0;
+#endif
+            int done = sending ? int(send(fd, p, n, flags)) : int(recv(fd, p, n, 0));
+            require(done > 0, "peer disconnected or timed out");
+            bytes -= done;
+            p += done;
+        }
+    }
+};
+
+struct runner {
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
+    int dim, vocab;
+    runner(const char * path, int split, int threads, int ngl) {
+        auto mp = llama_model_default_params();
+        mp.n_gpu_layers = ngl;
+        mp.dual_qwen3_split = split;
+        mp.use_mmap = true;
+        model.reset(llama_model_load_from_file(path, mp));
+        require(model != nullptr, "cannot load dense Qwen3");
+        dim = llama_model_n_embd(model.get());
+        vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        auto cp = llama_context_default_params();
+        cp.n_ctx = capacity;
+        cp.n_batch = cp.n_ubatch = chunk;
+        cp.n_threads = cp.n_threads_batch = threads;
+        cp.embeddings = split > 0;
+        cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        cp.offload_kqv = ngl > 0;
+        ctx.reset(llama_init_from_model(model.get(), cp));
+        require(ctx != nullptr, "cannot initialize context");
+    }
+
+    float * run(int pos, int n, llama_token * ids, float * hidden, bool prefix) {
+        std::vector<llama_pos> positions(n);
+        std::vector<int8_t> outputs(n, prefix ? 1 : 0);
+        outputs.back() = 1;
+        for (int i = 0; i < n; ++i) { positions[i] = pos + i; }
+        llama_batch batch{n, ids, hidden, positions.data(), nullptr, nullptr, outputs.data()};
+        require(llama_decode(ctx.get(), batch) == 0, "decode failed");
+        float * out = prefix ? llama_get_embeddings(ctx.get()) : llama_get_logits_ith(ctx.get(), -1);
+        require(out != nullptr, "missing graph output");
+        return out;
+    }
+};
+
+int run(int argc, char ** argv) {
+    const bool phone = argc >= 2 && !strcmp(argv[1], "phone");
+    const bool pc = argc >= 2 && !strcmp(argv[1], "pc");
+    require((phone && argc == 7) || (pc && (argc == 10 || (argc == 11 && !strcmp(argv[10], "--check")))),
+            "phone MODEL K BIND_IP PORT THREADS | pc MODEL K PHONE_IP PORT THREADS NGL PREDICT PROMPT [--check]");
+    const int k = number(argv[3], 1, 1024);
+    const int port = number(argv[5], 1, 65535);
+    const int threads = number(argv[6], 1, 256);
+    const int ngl = phone ? 0 : number(argv[7], 0, 1024);
+    const int predict = phone ? 0 : number(argv[8], 1, capacity);
+    runner local(argv[2], phone ? k : -k, threads, ngl);
+    const int layers = llama_model_n_layer(local.model.get());
+    require(ngl <= layers - k, "NGL exceeds PC layer count");
+    std::unique_ptr<runner> reference;
+    if (argc == 11) { reference.reset(new runner(argv[2], 0, threads, 0)); }
+
+    connection link;
+    link.open(argv[4], port, phone);
+    // This protocol targets little-endian x86-64 and arm64.
+    const uint64_t size = llama_model_size(local.model.get());
+    uint32_t hello[] = {magic, uint32_t(k), uint32_t(layers), uint32_t(local.dim),
+                        uint32_t(local.vocab), uint32_t(size), uint32_t(size >> 32), chunk, capacity};
+    uint32_t peer[sizeof(hello)/sizeof(uint32_t)]{};
+    link.transfer(hello, sizeof(hello), true);
+    link.transfer(peer, sizeof(peer), false);
+    require(!memcmp(hello, peer, sizeof(hello)), "incompatible model, split or protocol");
+    const auto * vocab = llama_model_get_vocab(local.model.get());
+    std::vector<llama_token> tokens(capacity);
+    int pos = 0;
+    if (phone) {
+        for (;;) {
+            uint32_t request[2];
+            link.transfer(request, sizeof(request), false);
+            require(request[0] == uint32_t(pos) && request[1] <= chunk && request[1] <= uint32_t(capacity-pos),
+                    "invalid token range");
+            const int n = int(request[1]);
+            if (!n) { break; }
+            link.transfer(tokens.data(), n*sizeof(llama_token), false);
+            for (int i = 0; i < n; ++i) {
+                require(tokens[i] >= 0 && tokens[i] < local.vocab, "bad token id");
+            }
+            float * hidden = local.run(pos, n, tokens.data(), nullptr, true);
+            link.transfer(hidden, size_t(n)*local.dim*sizeof(float), true);
+            pos += n;
+        }
+        fprintf(stderr, "DUAL_DONE phone tokens=%d\n", pos);
+        return 0;
+    }
+
+    int count = llama_tokenize(vocab, argv[9], int(strlen(argv[9])), tokens.data(), capacity, true, true);
+    require(count > 0 && count + predict - 1 <= capacity, "empty or excessive token count");
+    std::vector<float> hidden(size_t(chunk)*local.dim);
+    int generated = 0;
+    while (generated < predict) {
+        const int n = std::min(chunk, count-pos);
+        uint32_t request[] = {uint32_t(pos), uint32_t(n)};
+        link.transfer(request, sizeof(request), true);
+        link.transfer(tokens.data()+pos, n*sizeof(llama_token), true);
+        link.transfer(hidden.data(), size_t(n)*local.dim*sizeof(float), false);
+        float * scores = local.run(pos, n, nullptr, hidden.data(), false);
+        double err = 0, norm = 0;
+        float * expected = reference ? reference->run(pos, n, tokens.data()+pos, nullptr, false) : nullptr;
+        for (int i = 0; i < local.vocab; ++i) {
+            require(std::isfinite(scores[i]), "nonfinite logit");
+            if (expected) {
+                const double diff = double(scores[i]) - expected[i];
+                err += diff*diff;
+                norm += double(expected[i])*expected[i];
+            }
+        }
+        if (expected) {
+            const double rel = sqrt(err/std::max(norm, 1e-20));
+            fprintf(stderr, "DUAL_CHECK pos=%d n=%d rel_l2=%.8g\n", pos, n, rel);
+            require(rel <= 1e-4, "logits mismatch");
+        }
+        pos += n;
+        if (pos < count) { continue; }
+        const llama_token next = llama_token(std::max_element(scores, scores+local.vocab) - scores);
+        ++generated;
+        fprintf(stderr, "DUAL_TOKEN pos=%d id=%d\n", pos, next);
+        if (llama_vocab_is_eog(vocab, next)) { break; }
+        char piece[4096];
+        int len = llama_token_to_piece(vocab, next, piece, sizeof(piece), 0, false);
+        require(len >= 0, "token piece too large");
+        fwrite(piece, 1, len, stdout);
+        fflush(stdout);
+        if (generated < predict) { tokens[count++] = next; }
+    }
+    uint32_t stop[] = {uint32_t(pos), 0};
+    link.transfer(stop, sizeof(stop), true);
+    fprintf(stderr, "\nDUAL_DONE pc tokens=%d generated=%d\n", pos, generated);
+    return 0;
+}
+} // namespace
+
+int main(int argc, char ** argv) {
+#ifdef _WIN32
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2,2), &data)) { return 1; }
+#endif
+    llama_backend_init();
+    int rc = 1;
+    try {
+        rc = run(argc, argv);
+    } catch (const std::exception & e) {
+        fprintf(stderr, "dual-llama: %s\n", e.what());
+    }
+    llama_backend_free();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return rc;
+}
