@@ -8,15 +8,36 @@ import re
 def read(path, role):
     raw = path.read_bytes()
     text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig", errors="replace")
+    # PowerShell can wrap even inside a field name or number.
+    compact = re.sub(r"\s+", "", text)
+    done = "DUAL_DONE" + role in compact
     records = {}
-    done = False
-    for line in text.splitlines():
-        if "DUAL_DONE " + role in line:
-            done = True
-        match = re.search(r"DUAL_(GRAPH|CHUNK|SPLIT) role=(phone|pc) (.*)", line)
-        if not match or match[2] != role:
-            continue
-        values = dict(re.findall(r"(\w+)=(\S+)", match[3]))
+    layouts = {
+        "GRAPH": "pos n mode reused splits prepare_ms check_ms reset_ms build_ms alloc_ms input_ms dispatch_ms sync_ms compute_ms",
+        "CHUNK": ("pos n phase bytes send_ids_ms first_read_ms remaining_ms roundtrip_ms local_ms wall_ms"
+                  if role == "pc" else "pos n bytes wait_header_ms ids_ms local_ms send_hidden_ms"),
+        "SPLIT": "pos id backend prepare_ms submit_ms wait_ms execute_ms",
+    }
+    starts = list(re.finditer(r"DUAL_(GRAPH|CHUNK|SPLIT)role=" + role, compact))
+    for i, match in enumerate(starts):
+        end = starts[i+1].start() if i+1 < len(starts) else len(compact)
+        part = compact[match.end():end]
+        values = {}
+        for key in layouts[match[1]].split():
+            pattern = r"\d+\.\d{3}" if key.endswith("_ms") else r"\d+"
+            if key == "backend":
+                pattern = r".+?(?=prepare_ms=)"
+            if key == "phase":
+                pattern = r"prefill|decode"
+            field = re.match(key + "=(" + pattern + ")", part)
+            if not field:
+                if key == "wall_ms" and not part.startswith("wall_ms="):
+                    values[key] = format(float(values["roundtrip_ms"]) + float(values["local_ms"]), ".3f")
+                    print(f"Warning: {path} pos={values['pos']} estimated wall_ms from roundtrip_ms + local_ms")
+                    break
+                raise ValueError(f"{path} {match[1]} pos={values.get('pos','?')} missing or invalid {key}: {part[:50]!r}")
+            values[key] = field[1]
+            part = part[field.end():]
         pos = int(values.pop("pos"))
         row = records.setdefault(pos, {})
         if match[1] == "SPLIT":
@@ -30,6 +51,9 @@ def read(path, role):
         row.update(values)
     if not done or not records:
         raise ValueError(f"{path} needs one completed timed {role} run")
+    for pos, row in records.items():
+        if "mode" not in row or "bytes" not in row:
+            raise ValueError(f"{path} pos={pos} incomplete GRAPH/CHUNK pair")
     return records
 
 
