@@ -17,6 +17,7 @@ static constexpr fd_t invalid_fd = -1;
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -85,7 +86,7 @@ struct connection {
         }
     }
 
-    void transfer(void * data, size_t bytes, bool sending) {
+    void transfer(void * data, size_t bytes, bool sending, int64_t * first_read = nullptr) {
         char * p = static_cast<char *>(data);
         while (bytes) {
             int n = int(std::min<size_t>(bytes, 1 << 20));
@@ -96,6 +97,10 @@ struct connection {
 #endif
             int done = sending ? int(send(fd, p, n, flags)) : int(recv(fd, p, n, 0));
             require(done > 0, "peer disconnected or timed out");
+            if (first_read) {
+                *first_read = ggml_time_us();
+                first_read = nullptr;
+            }
             bytes -= done;
             p += done;
         }
@@ -187,21 +192,35 @@ int run(int argc, char ** argv) {
     require(!memcmp(hello, peer, sizeof(hello)), "incompatible model, split or protocol");
     const auto * vocab = llama_model_get_vocab(local.model.get());
     std::vector<llama_token> tokens(capacity);
+    const char * mode = std::getenv("LLAMA_DUAL_TIMING");
+    const bool timed = mode && (!strcmp(mode, "1") || !strcmp(mode, "2"));
+    const auto now = [timed]() -> int64_t { return timed ? ggml_time_us() : 0; };
     int pos = 0;
     if (phone) {
         for (;;) {
+            const auto start = now();
             uint32_t request[2];
             link.transfer(request, sizeof(request), false);
             require(request[0] == uint32_t(pos) && request[1] <= chunk && request[1] <= uint32_t(capacity-pos),
                     "invalid token range");
             const int n = int(request[1]);
             if (!n) { break; }
+            const auto header = now();
             link.transfer(tokens.data(), n*sizeof(llama_token), false);
             for (int i = 0; i < n; ++i) {
                 require(tokens[i] >= 0 && tokens[i] < local.vocab, "bad token id");
             }
+            const auto ready = now();
             float * hidden = local.run(pos, n, tokens.data(), nullptr, true);
-            link.transfer(hidden, size_t(n)*local.dim*sizeof(float), true);
+            const auto computed = now();
+            const size_t bytes = size_t(n)*local.dim*sizeof(float);
+            link.transfer(hidden, bytes, true);
+            if (timed) {
+                const auto end = now();
+                fprintf(stderr, "DUAL_CHUNK role=phone pos=%d n=%d bytes=%zu wait_header_ms=%.3f "
+                        "ids_ms=%.3f local_ms=%.3f send_hidden_ms=%.3f\n", pos, n, bytes,
+                        (header-start)/1e3, (ready-header)/1e3, (computed-ready)/1e3, (end-computed)/1e3);
+            }
             pos += n;
         }
         fprintf(stderr, "DUAL_DONE phone tokens=%d\n", pos);
@@ -212,13 +231,31 @@ int run(int argc, char ** argv) {
     require(count > 0 && count + predict - 1 <= capacity, "empty or excessive token count");
     std::vector<float> hidden(size_t(chunk)*local.dim);
     int generated = 0;
+    const int prompt_tokens = count;
+    const auto begin = now();
+    int64_t prefill_end = 0;
+    int64_t last_result = 0;
     while (generated < predict) {
         const int n = std::min(chunk, count-pos);
         uint32_t request[] = {uint32_t(pos), uint32_t(n)};
+        const auto start = now();
         link.transfer(request, sizeof(request), true);
         link.transfer(tokens.data()+pos, n*sizeof(llama_token), true);
-        link.transfer(hidden.data(), size_t(n)*local.dim*sizeof(float), false);
+        const auto sent = now();
+        int64_t first = 0;
+        const size_t bytes = size_t(n)*local.dim*sizeof(float);
+        link.transfer(hidden.data(), bytes, false, timed ? &first : nullptr);
+        const auto received = now();
         float * scores = local.run(pos, n, nullptr, hidden.data(), false);
+        if (timed) {
+            last_result = now();
+            if (pos + n == prompt_tokens) { prefill_end = last_result; }
+            fprintf(stderr, "DUAL_CHUNK role=pc pos=%d n=%d phase=%s bytes=%zu send_ids_ms=%.3f "
+                    "first_read_ms=%.3f remaining_ms=%.3f roundtrip_ms=%.3f local_ms=%.3f wall_ms=%.3f\n",
+                    pos, n, pos < prompt_tokens ? "prefill" : "decode", bytes, (sent-start)/1e3,
+                    (first-sent)/1e3, (received-first)/1e3, (received-start)/1e3,
+                    (last_result-received)/1e3, (last_result-start)/1e3);
+        }
         double err = 0, norm = 0;
         float * expected = reference ? reference->run(pos, n, tokens.data()+pos, nullptr, false) : nullptr;
         for (int i = 0; i < local.vocab; ++i) {
@@ -246,6 +283,14 @@ int run(int argc, char ** argv) {
         fwrite(piece, 1, len, stdout);
         fflush(stdout);
         if (generated < predict) { tokens[count++] = next; }
+    }
+    if (timed) {
+        const auto prefill = prefill_end - begin;
+        const auto decode = last_result - prefill_end;
+        fprintf(stderr, "\nDUAL_SUMMARY prompt=%d prefill_ms=%.3f prefill_tps=%.3f "
+                "decode_steps=%d decode_ms=%.3f decode_tps=%.3f reference=%d\n",
+                prompt_tokens, prefill/1e3, prefill ? prompt_tokens*1e6/prefill : 0.0,
+                pos-prompt_tokens, decode/1e3, decode ? (pos-prompt_tokens)*1e6/decode : 0.0, int(bool(reference)));
     }
     uint32_t stop[] = {uint32_t(pos), 0};
     link.transfer(stop, sizeof(stop), true);

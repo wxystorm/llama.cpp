@@ -10243,8 +10243,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                                                  ggml_status &            ret) {
     GGML_UNUSED(ubatch_id);
 
+    const char * mode = model.dual_split() ? std::getenv("LLAMA_DUAL_TIMING") : nullptr;
+    const bool detailed = mode && !strcmp(mode, "2");
+    const bool timed = detailed || (mode && !strcmp(mode, "1"));
+    llama_hybrid_stage_timing timing;
     const int64_t prepare_begin_us = ggml_time_us();
-    llm_graph_result * res = prepare_ubatch(res_use, sched_use, ubatch, gtype, mctx, ret);
+    llm_graph_result * res = prepare_ubatch(res_use, sched_use, ubatch, gtype, mctx, ret,
+            true, nullptr, -1, false, false, false,
+            timed ? &timing.graph_reused : nullptr, timed ? &timing : nullptr);
     const int64_t prepare_us = ggml_time_us() - prepare_begin_us;
 
     if (res == nullptr) {
@@ -10268,7 +10274,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         sched_use == sched.get();
 
     bool decode_profile_this_token = false;
-    if (decode_token) {
+    if (decode_token && !detailed) {
         const int64_t sample_index =
             ++decode_runtime_profile_count;
         decode_profile_this_token =
@@ -10293,16 +10299,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         }
     }
 
+    struct split_sample {
+        const char * backend;
+        int64_t prepare, submit, wait;
+    };
+    std::vector<split_sample> samples;
+    if (detailed) { samples.reserve(n_splits); }
     const int64_t compute_begin_us =
-        (batched || decode_profile_this_token) ?
+        (batched || decode_profile_this_token || timed) ?
             ggml_time_us() : 0;
 
-    if (decode_profile_this_token) {
-        // Keep the scheduler semantics identical to compute_range(): prepare
-        // and submit every split in order, but do not add any synchronization.
-        // The split timings therefore measure scheduler/dispatch wall time,
-        // while the actual completion time is captured later in synchronize().
-        ret = GGML_STATUS_SUCCESS;
+    if (decode_profile_this_token || detailed) {
+        // An empty range configures the normal thread pool before manual dispatch.
+        ret = detailed ? graph_compute_range(sched_use, 0, 0, batched) : GGML_STATUS_SUCCESS;
         for (int split_id = 0;
              split_id < n_splits &&
              ret == GGML_STATUS_SUCCESS;
@@ -10328,6 +10337,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                     ggml_time_us() - split_submit_begin_us;
             }
 
+            if (detailed) {
+                if (ret != GGML_STATUS_SUCCESS) { break; }
+                const int64_t start = ggml_time_us();
+                ggml_backend_synchronize(split_backend);
+                samples.push_back({ggml_backend_name(split_backend), split_prepare_us,
+                                   split_submit_us, ggml_time_us() - start});
+                continue;
+            }
             decode_runtime_profile.split_prepare_us +=
                 split_prepare_us;
             decode_runtime_profile.split_submit_us +=
@@ -10357,8 +10374,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     }
 
     const int64_t compute_us =
-        (batched || decode_profile_this_token) ?
+        (batched || decode_profile_this_token || timed) ?
             ggml_time_us() - compute_begin_us : 0;
+
+    if (timed && ret == GGML_STATUS_SUCCESS) {
+        const int64_t start = ggml_time_us();
+        ggml_backend_sched_synchronize(sched_use);
+        const int64_t sync_us = ggml_time_us() - start;
+        const char * role = model.dual_split() > 0 ? "phone" : "pc";
+        const int pos = ubatch.pos ? ubatch.pos[0] : -1;
+        fprintf(stderr, "DUAL_GRAPH role=%s pos=%d n=%u mode=%s reused=%d splits=%d "
+                "prepare_ms=%.3f check_ms=%.3f reset_ms=%.3f build_ms=%.3f alloc_ms=%.3f "
+                "input_ms=%.3f dispatch_ms=%.3f sync_ms=%.3f compute_ms=%.3f\n",
+                role, pos, ubatch.n_tokens, mode, int(timing.graph_reused), n_splits,
+                prepare_us / 1e3, timing.graph_reuse_check_us / 1e3, timing.graph_reset_us / 1e3,
+                timing.graph_build_us / 1e3, timing.graph_alloc_us / 1e3, timing.input_set_us / 1e3,
+                compute_us / 1e3, sync_us / 1e3, (compute_us + sync_us) / 1e3);
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto & v = samples[i];
+            fprintf(stderr, "DUAL_SPLIT role=%s pos=%d id=%zu backend=%s prepare_ms=%.3f "
+                    "submit_ms=%.3f wait_ms=%.3f execute_ms=%.3f\n",
+                    role, pos, i, v.backend, v.prepare / 1e3, v.submit / 1e3, v.wait / 1e3,
+                    (v.submit + v.wait) / 1e3);
+        }
+    }
 
     if (decode_profile_this_token) {
         LLAMA_LOG_DEBUG(

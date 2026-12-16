@@ -97,3 +97,42 @@ DUAL_PLAN shows requested placement. DUAL_LAYER reports actual resident
 Wo, gate, up and down weight counts per accelerated block. Missing devices or
 zero resident matrices fail startup. Some operators can still run on CPU.
 Use GGML_HEXAGON_PROFILE=1 for DSP profiling when verifying execution.
+
+## Timing one request
+
+Rebuild llama-dual on both endpoints. Reuse the same DSP library. Set
+`export LLAMA_DUAL_TIMING=1` in Termux and `$env:LLAMA_DUAL_TIMING="1"`
+in PowerShell. Append `2> phone.log` and `2> pc.log` to the respective commands.
+Keep one completed request per file, with the same mode on both endpoints.
+For a reuse experiment use several full chunks (>384 prompt tokens), keeping
+prompt + predict - 1 <= 2048. Avoid --check for benchmarks.
+
+Copy phone.log to the PC and run:
+
+```powershell
+python tools/dual-llama/timing.py pc.log phone.log -o dual-timing.csv
+```
+
+- Unset or 0 disables instrumentation. Mode 1 synchronizes after dispatch
+  of each graph. Mode 2 additionally synchronizes every backend split and
+  reports DUAL_SPLIT. This serializes work and can change throughput.
+  Use an untimed run for baseline measurements.
+- DUAL_GRAPH prepare_ms includes reuse check, reset, build, scheduler graph
+  allocation, input setup and other preparation. Allocation can reuse buffers.
+  compute_ms covers dispatch and completion including backend transfers.
+  Split execute_ms is host submit plus completion wait, not kernel-only time.
+- DUAL_CHUNK local_ms includes graph execution, output retrieval and diagnostic
+  logging. PC roundtrip_ms covers request send through full hidden receipt.
+  first_read_ms runs from request sent to first successful recv, which may
+  already include the entire reply. remaining_ms covers subsequent reads.
+  Phone wait_header_ms includes peer work or initial idle time. ids_ms covers
+  token receipt and validation. send_hidden_ms ends at socket acceptance.
+- The CSV joins positions without subtracting timestamps from different clocks.
+  exchange_residual_ms = PC roundtrip_ms - phone local_ms includes protocol,
+  network and scheduling delays. Do not add it to roundtrip or sum overlapping
+  send and receive times. Build + allocation percentages use summed PC chunk
+  wall time, excluding between-chunk work.
+- DUAL_SUMMARY uses PC elapsed time from the first request to final prompt logits,
+  then to the final decode logits, including intervening sampling and logging.
+  The first generated token comes from prefill. One-token prompt tails remain
+  prefill. No model loading, handshake, tokenization or final sampling is timed.
