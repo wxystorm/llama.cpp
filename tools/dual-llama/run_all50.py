@@ -1,4 +1,4 @@
-"""Replay equal actual_XG/actual_XP historical chunks on both peers.
+"""Replay equal runtime_xg/runtime_xp historical chunks on both peers.
 Generate a plan on PC, copy it to phone, then start phone and PC modes.
 No inference of missing or unequal historical chunk configurations.
 """
@@ -17,7 +17,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("mode", choices=["plan", "pc", "phone"])
     p.add_argument("--plan", default="chunk-plan.json")
-    p.add_argument("--history", default=r"E:\llama\llama-tensor-v2\out\32b-fullcycle-optimized-all50-20261127-121059\requests.csv")
+    p.add_argument("--history", default=r"E:\llama\llama-tensor-v2\out\32b-fullcycle-optimized-all50-20261127-121502\requests.csv")
     p.add_argument("--prompts", default=r"E:\llama\datasets\sharegpt\sharegpt50_short")
     p.add_argument("--exe", default="./llama-dual")
     p.add_argument("--model")
@@ -33,7 +33,9 @@ def main():
                 name = Path(r.get("prompt", "").replace(chr(92), "/")).name
                 if not name.endswith(".txt"):
                     raise ValueError("Missing prompt filename: " + str(r))
-                xg, xp = int(r["actual_XG"]), int(r["actual_XP"])
+                if r.get("status") != "PASS" or r.get("runtime_layout") != LAYOUT:
+                    raise ValueError("Historical status/layout mismatch: " + name)
+                xg, xp = int(r["runtime_xg"]), int(r["runtime_xp"])
                 if xg != xp or not 1 <= xg <= 2048:
                     raise ValueError("Unsupported unequal/invalid actual chunks: " + name)
                 rows.append(dict(prompt=name, chunk=xg, historical=r))
