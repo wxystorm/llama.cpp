@@ -10381,7 +10381,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         const int64_t start = ggml_time_us();
         ggml_backend_sched_synchronize(sched_use);
         const int64_t sync_us = ggml_time_us() - start;
-        const char * role = model.dual_split() > 0 ? "phone" : "pc";
+        const char * role = model.dual_phone() ? "phone" : "pc";
         const int pos = ubatch.pos ? ubatch.pos[0] : -1;
         fprintf(stderr, "DUAL_GRAPH role=%s pos=%d n=%u mode=%s reused=%d splits=%d "
                 "prepare_ms=%.3f check_ms=%.3f reset_ms=%.3f build_ms=%.3f alloc_ms=%.3f "

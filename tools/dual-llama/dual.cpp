@@ -7,6 +7,7 @@ using fd_t = SOCKET;
 static constexpr fd_t invalid_fd = INVALID_SOCKET;
 #else
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using fd_t = int;
@@ -19,6 +20,11 @@ static constexpr fd_t invalid_fd = -1;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -112,10 +118,12 @@ struct runner {
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
     int dim, vocab;
-    runner(const char * path, int split, int threads, int ngl, int sessions = 0) {
+    bool cycle_pc = false;
+    runner(const char * path, int split, int threads, int ngl, int sessions = 0,
+           int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false) {
         const int count = sessions ? sessions : int(ngl > 0);
         for (int i = 0; i < count; ++i) {
-            const std::string name = sessions ? "HTP" + std::to_string(i) : "CUDA0";
+            const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % sessions) : "CUDA0";
             auto * dev = ggml_backend_dev_by_name(name.c_str());
             if (!dev) {
                 throw std::runtime_error(name + (sessions ?
@@ -131,11 +139,21 @@ struct runner {
         mp.no_host = true;
         mp.n_gpu_layers = ngl;
         mp.dual_qwen3_split = split;
-        mp.use_mmap = true;
+        mp.dual_region_begin = begin;
+        cycle_pc = pc_region;
+        mp.dual_pc_region = pc_region;
+        mp.dual_weight_bank = bank;
+        // The non-mmap loader streams GGUF ranges through pinned upload buffers on CUDA.
+        mp.use_mmap = !pc_region;
+        if (pc_region && !ngl) { mp.use_extra_bufts = false; }
         model.reset(llama_model_load_from_file(path, mp));
         require(model != nullptr, "cannot load dense Qwen3");
         dim = llama_model_n_embd(model.get());
         vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        if (!pc_region) { initialize(threads, ngl, split); }
+    }
+
+    void initialize(int threads, int ngl, int split) {
         auto cp = llama_context_default_params();
         cp.n_ctx = capacity;
         cp.n_batch = cp.n_ubatch = chunk;
@@ -143,6 +161,7 @@ struct runner {
         cp.embeddings = split > 0;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         cp.offload_kqv = ngl > 0;
+        if (cycle_pc) { cp.op_offload = false; }
         ctx.reset(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "cannot initialize context");
     }
@@ -160,7 +179,12 @@ struct runner {
     }
 };
 
+#include "cycle.inc"
+
 int run(int argc, char ** argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-phone"))) {
+        return cycle_run(argc, argv);
+    }
     const bool phone = argc >= 2 && !strcmp(argv[1], "phone");
     const bool pc = argc >= 2 && !strcmp(argv[1], "pc");
     const bool htp = phone && argc == 9 && !strcmp(argv[7], "--htp");

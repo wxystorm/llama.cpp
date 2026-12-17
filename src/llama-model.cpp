@@ -1642,6 +1642,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // per-arch hparams
     load_arch_hparams(ml);
+    if (params.dual_region_begin < 0 || (params.dual_region_begin && params.dual_region_begin >= dual_split())) {
+        throw std::runtime_error("invalid dual region bounds");
+    }
     if (dual_split() && (arch != LLM_ARCH_QWEN3 || std::abs(int64_t(dual_split())) >= int64_t(hparams.n_layer()))) {
         throw std::runtime_error("dual-llama requires dense Qwen3 and a split inside the model");
     }
@@ -2367,7 +2370,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     const int dual_end = dual_split() > 0 ? dual_split() : n_layer_all;
-    const int dual_begin = dual_split() < 0 ? -dual_split() : 0;
+    const int dual_begin = this->dual_begin();
     if (dual_split() && n_gpu_layers > 0 && (n_gpu_layers > dual_end - dual_begin || devices.empty())) {
         throw std::runtime_error("dual-llama: invalid local offload count or missing device");
     }
@@ -2742,7 +2745,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         bool is_default_buft = buft == ggml_backend_dev_buffer_type(dev);
 
         std::vector<ggml_backend_buffer_ptr> bufs;
-        if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        if (params.dual_weight_bank && dual_split() && is_default_buft &&
+                dev == (devices.empty() ? cpu_dev : devices.front().dev)) {
+            // Rebind only the dense region weights. KV and graph scratch belong to the context.
+            auto & bank = *params.dual_weight_bank;
+            const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+            if (!bytes || bytes > ggml_backend_buft_get_max_size(buft)) {
+                throw std::runtime_error("invalid weight bank size");
+            }
+            if (bank && (ggml_backend_buffer_get_type(bank) != buft || ggml_backend_buffer_get_size(bank) < bytes)) {
+                ggml_backend_buffer_free(bank);
+                bank = nullptr;
+            }
+            if (!bank) { bank = ggml_backend_buft_alloc_buffer(buft, bytes); }
+            if (!bank) { throw std::runtime_error("weight bank allocation failed, try one bank or smaller G regions"); }
+            ggml_backend_buffer_reset(bank);
+            ggml_backend_buffer_set_usage(bank, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            auto alloc = ggml_tallocr_new(bank);
+            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->view_src || ggml_tallocr_alloc(&alloc, t) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("cannot bind weight bank tensor");
+                }
+            }
+            for (uint32_t idx = 0; idx < ml.files.size(); ++idx) { buf_map.emplace(idx, bank); }
+        } else if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer
@@ -3727,6 +3753,9 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.dual_qwen3_split            =*/ 0,
+        /*.dual_region_begin           =*/ 0,
+        /*.dual_pc_region              =*/ false,
+        /*.dual_weight_bank            =*/ nullptr,
     };
 
     return result;

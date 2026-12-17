@@ -590,9 +590,11 @@ struct llama_model {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     int32_t dual_split() const { return params.dual_qwen3_split; }
+    int dual_begin() const { return dual_split() < 0 ? -dual_split() : params.dual_region_begin; }
+    bool dual_phone() const { return dual_split() > 0 && !params.dual_pc_region; }
     bool owns_block(int64_t il) const {
         const int64_t k = dual_split();
-        return k == 0 || (k > 0 ? il < k : il >= -k);
+        return k == 0 || (k > 0 ? il >= dual_begin() && il < k : il >= -k);
     }
 
     std::string name = "n/a";

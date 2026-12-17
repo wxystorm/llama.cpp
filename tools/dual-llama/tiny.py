@@ -24,12 +24,13 @@ def meta(name, value):
     return string(name) + data
 
 
+layers = int(sys.argv[2]) if len(sys.argv) > 2 else 4
 kv = {
     "general.architecture": "qwen3",
     "general.name": "dual-test",
     "qwen3.context_length": 2048,
     "qwen3.embedding_length": 64,
-    "qwen3.block_count": 4,
+    "qwen3.block_count": layers,
     "qwen3.feed_forward_length": 128,
     "qwen3.attention.head_count": 2,
     "qwen3.attention.head_count_kv": 1,
@@ -42,7 +43,7 @@ kv = {
 }
 nv = len(kv["tokenizer.ggml.tokens"])
 shapes = {"token_embd": (64, nv), "output_norm": (64,), "output": (64, nv)}
-for i in range(4):
+for i in range(layers):
     for name, shape in {
         "attn_norm": (64,), "attn_q": (64, 64), "attn_k": (64, 32), "attn_v": (64, 32),
         "attn_q_norm": (32,), "attn_k_norm": (32,), "attn_output": (64, 64),

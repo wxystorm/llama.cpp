@@ -43,7 +43,12 @@ void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
 void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    // Interior cycle regions receive hidden rows directly. Retain the table
+    // on a tied terminal head to support TENSOR_DUPLICATED.
+    const bool skip_embedding = dual_begin() > 0 && (dual_split() > 0 ||
+        (params.dual_pc_region && ml->get_weight("output.weight")));
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab },
+                             skip_embedding ? TENSOR_SKIP : 0);
 
     // Skip remote blocks (including optional scales and packed QKV) before
     // creating tensors. Account for them like the loader's TENSOR_SKIP path.
@@ -101,7 +106,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     const bool stage_graph       = params.hybrid_layer_end >= 0;
     const int split = model.dual_split();
     GGML_ASSERT(!split || !stage_graph);
-    const int  layer_begin       = stage_graph ? params.hybrid_layer_begin : std::max(0, -split);
+    const int  layer_begin       = stage_graph ? params.hybrid_layer_begin : model.dual_begin();
     const int  layer_end         = stage_graph ? params.hybrid_layer_end : (split > 0 ? split : n_layer);
     const bool hidden_input      = stage_graph && params.hybrid_hidden_input;
     const bool build_output_head = split <= 0 && (!stage_graph || params.hybrid_output_head);
@@ -117,7 +122,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     GGML_ASSERT(layer_begin >= 0 &&
                 (layer_begin < layer_end || head_only) &&
                 layer_end <= n_layer);
-    GGML_ASSERT(layer_begin == 0 || hidden_input || split < 0);
+    GGML_ASSERT(layer_begin == 0 || hidden_input || split != 0);
     GGML_ASSERT(!build_output_head || layer_end == n_layer);
     GGML_ASSERT(!hidden_input || (ubatch.token == nullptr && ubatch.embd != nullptr));
     GGML_ASSERT(!embedding_only || (layer_begin == 0 && !hidden_input));
@@ -137,7 +142,7 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = hidden_input ? build_inp_stage() : build_inp_embd(model.tok_embd);
+    inpL = (hidden_input || !model.tok_embd) ? build_inp_stage() : build_inp_embd(model.tok_embd);
 
     // Region Ring GPU-first prelude: build only the token embedding on the
     // CPU-only worker. The real GPU stage is rebuilt with hidden_input=true.

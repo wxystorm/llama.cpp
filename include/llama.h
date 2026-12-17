@@ -338,6 +338,11 @@ extern "C" {
 
         // Experimental dense Qwen3 split. +k runs [0,k), -k runs [k,n), 0 runs all.
         int32_t dual_qwen3_split;
+        // Fixed cycle: start of an intermediate interval ending at positive split.
+        int32_t dual_region_begin;
+        bool dual_pc_region;
+        // Caller-owned CUDA weight slot, exclusively leased through model destruction.
+        ggml_backend_buffer_t * dual_weight_bank;
     };
 
     struct llama_sampler_seq_config {

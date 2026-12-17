@@ -136,3 +136,61 @@ python tools/dual-llama/timing.py pc.log phone.log -o dual-timing.csv
   then to the final decode logits, including intervening sampling and logging.
   The first generated token comes from prefill. One-token prompt tails remain
   prefill. No model loading, handshake, tokenization or final sampling is timed.
+
+## Fixed cycle prefill (experimental)
+
+Use the same dense Qwen3 GGUF on both peers. Rebuild both executables and
+libllama together after this change to llama_model_params. No DSP changes.
+The existing phone/pc commands still use the original single cut.
+Cycle mode has its own protocol, no planner, one prompt (1..2048 tokens),
+128-token chunks and one greedy token ID. It frees PC KV after each drained
+region and cannot continue decode. Use only a trusted LAN.
+
+```text
+llama-dual cycle-phone MODEL LAYOUT BIND_IP PORT THREADS SESSIONS
+llama-dual cycle-pc MODEL LAYOUT PHONE_IP PORT THREADS cpu|cuda BANKS PROMPT [--check]
+```
+
+Start the phone first. Example for 64 blocks, 21 on the phone:
+
+```bash
+cd ~/package-dual
+export LD_LIBRARY_PATH="$PWD:$LD_LIBRARY_PATH" ADSP_LIBRARY_PATH="$PWD" GGML_HEXAGON_NDEV=4
+layout=G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7
+./llama-dual cycle-phone "$HOME/models/Qwen3-32B-Q4_K_M.gguf" "$layout" 192.168.1.100 19621 6 4 2> >(tee phone-cycle.log >&2)
+```
+
+After DUAL_READY run in PowerShell (replace the IP in both commands):
+
+```powershell
+$layout = 'G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7'
+$text = Get-Content -Raw -Encoding UTF8 .\prompt_1024_01.txt
+.\build-dual-cuda\bin\Release\llama-dual.exe cycle-pc E:\llama\models\Qwen3-32B-Q4_K_M.gguf $layout 192.168.1.100 19621 8 cuda 2 "$text" 2> pc-cycle.log
+Select-String -Path pc-cycle.log -Pattern 'CYCLE_DONE|CYCLE_LOAD|CYCLE_PLAN'
+```
+
+- G and P alternate from G to G and must cover all blocks exactly. The phone
+  keeps a runner per P interval, each with its own KV and graph, sharing HTP
+  devices. Use SESSIONS=0 for CPU, otherwise each P must have at least that
+  many layers. Check available RAM and per-session memory. There is no auto-fit.
+- The PC keeps one or two weight buffers, grows a free buffer on demand,
+  and rebuilds the model metadata and context for each interval. CPU mode
+  exercises the same bank allocator. CUDA uses the normal non-mmap GGUF
+  loader with pinned async uploads where supported. Extra PC op offload
+  is disabled for fixed placement. Use BANKS=1 for synchronous refills.
+  BANKS=2 preloads G0 and G1 and starts a background G2 upload once G0
+  drains. GPU overlap depends on the device, allocator and storage.
+- The PC chooses the earliest executable G interval. Each socket transaction
+  sends and receives FP32 hidden rows, one in flight concurrently with PC
+  work. The phone enforces causal order within each interval. The cycle
+  protocol checks layout, size and dimensions, not file hashes.
+- Restart both peers per run. CYCLE_DONE prefill_ms starts after handshake,
+  includes demand loads, context setup and teardown. Compare
+  preload_plus_prefill_ms to include the first one or two PC loads.
+  pc_cold_ms also includes PC tokenization and connect/handshake, excluding
+  phone startup. load_sum_ms and bank_wait_ms overlap other work. Compare
+  CYCLE_LOAD and CYCLE_PC intervals on the PC clock to see host overlap.
+  Use CYCLE_PHONE and CYCLE_RPC for phone computation and RPC wall time.
+  The older timing.py is only for single-cut logs. Leave LLAMA_DUAL_TIMING
+  unset for throughput. --check adds a full CPU reference per chunk for
+  small CPU tests only. Run smoke.py to cover both bank counts and mismatches.
