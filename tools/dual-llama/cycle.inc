@@ -342,6 +342,9 @@ static int cycle_run(int argc, char ** argv) {
     require(pc ? (argc == 10 || check) : argc == 8,
             "cycle-phone MODEL LAYOUT IP PORT THREADS SESSIONS | cycle-pc MODEL LAYOUT IP PORT THREADS cpu|cuda BANKS "
             "PROMPT [--check]");
+    const char * chunk_env = std::getenv("LLAMA_DUAL_CHUNK");
+    chunk = chunk_env ? number(chunk_env, 1, capacity) : 128;
+    fprintf(stderr, "CYCLE_CHUNK size=%d\n", chunk);
     const char * window_env = std::getenv("LLAMA_DUAL_WINDOW");
     const int window = window_env ? number(window_env, 1, 16) : 4;
     const auto regions  = parse_layout(argv[3]);

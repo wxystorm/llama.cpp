@@ -32,7 +32,7 @@ static constexpr fd_t invalid_fd = -1;
 
 namespace {
 constexpr int capacity = 2048;
-constexpr int chunk = 128;
+static int chunk = 128;
 constexpr uint32_t magic = 0x51445731;
 
 void require(bool ok, const char * msg) {
