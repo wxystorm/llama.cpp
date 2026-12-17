@@ -432,7 +432,7 @@ static int cycle_run(int argc, char ** argv) {
     require(setsockopt(link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
             "cannot set TCP_NODELAY");
     std::vector<uint32_t> hello = { 0x43594332,           uint32_t(dim), uint32_t(vocab), uint32_t(size),
-                                    uint32_t(size >> 32), chunk,         capacity,        uint32_t(regions.size()),
+                                    uint32_t(size >> 32), uint32_t(chunk),         capacity,        uint32_t(regions.size()),
                                     uint32_t(window), uint32_t(total) };
     auto                  peer  = hello;
     link.transfer(hello.data(), hello.size() * 4, true);

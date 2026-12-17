@@ -211,7 +211,7 @@ int run(int argc, char ** argv) {
     // This protocol targets little-endian x86-64 and arm64.
     const uint64_t size = llama_model_size(local.model.get());
     uint32_t hello[] = {magic, uint32_t(k), uint32_t(layers), uint32_t(local.dim),
-                        uint32_t(local.vocab), uint32_t(size), uint32_t(size >> 32), chunk, capacity};
+                        uint32_t(local.vocab), uint32_t(size), uint32_t(size >> 32), uint32_t(chunk), capacity};
     uint32_t peer[sizeof(hello)/sizeof(uint32_t)]{};
     link.transfer(hello, sizeof(hello), true);
     link.transfer(peer, sizeof(peer), false);
