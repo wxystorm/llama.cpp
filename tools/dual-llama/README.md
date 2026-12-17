@@ -180,17 +180,51 @@ Select-String -Path pc-cycle.log -Pattern 'CYCLE_DONE|CYCLE_LOAD|CYCLE_PLAN'
   is disabled for fixed placement. Use BANKS=1 for synchronous refills.
   BANKS=2 preloads G0 and G1 and starts a background G2 upload once G0
   drains. GPU overlap depends on the device, allocator and storage.
-- The PC chooses the earliest executable G interval. Each socket transaction
-  sends and receives FP32 hidden rows, one in flight concurrently with PC
-  work. The phone enforces causal order within each interval. The cycle
-  protocol checks layout, size and dimensions, not file hashes.
+- The PC chooses the earliest executable G interval. One full-duplex TCP
+  connection carries FP32 hidden rows. PC send and receive use independent
+  threads. Phone receive, ordered compute and send run independently. The
+  phone copies outputs from the context into the owned input slot before
+  reusing the graph, following the earlier P2C arena publication design.
+  Both directions remain FIFO and each interval enforces causal KV order.
+- Set `LLAMA_DUAL_WINDOW` **on both peers** (default 4, range 1..16).
+  A window of 1 is the serial transaction control; larger windows allow
+  multiple requests in flight. The new cycle protocol (CYC2) checks window,
+  layout, size and dimensions, not file hashes; old cycle binaries must
+  be replaced on both peers. Single-cut commands are unchanged.
+- The PC preallocates one host FP32 buffer per logical chunk, reused at
+  every region. The phone preallocates at most WINDOW chunk slots, reused
+  from receive through compute and send. This bounds payload storage without
+  blocking Drain-First when a single bank must drain before its next load.
+  At hidden=5120 and 128 tokens a slot is 2.5 MiB (4 phone slots = 10 MiB,
+  up to 16 PC slots = 40 MiB). Queue metadata and llama memory are extra.
+  Only one phone compute worker touches llama contexts/HTP sessions.
 - Restart both peers per run. CYCLE_DONE prefill_ms starts after handshake,
   includes demand loads, context setup and teardown. Compare
   preload_plus_prefill_ms to include the first one or two PC loads.
   pc_cold_ms also includes PC tokenization and connect/handshake, excluding
   phone startup. load_sum_ms and bank_wait_ms overlap other work. Compare
   CYCLE_LOAD and CYCLE_PC intervals on the PC clock to see host overlap.
-  Use CYCLE_PHONE and CYCLE_RPC for phone computation and RPC wall time.
+  CYCLE_PHONE reports llama execution, input queue wait and output copy.
+  CYCLE_PC_SEND/CYCLE_PC_RECV and CYCLE_PHONE_RX/CYCLE_PHONE_TX contain
+  same-host microsecond timestamps; receive payload_us excludes waiting for
+  the header. Socket send time ends when bytes are accepted by the kernel,
+  not when they reach the peer. CYCLE_RPC is per-chunk latency including
+  queueing on the phone; overlapping round trips must not be summed or used
+  as a wall-time breakdown. CYCLE_PIPELINE reports peak in-flight credits
+  and slot use. Do not subtract timestamps from different hosts.
   The older timing.py is only for single-cut logs. Leave LLAMA_DUAL_TIMING
   unset for throughput. --check adds a full CPU reference per chunk for
-  small CPU tests only. Run smoke.py to cover both bank counts and mismatches.
+  small CPU tests only. Run smoke.py to cover both bank counts, windows,
+  tail chunks and handshake mismatches.
+
+Analyze a completed CYC2 run on the PC:
+
+```powershell
+python .\tools\dual-llama\cycle_timing.py pc-cycle.log phone-cycle.log -o cycle-timing.csv
+```
+
+The analyzer joins all six per-transaction markers by region and token
+position and calculates same-host compute/IO overlap using interval
+unions. It rejects missing or duplicate chunks. For an A/B experiment,
+restart both peers with LLAMA_DUAL_WINDOW=1 and then 4 (or 2, 8, 16);
+keep layout, banks, prompt and model fixed.

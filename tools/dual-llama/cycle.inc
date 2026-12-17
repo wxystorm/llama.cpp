@@ -46,31 +46,63 @@ struct cycle_bank {
 };
 
 struct packet {
-    uint32_t           region_id, pos, n;
+    uint32_t           region_id = 0, pos = 0, n = 0;
     std::vector<float> hidden;
+    int64_t            queued_us = 0, sent_begin_us = 0, sent_end_us = 0, received_us = 0;
 
-    void transfer(connection & link, bool send) {
+    void send(connection & link) {
         uint32_t hdr[] = { region_id, pos, n };
-        link.transfer(hdr, sizeof(hdr), send);
+        link.transfer(hdr, sizeof(hdr), true);
+        link.transfer(hidden.data(), hidden.size() * sizeof(float), true);
+    }
+
+    void receive_header(connection & link) const {
+        uint32_t hdr[3];
+        link.transfer(hdr, sizeof(hdr), false);
         require(hdr[0] == region_id && hdr[1] == pos && hdr[2] == n, "cycle response mismatch");
-        link.transfer(hidden.data(), hidden.size() * sizeof(float), send);
     }
 };
 
-// A single socket owner overlaps one complete phone transaction with PC compute.
-struct cycle_link {
-    connection &                    link;
-    std::mutex                      mutex;
-    std::condition_variable         changed;
-    std::deque<packet>              pending;
-    std::vector<std::deque<packet>> ready;
-    std::exception_ptr              error;
-    bool                            stop = false;
-    std::thread                     worker;
+// Single reader and single writer of the TCP byte stream. Failure wakes all
+// queues and interrupts the opposite socket operation before joining threads.
+struct cycle_workers {
+    connection &            link;
+    std::mutex              mutex;
+    std::condition_variable changed;
+    std::exception_ptr      error;
+    bool                    stop = false;
+    std::thread             reader, writer;
 
-    cycle_link(connection & link, size_t count) : link(link), ready(count), worker([this] { work(); }) {}
+    explicit cycle_workers(connection & link) : link(link) {}
 
-    ~cycle_link() {
+    template<typename Reader, typename Writer>
+    void start(Reader read, Writer write) {
+        try {
+            reader = std::thread([this, read] { guarded(read); });
+            writer = std::thread([this, write] { guarded(write); });
+        } catch (...) {
+            cancel();
+            join();
+            throw;
+        }
+    }
+
+    template<typename Work>
+    void guarded(Work work) {
+        try {
+            work();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!stop) {
+                    error = std::current_exception();
+                }
+            }
+            cancel();
+        }
+    }
+
+    void cancel() {
         {
             std::lock_guard<std::mutex> lock(mutex);
             stop = true;
@@ -81,34 +113,213 @@ struct cycle_link {
 #else
         shutdown(link.fd, SHUT_RDWR);
 #endif
-        worker.join();
     }
 
-    void work() {
-        try {
-            for (;;) {
-                std::unique_lock<std::mutex> lock(mutex);
-                changed.wait(lock, [&] { return stop || !pending.empty(); });
-                if (stop) {
-                    return;
-                }
-                packet job = std::move(pending.front());
-                pending.pop_front();
-                lock.unlock();
-                const auto start = ggml_time_us();
-                job.transfer(link, true);
-                job.transfer(link, false);
-                fprintf(stderr, "CYCLE_RPC region=%u pos=%u roundtrip_ms=%.3f\n", job.region_id, job.pos,
-                        (ggml_time_us() - start) / 1e3);
-                lock.lock();
-                ready[job.region_id + 1].push_back(std::move(job));
-                changed.notify_all();
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex);
-            error = std::current_exception();
-            changed.notify_all();
+    void join() {
+        if (reader.joinable()) { reader.join(); }
+        if (writer.joinable()) { writer.join(); }
+    }
+
+    void finish() {
+        join();
+        if (error) {
+            std::rethrow_exception(error);
         }
+    }
+
+    void check() const {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+        require(!stop, "cycle transport stopped");
+    }
+
+    ~cycle_workers() {
+        cancel();
+        join();
+    }
+};
+
+static void reserve_packets(std::vector<packet> & pool, size_t count, size_t elements) {
+    pool.resize(count);
+    for (auto & job : pool) {
+        job.hidden.reserve(elements);
+    }
+}
+
+// PC moves each chunk's buffer through pending -> awaiting -> ready.
+// Credits count network transactions, not ready outputs (which may have to
+// wait for an entire region to drain before its next weight bank is loaded).
+struct cycle_link {
+    const int                       window, transactions;
+    int                             inflight = 0, peak_inflight = 0;
+    std::deque<packet>              pending, awaiting;
+    std::vector<std::deque<packet>> ready;
+    cycle_workers                   io;
+
+    cycle_link(connection & link, size_t count, int window, int transactions) :
+        window(window), transactions(transactions), ready(count), io(link) {
+        io.start([this] { receive(); }, [this] { send(); });
+    }
+
+    void send() {
+        for (int i = 0; i < transactions; ++i) {
+            std::unique_lock<std::mutex> lock(io.mutex);
+            io.changed.wait(lock, [&] { return io.stop || (!pending.empty() && inflight < window); });
+            if (io.stop) { return; }
+            packet job = std::move(pending.front());
+            pending.pop_front();
+            peak_inflight = std::max(peak_inflight, ++inflight);
+            lock.unlock();
+
+            job.sent_begin_us = ggml_time_us();
+            job.send(io.link);
+            job.sent_end_us = ggml_time_us();
+            fprintf(stderr, "CYCLE_PC_SEND region=%u pos=%u n=%u begin_us=%lld end_us=%lld queue_ms=%.3f\n",
+                    job.region_id, job.pos, job.n, (long long) job.sent_begin_us, (long long) job.sent_end_us,
+                    (job.sent_begin_us - job.queued_us) / 1e3);
+
+            lock.lock();
+            awaiting.push_back(std::move(job));
+            io.changed.notify_all();
+        }
+    }
+
+    void receive() {
+        for (int i = 0; i < transactions; ++i) {
+            std::unique_lock<std::mutex> lock(io.mutex);
+            io.changed.wait(lock, [&] { return io.stop || !awaiting.empty(); });
+            if (io.stop) { return; }
+            packet job = std::move(awaiting.front());
+            awaiting.pop_front();
+            lock.unlock();
+
+            const auto begin = ggml_time_us();
+            job.receive_header(io.link);
+            const auto payload = ggml_time_us();
+            io.link.transfer(job.hidden.data(), job.hidden.size() * sizeof(float), false);
+            const auto end = ggml_time_us();
+            fprintf(stderr, "CYCLE_PC_RECV region=%u pos=%u n=%u begin_us=%lld payload_us=%lld end_us=%lld\n",
+                    job.region_id, job.pos, job.n, (long long) begin, (long long) payload, (long long) end);
+            fprintf(stderr, "CYCLE_RPC region=%u pos=%u roundtrip_ms=%.3f\n",
+                    job.region_id, job.pos, (end - job.sent_begin_us) / 1e3);
+
+            lock.lock();
+            ready[job.region_id + 1].push_back(std::move(job));
+            --inflight;
+            io.changed.notify_all();
+        }
+    }
+};
+
+// Phone input and output share a bounded arena of movable buffers. Each
+// output is copied out of llama's context before that context can run again.
+struct cycle_phone_link {
+    const int             dim, total, regions, transactions;
+    std::vector<packet>   free;
+    std::deque<packet>    inputs, outputs;
+    size_t                peak_slots = 0;
+    const size_t          slots;
+    cycle_workers         io;
+
+    cycle_phone_link(connection & link, int dim, int total, int regions, int window, int transactions) :
+        dim(dim), total(total), regions(regions), transactions(transactions), slots(std::min(window, transactions)),
+        io(link) {
+        reserve_packets(free, slots, size_t(chunk) * dim);
+    }
+
+    void receive() {
+        std::vector<int> progress(regions);
+        for (int i = 0; i < transactions; ++i) {
+            std::unique_lock<std::mutex> lock(io.mutex);
+            io.changed.wait(lock, [&] { return io.stop || !free.empty(); });
+            if (io.stop) { return; }
+            packet job = std::move(free.back());
+            free.pop_back();
+            peak_slots = std::max(peak_slots, slots - free.size());
+            lock.unlock();
+
+            const auto begin = ggml_time_us();
+            uint32_t hdr[3];
+            io.link.transfer(hdr, sizeof(hdr), false);
+            require(hdr[0] < uint32_t(regions), "bad phone region");
+            const int pos = progress[hdr[0]];
+            const int n = std::min(chunk, total - pos);
+            require(n > 0 && hdr[1] == uint32_t(pos) && hdr[2] == uint32_t(n), "bad phone position");
+            job.region_id = hdr[0];
+            job.pos = hdr[1];
+            job.n = hdr[2];
+            job.hidden.resize(size_t(n) * dim);
+            const auto payload = ggml_time_us();
+            io.link.transfer(job.hidden.data(), job.hidden.size() * sizeof(float), false);
+            job.received_us = ggml_time_us();
+            progress[job.region_id] += n;
+            fprintf(stderr, "CYCLE_PHONE_RX p=%u pos=%u n=%u begin_us=%lld payload_us=%lld end_us=%lld\n",
+                    job.region_id, job.pos, job.n, (long long) begin, (long long) payload,
+                    (long long) job.received_us);
+
+            lock.lock();
+            inputs.push_back(std::move(job));
+            io.changed.notify_all();
+        }
+        require(std::all_of(progress.begin(), progress.end(), [&](int pos) { return pos == total; }),
+                "incomplete phone input");
+    }
+
+    void send() {
+        for (int i = 0; i < transactions; ++i) {
+            std::unique_lock<std::mutex> lock(io.mutex);
+            io.changed.wait(lock, [&] { return io.stop || !outputs.empty(); });
+            if (io.stop) { return; }
+            packet job = std::move(outputs.front());
+            outputs.pop_front();
+            lock.unlock();
+
+            const auto begin = ggml_time_us();
+            job.send(io.link);
+            const auto end = ggml_time_us();
+            fprintf(stderr, "CYCLE_PHONE_TX p=%u pos=%u n=%u begin_us=%lld end_us=%lld queue_ms=%.3f\n",
+                    job.region_id, job.pos, job.n, (long long) begin, (long long) end,
+                    (begin - job.queued_us) / 1e3);
+
+            lock.lock();
+            free.push_back(std::move(job));
+            io.changed.notify_all();
+        }
+    }
+
+    void run(std::vector<std::unique_ptr<runner>> & phone) {
+        io.start([this] { receive(); }, [this] { send(); });
+        std::vector<int> progress(regions);
+        for (int left = transactions; left; --left) {
+            std::unique_lock<std::mutex> lock(io.mutex);
+            io.changed.wait(lock, [&] { return io.stop || !inputs.empty(); });
+            io.check();
+            packet job = std::move(inputs.front());
+            inputs.pop_front();
+            lock.unlock();
+
+            require(job.pos == uint32_t(progress[job.region_id]), "out-of-order phone compute");
+            const auto begin = ggml_time_us();
+            float * out = phone[job.region_id]->run(job.pos, job.n, nullptr, job.hidden.data(), true);
+            const auto end = ggml_time_us();
+            std::copy_n(out, job.hidden.size(), job.hidden.data());
+            job.queued_us = ggml_time_us();
+            fprintf(stderr, "CYCLE_PHONE p=%u pos=%u n=%u compute_ms=%.3f begin_us=%lld end_us=%lld "
+                    "queue_ms=%.3f copy_ms=%.3f\n", job.region_id, job.pos, job.n, (end - begin) / 1e3,
+                    (long long) begin, (long long) end, (begin - job.received_us) / 1e3,
+                    (job.queued_us - end) / 1e3);
+            progress[job.region_id] += job.n;
+
+            lock.lock();
+            io.check();
+            outputs.push_back(std::move(job));
+            io.changed.notify_all();
+        }
+        io.finish();
+        require(free.size() == slots && inputs.empty() && outputs.empty(), "phone buffers not drained");
+        fprintf(stderr, "CYCLE_PIPELINE role=phone slots=%zu peak_slots=%zu transactions=%d\n",
+                slots, peak_slots, transactions);
     }
 };
 
@@ -131,6 +342,8 @@ static int cycle_run(int argc, char ** argv) {
     require(pc ? (argc == 10 || check) : argc == 8,
             "cycle-phone MODEL LAYOUT IP PORT THREADS SESSIONS | cycle-pc MODEL LAYOUT IP PORT THREADS cpu|cuda BANKS "
             "PROMPT [--check]");
+    const char * window_env = std::getenv("LLAMA_DUAL_WINDOW");
+    const int window = window_env ? number(window_env, 1, 16) : 4;
     const auto regions  = parse_layout(argv[3]);
     const int  port     = number(argv[5], 1, 65535);
     const int  threads  = number(argv[6], 1, 256);
@@ -180,8 +393,8 @@ static int cycle_run(int argc, char ** argv) {
         }
     }
     const auto preload_us = ggml_time_us() - cold_start;
-    fprintf(stderr, "CYCLE_PLAN role=%s layout=%s banks=%d sessions=%d preload_ms=%.3f\n", argv[1], argv[3], count,
-            sessions, preload_us / 1e3);
+    fprintf(stderr, "CYCLE_PLAN role=%s layout=%s banks=%d sessions=%d preload_ms=%.3f window=%d\n", argv[1], argv[3], count,
+            sessions, preload_us / 1e3, window);
     runner &                 first = pc ? *slots[0].active : *phone[0];
     const int                dim = first.dim, vocab = first.vocab;
     const uint64_t           size = llama_model_size(first.model.get());
@@ -201,13 +414,13 @@ static int cycle_run(int argc, char ** argv) {
     int one = 1;
     require(setsockopt(link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
             "cannot set TCP_NODELAY");
-    std::vector<uint32_t> hello = { 0x43594331,           uint32_t(dim), uint32_t(vocab), uint32_t(size),
+    std::vector<uint32_t> hello = { 0x43594332,           uint32_t(dim), uint32_t(vocab), uint32_t(size),
                                     uint32_t(size >> 32), chunk,         capacity,        uint32_t(regions.size()),
-                                    uint32_t(total) };
+                                    uint32_t(window), uint32_t(total) };
     auto                  peer  = hello;
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
-    require(std::equal(hello.begin(), hello.end() - 1, peer.begin()), "cycle model/protocol mismatch");
+    require(std::equal(hello.begin(), hello.end() - 1, peer.begin()), "cycle model/protocol/window mismatch");
     if (!pc) {
         require(peer.back() && peer.back() <= capacity, "invalid prompt size");
         total = int(peer.back());
@@ -220,30 +433,21 @@ static int cycle_run(int argc, char ** argv) {
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
     require(peer == hello, "cycle layout mismatch");
-    const auto       start = ggml_time_us();
-    std::vector<int> progress(stages);
+    const int chunks = (total + chunk - 1) / chunk;
+    const int transactions = (stages - 1) * chunks;
     if (!pc) {
-        std::vector<float> buf(size_t(chunk) * dim);
-        for (int left = (stages - 1) * ((total + chunk - 1) / chunk); left; --left) {
-            uint32_t hdr[3];
-            link.transfer(hdr, sizeof(hdr), false);
-            require(hdr[0] < phone.size(), "bad phone region");
-            const int i = int(hdr[0]), pos = progress[i];
-            const int n = std::min(chunk, total - pos);
-            require(n && hdr[1] == uint32_t(pos) && hdr[2] == uint32_t(n), "bad phone position");
-            link.transfer(buf.data(), size_t(n) * dim * 4, false);
-            const auto begin = ggml_time_us();
-            float *    out   = phone[i]->run(pos, n, nullptr, buf.data(), true);
-            fprintf(stderr, "CYCLE_PHONE p=%d pos=%d n=%d compute_ms=%.3f\n", i, pos, n,
-                    (ggml_time_us() - begin) / 1e3);
-            link.transfer(hdr, sizeof(hdr), true);
-            link.transfer(out, size_t(n) * dim * 4, true);
-            progress[i] += n;
-        }
+        cycle_phone_link transport(link, dim, total, stages - 1, window, transactions);
+        transport.run(phone);
         fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         return 0;
     }
-    cycle_link  io(link, stages);
+    const auto start = ggml_time_us();
+    std::vector<int> progress(stages);
+    // One buffer per logical chunk, independent of the number of regions.
+    // A full region may drain even with a single weight bank.
+    std::vector<packet> free;
+    reserve_packets(free, chunks, size_t(chunk) * dim);
+    cycle_link io(link, stages, window, transactions);
     llama_token next         = -1;
     int64_t     bank_wait_us = 0;
     int         owner[]      = { 0, 1 };
@@ -251,11 +455,9 @@ static int cycle_run(int argc, char ** argv) {
         int    g = -1;
         packet job{};
         {
-            std::unique_lock<std::mutex> lock(io.mutex);
+            std::unique_lock<std::mutex> lock(io.io.mutex);
             for (;;) {
-                if (io.error) {
-                    std::rethrow_exception(io.error);
-                }
+                io.io.check();
                 int waiting = -1;
                 for (int i = 0; i < stages; ++i) {
                     if (progress[i] == total || owner[i % count] != i || (i && io.ready[i].empty())) {
@@ -282,7 +484,7 @@ static int cycle_run(int argc, char ** argv) {
                     bank_wait_us += ggml_time_us() - before;
                     lock.lock();
                 } else {
-                    io.changed.wait(lock);
+                    io.io.changed.wait(lock);
                 }
             }
             if (g) {
@@ -314,14 +516,23 @@ static int cycle_run(int argc, char ** argv) {
                 require(std::isfinite(out[k]), "nonfinite logit");
             }
             next = llama_token(std::max_element(out, out + vocab) - out);
+            free.push_back(std::move(job));
         } else {
+            if (!g) {
+                require(!free.empty(), "missing PC chunk buffer");
+                job = std::move(free.back());
+                free.pop_back();
+            }
             job.region_id = g;
             job.pos       = pos;
             job.n         = n;
-            job.hidden.assign(out, out + size_t(n) * dim);
-            std::lock_guard<std::mutex> lock(io.mutex);
+            job.hidden.resize(size_t(n) * dim);
+            std::copy_n(out, job.hidden.size(), job.hidden.data());
+            job.queued_us = ggml_time_us();
+            std::lock_guard<std::mutex> lock(io.io.mutex);
+            io.io.check();
             io.pending.push_back(std::move(job));
-            io.changed.notify_all();
+            io.io.changed.notify_all();
         }
         progress[g] += n;
         if (progress[g] == total) {
@@ -341,7 +552,12 @@ static int cycle_run(int argc, char ** argv) {
             }
         }
     }
+    io.io.finish();
+    require(free.size() == size_t(chunks) && io.inflight == 0 && io.pending.empty() && io.awaiting.empty(),
+            "PC buffers not drained");
     const auto elapsed = ggml_time_us() - start;
+    fprintf(stderr, "CYCLE_PIPELINE role=pc window=%d peak_inflight=%d buffers=%d transactions=%d\n",
+            window, io.peak_inflight, chunks, transactions);
     fprintf(stderr,
             "CYCLE_DONE pc tokens=%d first_id=%d banks=%d prefill_ms=%.3f tps=%.3f "
             "preload_plus_prefill_ms=%.3f pc_cold_ms=%.3f load_sum_ms=%.3f bank_wait_ms=%.3f\n",

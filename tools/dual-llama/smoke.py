@@ -1,6 +1,8 @@
 """Local CPU regression. Run with python3 tools/dual-llama/smoke.py PATH_TO_LLAMA_DUAL."""
 from pathlib import Path
 import os
+import re
+import struct
 import socket
 import subprocess
 import sys
@@ -8,8 +10,9 @@ import tempfile
 import time
 
 
-def exercise(exe, model, k, other, mode="0", banks=0):
-    env = dict(os.environ, LLAMA_DUAL_TIMING=mode)
+def exercise(exe, model, k, other, mode="0", banks=0, window=4, other_window=None, prompt_len=383):
+    env = dict(os.environ, LLAMA_DUAL_TIMING=mode, LLAMA_DUAL_WINDOW=str(window))
+    pc_env = dict(env, LLAMA_DUAL_WINDOW=str(window if other_window is None else other_window))
     ip = "127.0.0.1"
     with socket.socket() as sock:
         sock.bind((ip, 0))
@@ -30,24 +33,45 @@ def exercise(exe, model, k, other, mode="0", banks=0):
                     raise RuntimeError(data[-1500:])
                 time.sleep(0.05)
             cmd = [exe, "cycle-pc" if banks else "pc", model, str(other), ip, port, "2"]
-            cmd += ["cpu", str(banks), "0"*383] if banks else ["0", "4", "0"*150]
+            cmd += ["cpu", str(banks), "0"*prompt_len] if banks else ["0", "4", "0"*150]
             pc = subprocess.run(cmd + ["--check"],
-                capture_output=True, timeout=60, env=env)
+                capture_output=True, timeout=120, env=pc_env)
             status = phone.wait(timeout=10)
-            if k != other:
-                reason = b"layout mismatch" if banks else b"incompatible model"
+            if k != other or (other_window is not None and window != other_window):
+                reason = (b"window mismatch" if other_window is not None and window != other_window else
+                          b"layout mismatch" if banks else b"incompatible model")
                 if not (pc.returncode and status and reason in pc.stderr):
                     raise RuntimeError("split mismatch was not rejected")
-                print("PASS mismatched split rejected")
+                print("PASS mismatched handshake rejected")
                 return
             if banks:
                 data = log_path.read_bytes()
                 checks = [line for line in pc.stderr.splitlines() if b"CYCLE_CHECK" in line]
-                if (status or pc.returncode or len(checks) != 4 or b"pos=384 n=1" not in checks[-1]
-                        or data.count(b"CYCLE_PHONE ") != 20 or pc.stderr.count(b"CYCLE_LOAD ") != 6
-                        or pc.stderr.count(b"CYCLE_PC ") != 24 or b"CYCLE_DONE phone" not in data):
+                chunks = (prompt_len + 2 + 127) // 128
+                pos, tail = (chunks - 1) * 128, prompt_len + 2 - (chunks - 1) * 128
+                if (status or pc.returncode or len(checks) != chunks or f"pos={pos} n={tail}".encode() not in checks[-1]
+                        or data.count(b"CYCLE_PHONE ") != chunks * 5 or pc.stderr.count(b"CYCLE_LOAD ") != 6
+                        or pc.stderr.count(b"CYCLE_PC ") != chunks * 6 or b"CYCLE_DONE phone" not in data
+                        or any(data.count(marker) != chunks * 5 for marker in (b"CYCLE_PHONE_RX ", b"CYCLE_PHONE_TX "))
+                        or any(pc.stderr.count(marker) != chunks * 5 for marker in
+                               (b"CYCLE_PC_SEND ", b"CYCLE_PC_RECV ", b"CYCLE_RPC "))):
                     raise RuntimeError((pc.stderr[-2000:], data[-1500:]))
-                print(f"PASS 64-layer cycle banks={banks}", *[line.decode() for line in checks], sep="\n")
+                pipe = re.search(rb"CYCLE_PIPELINE role=pc window=(\d+) peak_inflight=(\d+) buffers=(\d+) transactions=(\d+)", pc.stderr)
+                phone_pipe = re.search(rb"CYCLE_PIPELINE role=phone slots=(\d+) peak_slots=(\d+) transactions=(\d+)", data)
+                if not pipe or not phone_pipe:
+                    raise RuntimeError("missing pipeline accounting")
+                w, peak, buffers, requests = map(int, pipe.groups())
+                slots, phone_peak, phone_requests = map(int, phone_pipe.groups())
+                if not (w == window and 1 <= peak <= window and buffers == chunks and
+                        requests == phone_requests == chunks * 5 and slots == min(window, requests) and
+                        1 <= phone_peak <= slots):
+                    raise RuntimeError("incorrect pipeline accounting")
+                pc_log = Path(model).with_suffix(".pc.log")
+                pc_log.write_bytes(pc.stderr)
+                subprocess.run([sys.executable, str(Path(__file__).with_name("cycle_timing.py")),
+                                pc_log, log_path, "-o", Path(model).with_suffix(".cycle.csv")], check=True)
+                print(f"PASS 64-layer cycle banks={banks} window={window} peak={peak} phone_peak={phone_peak}",
+                      *[line.decode() for line in checks], sep="\n")
                 return
             checks = [line for line in pc.stderr.splitlines() if b"DUAL_CHECK" in line]
             if status or pc.returncode or len(checks) != 5 or b"generated=4" not in pc.stderr:
@@ -66,6 +90,48 @@ def exercise(exe, model, k, other, mode="0", banks=0):
                 subprocess.run([sys.executable, str(Path(__file__).with_name("timing.py")),
                                 pc_log, log_path, "-o", Path(model).with_suffix(".csv")], check=True)
             print(f"PASS k={k} mode={mode}", *[line.decode() for line in checks], sep="\n")
+        finally:
+            if phone.poll() is None:
+                phone.kill()
+                phone.wait()
+
+
+def disconnect_phone(exe, model, layout):
+    """A partial payload must wake both phone workers rather than hang."""
+    ip = "127.0.0.1"
+    with socket.socket() as sock:
+        sock.bind((ip, 0))
+        port = sock.getsockname()[1]
+    path = Path(model).with_suffix(".disconnect.log")
+
+    def read_exact(sock, n):
+        data = bytearray()
+        while len(data) < n:
+            piece = sock.recv(n - len(data))
+            if not piece:
+                raise RuntimeError("unexpected EOF during test handshake")
+            data.extend(piece)
+        return bytes(data)
+
+    with path.open("wb") as log:
+        phone = subprocess.Popen([exe, "cycle-phone", model, layout, ip, str(port), "2", "0"],
+                                 stderr=log, env=dict(os.environ, LLAMA_DUAL_WINDOW="4"))
+        try:
+            deadline = time.monotonic() + 30
+            while b"DUAL_READY" not in path.read_bytes():
+                if phone.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(path.read_bytes()[-1500:])
+                time.sleep(0.05)
+            with socket.create_connection((ip, port), timeout=5) as sock:
+                hello = read_exact(sock, 40)
+                sock.sendall(hello[:-4] + struct.pack("<I", 128))
+                regions = struct.unpack("<10I", hello)[7]
+                sock.sendall(read_exact(sock, regions * 4))
+                sock.sendall(struct.pack("<3I", 0, 0, 128) + b"\0" * 4)
+            status = phone.wait(timeout=10)
+            if not status or b"peer disconnected or timed out" not in path.read_bytes():
+                raise RuntimeError("disconnect was not handled")
+            print("PASS phone partial-payload disconnect")
         finally:
             if phone.poll() is None:
                 phone.kill()
@@ -92,5 +158,9 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), cycle, "64"], check=True)
     layout = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
     for banks in (1, 2):
-        exercise(sys.argv[1], cycle, layout, layout, banks=banks)
+        for window in (1, 4):
+            exercise(sys.argv[1], cycle, layout, layout, banks=banks, window=window)
+    exercise(sys.argv[1], cycle, layout, layout, banks=2, window=16, prompt_len=1853)
     exercise(sys.argv[1], cycle, layout, layout.replace("G7,P4", "G6,P5", 1), banks=2)
+    exercise(sys.argv[1], cycle, layout, layout, banks=2, window=4, other_window=1)
+    disconnect_phone(sys.argv[1], cycle, layout)
