@@ -509,6 +509,12 @@ extern "C" {
                              const char * path_model,
               struct llama_model_params   params);
 
+    // Experimental: load a Bank from immutable CPU weights of the same GGUF and region.
+    LLAMA_API struct llama_model * llama_dual_model_load_from_resident(
+                             const char * path_model,
+              struct llama_model_params   params,
+                const struct llama_model * source);
+
     // Load a model from an open FILE pointer
     LLAMA_API struct llama_model * llama_model_load_from_file_ptr(
                                    FILE * file,

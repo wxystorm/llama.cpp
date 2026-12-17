@@ -242,4 +242,6 @@ struct LLAMA_API llama_model_loader {
     
     //根据tensor名字，从本地读取GGUF里面的tensor
     bool read_local_tensor(const std::string & name, void * dest, size_t tensor_offset, size_t dest_size);
+
+    const llama_model * dual_weight_source = nullptr;
 };

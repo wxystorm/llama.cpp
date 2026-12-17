@@ -228,3 +228,40 @@ position and calculates same-host compute/IO overlap using interval
 unions. It rejects missing or duplicate chunks. For an A/B experiment,
 restart both peers with LLAMA_DUAL_WINDOW=1 and then 4 (or 2, 8, 16);
 keep layout, banks, prompt and model fixed.
+
+### CPU-resident GPU weights (opt-in A/B)
+
+On the PC only set `LLAMA_DUAL_RESIDENT_WEIGHTS=1` before running `cycle-pc`.
+The original disk-loading path remains the default (`0` or unset). The phone
+command and CYC2 wire format are unchanged. Build PC `llama-dual` and its
+matching llama library together.
+
+```powershell
+$env:LLAMA_DUAL_RESIDENT_WEIGHTS = '1'
+$env:LLAMA_DUAL_WINDOW = '16'
+```
+
+The PC loads only its G regions into immutable CPU memory before connecting;
+no Phone-region weights are added to the cache. Each Bank refill binds the
+next Region model and uploads from CPU-resident tensors rather than reading
+GGUF tensor data again. CUDA uses a dedicated transfer backend with two 32 MiB
+pinned staging slots and events, falling back to synchronous copies when
+unsupported. The existing Region model metadata and Context creation remain.
+Host RAM must accommodate all G-region weights plus the ordinary compute and
+OS allocations; do not enable on a memory-constrained PC.
+
+- `CYCLE_HOST_CACHE`: one-time CPU preload duration.
+- `DUAL_WEIGHT_COPY`: host/device bytes, staged bytes, staging copy and total
+  transfer wall time for each G region. `staged_bytes=0` with nonzero GPU bytes
+  indicates synchronous fallback.
+- `CYCLE_LOAD`: entire Region load/rebind (metadata plus copies). Compare
+  G2 onward separately from initial Bank preload.
+- `CYCLE_DONE`: compare `prefill_ms`, `bank_wait_ms`, and
+  `preload_plus_prefill_ms` separately; CPU preload is included in the last
+  metric, not the timed prefill. The experiment does not assert a speedup
+  until verified on physical CUDA hardware.
+
+Run the same Prompt, layouts, Bank count and WINDOW with resident mode off
+and on, restarting both peers each time. `smoke.py` covers the CPU copy path
+with both Bank counts, checks numerical results against the unsplit model,
+and verifies the new cache log markers.

@@ -120,7 +120,8 @@ struct runner {
     int dim, vocab;
     bool cycle_pc = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
-           int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false) {
+           int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
+           const llama_model * weight_source = nullptr) {
         const int count = sessions ? sessions : int(ngl > 0);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % sessions) : "CUDA0";
@@ -146,7 +147,8 @@ struct runner {
         // The non-mmap loader streams GGUF ranges through pinned upload buffers on CUDA.
         mp.use_mmap = !pc_region;
         if (pc_region && !ngl) { mp.use_extra_bufts = false; }
-        model.reset(llama_model_load_from_file(path, mp));
+        model.reset(weight_source ? llama_dual_model_load_from_resident(path, mp, weight_source) :
+                     llama_model_load_from_file(path, mp));
         require(model != nullptr, "cannot load dense Qwen3");
         dim = llama_model_n_embd(model.get());
         vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));

@@ -2859,10 +2859,108 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
-    // load tensor data
-    for (auto & [ctx, buf_map] : ctx_buf_maps) {
-        if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+    // Load from immutable CPU weights instead of re-reading the GGUF on a Bank refill.
+    if (const auto * source = ml.dual_weight_source) {
+        if (!params.dual_pc_region || !dual_split() || !params.dual_weight_bank || ml.use_mmap ||
+                source->arch != arch || source->dual_split() != dual_split() || source->dual_begin() != dual_begin) {
+            throw std::runtime_error("invalid dual resident weight source");
+        }
+        size_t total = 0;
+        size_t cpu_bytes = 0;
+        size_t gpu_bytes = 0;
+        size_t staged_bytes = 0;
+        struct copy_pair { const ggml_tensor * src; ggml_tensor * dst; };
+        std::vector<std::vector<copy_pair>> copies;
+        copies.reserve(ctx_buf_maps.size());
+        for (const auto & entry : ctx_buf_maps) {
+            auto & group = copies.emplace_back();
+            for (auto * dst = ggml_get_first_tensor(entry.first); dst; dst = ggml_get_next_tensor(entry.first, dst)) {
+                const auto * src = source->get_tensor(dst->name);
+                if (!src || !src->buffer || !ggml_backend_buffer_is_host(src->buffer) || !src->data ||
+                        !dst->buffer || !dst->data || src->type != dst->type ||
+                        !ggml_are_same_shape(src, dst) || !ggml_are_same_stride(src, dst) ||
+                        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+                    throw std::runtime_error(format("incompatible resident tensor '%s'", dst->name));
+                }
+                group.push_back({src, dst});
+                total += ggml_nbytes(dst);
+            }
+        }
+        const int64_t begin_us = ggml_time_us();
+        size_t done = 0;
+        int64_t stage_us = 0;
+        for (const auto & group : copies) {
+            if (group.empty()) { continue; }
+            auto * buf = group.front().dst->buffer;
+            auto * buft = ggml_backend_buffer_get_type(buf);
+            auto * dev = ggml_backend_buft_get_device(buft);
+            const bool host = ggml_backend_buffer_is_host(buf);
+            // Bound pinned staging memory rather than pinning all canonical CPU weights.
+            constexpr size_t staging_size = 32 * 1024 * 1024;
+            struct upload_staging {
+                ggml_backend_ptr backend;
+                ggml_backend_buffer_ptr buffers[2];
+                ggml_backend_event_ptr events[2];
+                ~upload_staging() { if (backend) { ggml_backend_synchronize(backend.get()); } }
+            } staging;
+            bool async = false;
+            if (!host && dev && buft == ggml_backend_dev_buffer_type(dev)) {
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(dev, &props);
+                if (props.caps.async && props.caps.events && props.caps.host_buffer) {
+                    auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+                    if (host_buft) {
+                        staging.backend.reset(ggml_backend_dev_init(dev, nullptr));
+                        for (int i = 0; i < 2 && staging.backend; ++i) {
+                            staging.buffers[i].reset(ggml_backend_buft_alloc_buffer(host_buft, staging_size));
+                            staging.events[i].reset(ggml_backend_event_new(dev));
+                        }
+                        async = staging.backend && staging.buffers[0] && staging.buffers[1] && staging.events[0] && staging.events[1] &&
+                                ggml_backend_buffer_get_type(staging.buffers[0].get()) == host_buft &&
+                                ggml_backend_buffer_get_type(staging.buffers[1].get()) == host_buft;
+                    }
+                }
+            }
+            bool used[2] = {false, false};
+            int slot = 0;
+            for (const auto & pair : group) {
+                if (params.progress_callback && !params.progress_callback(float(done) / float(total), params.progress_callback_user_data)) {
+                    return false;
+                }
+                const size_t bytes = ggml_nbytes(pair.dst);
+                if (async) {
+                    for (size_t off = 0; off < bytes; ) {
+                        const size_t n = std::min(staging_size, bytes - off);
+                        if (used[slot]) { ggml_backend_event_synchronize(staging.events[slot].get()); }
+                        void * data = ggml_backend_buffer_get_base(staging.buffers[slot].get());
+                        const auto stage_begin = ggml_time_us();
+                        ggml_backend_tensor_get(pair.src, data, off, n);
+                        stage_us += ggml_time_us() - stage_begin;
+                        ggml_backend_tensor_set_async(staging.backend.get(), pair.dst, data, off, n);
+                        ggml_backend_event_record(staging.events[slot].get(), staging.backend.get());
+                        used[slot] = true;
+                        slot = 1 - slot;
+                        off += n;
+                    }
+                    staged_bytes += bytes;
+                } else {
+                    ggml_backend_tensor_copy(pair.src, pair.dst);
+                }
+                (host ? cpu_bytes : gpu_bytes) += bytes;
+                done += bytes;
+            }
+            if (async) { ggml_backend_synchronize(staging.backend.get()); }
+        }
+        LLAMA_LOG_INFO("DUAL_WEIGHT_COPY begin=%d split=%d cpu_bytes=%zu gpu_bytes=%zu staged_bytes=%zu stage_ms=%.3f wall_ms=%.3f source=CPU_RESIDENT\n",
+                dual_begin, dual_split(), cpu_bytes, gpu_bytes, staged_bytes, stage_us / 1e3, (ggml_time_us() - begin_us) / 1e3);
+        if (params.progress_callback && !params.progress_callback(1.0f, params.progress_callback_user_data)) {
             return false;
+        }
+    } else {
+        for (auto & [ctx, buf_map] : ctx_buf_maps) {
+            if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+                return false;
+            }
         }
     }
 

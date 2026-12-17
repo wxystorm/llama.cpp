@@ -10,9 +10,10 @@ import tempfile
 import time
 
 
-def exercise(exe, model, k, other, mode="0", banks=0, window=4, other_window=None, prompt_len=383):
-    env = dict(os.environ, LLAMA_DUAL_TIMING=mode, LLAMA_DUAL_WINDOW=str(window))
-    pc_env = dict(env, LLAMA_DUAL_WINDOW=str(window if other_window is None else other_window))
+def exercise(exe, model, k, other, mode="0", banks=0, window=4, other_window=None, prompt_len=383, resident=False):
+    env = dict(os.environ, LLAMA_DUAL_TIMING=mode, LLAMA_DUAL_WINDOW=str(window), LLAMA_DUAL_RESIDENT_WEIGHTS="0")
+    pc_env = dict(env, LLAMA_DUAL_WINDOW=str(window if other_window is None else other_window),
+                  LLAMA_DUAL_RESIDENT_WEIGHTS="1" if resident else "0")
     ip = "127.0.0.1"
     with socket.socket() as sock:
         sock.bind((ip, 0))
@@ -56,6 +57,10 @@ def exercise(exe, model, k, other, mode="0", banks=0, window=4, other_window=Non
                         or any(pc.stderr.count(marker) != chunks * 5 for marker in
                                (b"CYCLE_PC_SEND ", b"CYCLE_PC_RECV ", b"CYCLE_RPC "))):
                     raise RuntimeError((pc.stderr[-2000:], data[-1500:]))
+                if (pc.stderr.count(b"DUAL_WEIGHT_COPY ") != (6 if resident else 0) or
+                        pc.stderr.count(b"CYCLE_HOST_CACHE ") != (1 if resident else 0) or
+                        b"DUAL_WEIGHT_COPY " in data):
+                    raise RuntimeError("incorrect resident weight accounting")
                 pipe = re.search(rb"CYCLE_PIPELINE role=pc window=(\d+) peak_inflight=(\d+) buffers=(\d+) transactions=(\d+)", pc.stderr)
                 phone_pipe = re.search(rb"CYCLE_PIPELINE role=phone slots=(\d+) peak_slots=(\d+) transactions=(\d+)", data)
                 if not pipe or not phone_pipe:
@@ -161,6 +166,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for window in (1, 4):
             exercise(sys.argv[1], cycle, layout, layout, banks=banks, window=window)
     exercise(sys.argv[1], cycle, layout, layout, banks=2, window=16, prompt_len=1853)
+    exercise(sys.argv[1], cycle, layout, layout, banks=1, window=1, resident=True)
+    exercise(sys.argv[1], cycle, layout, layout, banks=2, window=16, prompt_len=1853, resident=True)
     exercise(sys.argv[1], cycle, layout, layout.replace("G7,P4", "G6,P5", 1), banks=2)
     exercise(sys.argv[1], cycle, layout, layout, banks=2, window=4, other_window=1)
     disconnect_phone(sys.argv[1], cycle, layout)

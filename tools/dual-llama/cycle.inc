@@ -357,7 +357,21 @@ static int cycle_run(int argc, char ** argv) {
     const int                            layers     = regions.back().hi;
     std::vector<std::unique_ptr<runner>> phone(stages - 1);
     std::mutex                           loader;
+    // Sources outlive the leased GPU Banks and their asynchronous uploads.
+    std::vector<std::unique_ptr<runner>> canonical(stages);
+    const char * resident_env = std::getenv("LLAMA_DUAL_RESIDENT_WEIGHTS");
+    const bool resident = pc && resident_env && !strcmp(resident_env, "1");
     cycle_bank                           slots[2];
+    if (resident) {
+        const auto start = ggml_time_us();
+        for (int g = 0; g < stages; ++g) {
+            const auto r = regions[2 * g];
+            const int split = g + 1 == stages ? -r.lo : r.hi;
+            canonical[g] = std::make_unique<runner>(argv[2], split, threads, 0, 0, split > 0 ? r.lo : 0, 0, nullptr, true);
+            require(llama_model_n_layer(canonical[g]->model.get()) == layers, "layout must cover all layers");
+        }
+        fprintf(stderr, "CYCLE_HOST_CACHE regions=%d preload_ms=%.3f source=CPU_RESIDENT\n", stages, (ggml_time_us() - start) / 1e3);
+    }
     auto                                 load = [&](int g) {
         auto &                      slot  = slots[g % count];
         const auto                  r     = regions[2 * g];
@@ -365,7 +379,7 @@ static int cycle_run(int argc, char ** argv) {
         std::lock_guard<std::mutex> lock(loader);
         const auto                  start = ggml_time_us();
         auto m = std::make_unique<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
-                                          &slot.weights, true);
+                                          &slot.weights, true, canonical[g] ? canonical[g]->model.get() : nullptr);
         require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
         require(slot.weights, "missing weight bank");
         const auto end = ggml_time_us();
