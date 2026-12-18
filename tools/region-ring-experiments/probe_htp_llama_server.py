@@ -96,6 +96,12 @@ def parse_args(argv=None):
     p.add_argument("--startup-timeout", type=int, default=300)
     p.add_argument("--all50", action="store_true",
                    help="run all 50 unique prompts, starting with prompt_1024_10.txt")
+    p.add_argument("--dual-aligned-timing", action="store_true",
+                   help="measure from initial GPU Banks ready to first sampled token; retain original HTTP prompt_ms separately")
+    p.add_argument("--replay-historical-csv", type=Path, default=None,
+                   help="exact selected and actual Chunk widths from the dual-llama historical CSV; aligned timing only")
+    p.add_argument("--only-1024", action="store_true",
+                   help="run only the ten 1024-group prompts, 01..10, with --all50")
     p.add_argument("--per-request-chunks", action="store_true",
                    help="call native locked XC/XG/XP Planner on each real HTTP prefill")
     p.add_argument("--replay-chunks-from", type=Path, default=None,
@@ -160,6 +166,12 @@ def parse_args(argv=None):
             p.error("--replay-chunks-from requires --all50 --per-request-chunks")
         if args.replay_chunks_from.resolve() == (args.out / "requests.jsonl").resolve():
             p.error("Baseline requests.jsonl must not be the ablation output")
+    if args.replay_historical_csv is not None:
+        if (not args.replay_historical_csv.is_file() or not args.all50 or
+                not args.dual_aligned_timing or args.replay_chunks_from is not None or
+                args.fixed_chunk is not None):
+            p.error("--replay-historical-csv requires an existing CSV, --all50, "
+                    "--dual-aligned-timing, and no other replay or fixed Chunk")
     if args.no_drain_first and args.replay_chunks_from is None:
         p.error("--no-drain-first requires recorded per-Prompt Chunk replay")
     if args.no_async_prefetch and args.replay_chunks_from is None:
@@ -230,6 +242,13 @@ def parse_args(argv=None):
         p.error("--resume requires --all50 (the smoke test repeats the same prompt)")
     if args.limit < 0 or args.limit > 50 or (args.limit and not args.all50):
         p.error("--limit requires --all50 and must be between 1 and 50")
+    if args.only_1024 and (not args.all50 or args.fig4b_prompts is not None or args.limit > 10):
+        p.error("--only-1024 requires --all50, no --fig4b-prompts, and --limit <= 10")
+    if args.dual_aligned_timing and (not args.per_request_chunks or
+            args.locked_layout != DEFAULT_CANONICAL_LAYOUT or args.model_layers != 64 or
+            args.no_drain_first or args.no_async_prefetch or args.no_multi_cycle or
+            args.no_dag_placement or args.memory_proportional_placement):
+        p.error("--dual-aligned-timing requires the 32B Full Cycle layout and --per-request-chunks")
     if args.inter_prompt_delay_seconds is None:
         args.inter_prompt_delay_seconds = 5.0 if args.all50 else 0.0
     if not 0 <= args.inter_prompt_delay_seconds <= 3600:
@@ -314,6 +333,58 @@ def post_completion(port, prompt):
                              (1000.0 * prompt_n / prompt_ms)),
         "predicted_n": int(t.get("predicted_n") or 0),
     }
+
+
+ALIGNED_BEGIN_RE = re.compile(
+    r"\[RPC_ALIGNED_PREFILL\] event=BEGIN tokens=(\d+) start_us=(\d+)")
+ALIGNED_END_RE = re.compile(
+    r"\[RPC_ALIGNED_PREFILL\] event=END tokens=(\d+) end_us=(\d+) "
+    r"prompt_start_us=(\d+) status=PASS")
+
+
+def parse_dual_aligned_timing(log_text, record):
+    """Use one host's monotonic-clock markers, not sums of overlapping work."""
+    begins = list(ALIGNED_BEGIN_RE.finditer(log_text))
+    ends = list(ALIGNED_END_RE.finditer(log_text))
+    if len(begins) != 1 or len(ends) != 1:
+        raise ValueError("Expected one aligned BEGIN and END for a whole Prompt")
+    n_begin, start_us = map(int, begins[0].groups())
+    n_end, end_us, prompt_start_us = map(int, ends[0].groups())
+    tokens = record["prompt_n"]
+    if (n_begin != tokens or n_end != tokens or
+            begins[0].start() >= ends[0].start() or
+            not prompt_start_us <= start_us < end_us):
+        raise ValueError("Aligned Prefill markers have inconsistent tokens/order/clocks")
+    if record.get("cache_n") != 0 or record.get("predicted_n") != 1:
+        raise ValueError("Aligned Prefill requires a fresh Prompt and one sampled token")
+    server_ms = record["prompt_ms"]
+    if abs((end_us - prompt_start_us) / 1000 - server_ms) > 1:
+        raise ValueError("Aligned END disagrees with original server prompt_ms")
+    aligned_ms = (end_us - start_us) / 1000
+    return {
+        "timing_scope": "DUAL_ALIGNED_BANKS_READY_TO_SAMPLE",
+        "server_prompt_ms": server_ms,
+        "server_prefill_tps": record["prefill_tps"],
+        "pre_pipeline_ms": (start_us - prompt_start_us) / 1000,
+        "prompt_ms": aligned_ms,
+        "prefill_tps": 1000 * tokens / aligned_ms,
+        "aligned_start_us": start_us,
+        "aligned_end_us": end_us,
+    }
+
+
+def read_dual_aligned_timing(log_path, offset, record, timeout=3.0):
+    # The logger may flush the END marker just after the HTTP response.
+    deadline = time.monotonic() + timeout
+    while True:
+        with Path(log_path).open("rb") as stream:
+            stream.seek(offset)
+            data = stream.read().decode("utf-8", errors="replace")
+        if "[RPC_ALIGNED_PREFILL] event=END" in data:
+            return parse_dual_aligned_timing(data, record)
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Missing aligned Prefill markers; rebuild llama-server from this branch")
+        time.sleep(0.05)
 
 
 def log_tail(path, max_lines=45):
@@ -610,6 +681,11 @@ def sweep_config(args, command, env, all_prompts, anchor_tokens):
             "path": str(args.replay_chunks_from.resolve()),
             "sha256": sha256_file(args.replay_chunks_from),
         }
+    if getattr(args, "replay_historical_csv", None) is not None:
+        base["recorded_chunk_reference"] = {
+            "path": str(args.replay_historical_csv.resolve()),
+            "sha256": sha256_file(args.replay_historical_csv),
+        }
     if getattr(args, "no_drain_first", False):
         base["runtime_ablation"] = "WO_DRAIN_FIRST"
     if getattr(args, "no_async_prefetch", False):
@@ -717,7 +793,37 @@ def load_reference_chunks(path, prompts, layout, model, profile_source):
             "plan_xc": chunks[0],
             "plan_xg": chunks[1],
             "plan_xp": chunks[2],
+            **{key: row[key] for key in ("runtime_xg", "runtime_xp")
+               if type(row.get(key)) is int and row[key] > 0},
         }
+    return decisions
+
+
+def load_historical_csv(path, prompts, layout):
+    """Use the same Chunk table as dual llama, including coalesced tail widths."""
+    names = {p.name for p in prompts}
+    decisions = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            name = Path((row.get("prompt_file") or row.get("prompt") or "").replace(chr(92), "/")).name
+            if (name not in names or name in decisions or row.get("status") != "PASS" or
+                    (row.get("runtime_layout") or row.get("layout")) != layout or
+                    int(row.get("cache_n", -1)) != 0):
+                raise ValueError("Invalid/duplicate historical row: " + name)
+            tokens = int(row["prompt_n"])
+            xc, xg, xp = (int(row.get("plan_" + key) or row[key])
+                          for key in ("xc", "xg", "xp"))
+            actual_xg, actual_xp = (int(row.get("runtime_" + key) or row["actual_" + key])
+                                    for key in ("xg", "xp"))
+            if (not 32 <= tokens <= 2048 or
+                    any(not 16 <= width <= 256 for width in (xc, xg, xp)) or
+                    xc > tokens or 2*xg > tokens or xp > tokens or
+                    not xg <= actual_xg <= tokens or not xp <= actual_xp <= tokens):
+                raise ValueError("Invalid historical Chunk widths: " + name)
+            decisions[name] = {"prompt_n": tokens, "plan_xc": xc, "plan_xg": xg, "plan_xp": xp,
+                               "runtime_xg": actual_xg, "runtime_xp": actual_xp}
+    if len(decisions) != 50 or decisions.keys() != names:
+        raise ValueError("Historical Chunk CSV must cover the 50 distinct PASS prompts")
     return decisions
 
 
@@ -773,6 +879,8 @@ def report_rows(records, group_order, expected_counts=None):
         tokens = sum(r["prompt_n"] for r in subset)
         prefill_ms = sum(r["prompt_ms"] for r in subset)
         rates = [r["prefill_tps"] for r in subset]
+        original_times = [r["server_prompt_ms"] for r in subset
+                          if "server_prompt_ms" in r]
         decisions = [
             (r["plan_xc"], r["plan_xg"], r["plan_xp"])
             for r in subset if all(
@@ -814,6 +922,10 @@ def report_rows(records, group_order, expected_counts=None):
                 if planner_times else "",
             "median_planner_ms": round(statistics.median(planner_times), 3)
                 if planner_times else "",
+            "total_server_prompt_ms": round(sum(original_times), 3)
+                if subset and len(original_times) == count else "",
+            "server_weighted_tps": round(1000 * tokens / sum(original_times), 3)
+                if subset and len(original_times) == count and sum(original_times) > 0 else "",
         }
         rows.append(row)
     return rows
@@ -825,6 +937,8 @@ def write_reports(out, records, expected_counts=None):
     detail_fields = [
         "index", "group", "prompt", "manifest_n", "prompt_n",
         "token_delta", "cache_n", "prompt_ms", "prefill_tps",
+        "timing_scope", "server_prompt_ms", "server_prefill_tps",
+        "pre_pipeline_ms", "aligned_start_us", "aligned_end_us",
         "request_wall_ms", "predicted_n", "planner_mode",
         "plan_xc", "plan_xg", "plan_xp", "planner_ms",
         "runtime_xc", "runtime_xg", "runtime_xp",
@@ -837,8 +951,9 @@ def write_reports(out, records, expected_counts=None):
             stream, fieldnames=detail_fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(records)
-    report_groups = ((128, 512, 1024) if expected_counts is not None
-                     else runner.MAIN50_SHORT_GROUPS)
+    report_groups = (tuple(group for group in runner.MAIN50_SHORT_GROUPS
+                           if expected_counts.get(group, 0))
+                     if expected_counts is not None else runner.MAIN50_SHORT_GROUPS)
     rows = report_rows(records, report_groups, expected_counts)
     with (out / "summary.csv").open(
             "w", encoding="utf-8-sig", newline="") as stream:
@@ -884,7 +999,8 @@ def prepare_sweep_output(args, config, prompts):
     write_reports(args.out, completed, (
         {group: sum(group_for_prompt(p.name) == group for p in prompts)
          for group in runner.MAIN50_SHORT_GROUPS}
-        if args.fig4b_prompts is not None else None))
+        if getattr(args, "fig4b_prompts", None) is not None or getattr(args, "only_1024", False)
+        else None))
     return completed
 
 
@@ -941,6 +1057,17 @@ def main(argv=None):
             else args.locked_layout,
             args.model, args.profile_source)
         if args.replay_chunks_from is not None else None)
+    if args.replay_historical_csv is not None:
+        reference_chunks = load_historical_csv(args.replay_historical_csv, prompts, args.locked_layout)
+    # Validate the full reference dataset before selecting the comparison subset.
+    if args.only_1024:
+        prompts = sorted(p for p in prompts if group_for_prompt(p.name) == 1024)
+        if len(prompts) != 10:
+            raise ValueError("Expected exactly 10 prompts in group 1024")
+    if args.dual_aligned_timing and reference_chunks is not None:
+        for path in prompts:
+            if not all(key in reference_chunks[path.name] for key in ("runtime_xg", "runtime_xp")):
+                raise ValueError("Reference lacks actual runtime XG/XP for " + path.name)
 
     # Reuse the tested runner's full Phone HTP / CUDA / RPC environment.
     # The independent Profile may contain historical X=8 entries;
@@ -1065,6 +1192,10 @@ def main(argv=None):
         # sidecar. Otherwise the C++ request hook scores but does NOT
         # execute its own dynamically selected Chunk Plan.
         env.pop("LLAMA_REGION_RING_REQUEST_CHUNK_REPLAY_FILE", None)
+    if args.dual_aligned_timing:
+        env["LLAMA_RPC_DUAL_ALIGNED_TIMING"] = "1"
+    else:
+        env.pop("LLAMA_RPC_DUAL_ALIGNED_TIMING", None)
     if args.per_request_chunks:
         env["LLAMA_REGION_RING_PER_REQUEST_CHUNKS"] = "1"
     else:
@@ -1108,7 +1239,7 @@ def main(argv=None):
               ("WO_DRAIN_FIRST" if args.no_drain_first else
                "WO_ASYNC_PREFETCH" if args.no_async_prefetch else
                "FULL_CYCLE_REPLAY") +
-              " source=" + str(args.replay_chunks_from) +
+              " source=" + str(args.replay_chunks_from or args.replay_historical_csv) +
               " prompts=50 replay=EXACT_RECORDED_XC_XG_XP"
               " native_chunk_search=SCORED_NOT_APPLIED"
               " bank_refill=" +
@@ -1142,9 +1273,10 @@ def main(argv=None):
         config = sweep_config(args, command, env, prompts, anchor_tokens)
         completed = prepare_sweep_output(args, config, prompts)
         selected_count = args.limit or len(prompts)
-        sweep_kind = "FIG4B_FIXED_CHUNK" if args.fig4b_prompts else "ALL50_UNIQUE"
+        sweep_kind = ("ONLY_1024" if args.only_1024 else
+                      "FIG4B_FIXED_CHUNK" if args.fig4b_prompts else "ALL50_UNIQUE")
         print(f"[SERVER_SWEEP] experiment={sweep_kind}"
-              f" long_anchor=FIRST selected={selected_count}/{len(prompts)}"
+              f" long_anchor={'LAST' if args.only_1024 else 'FIRST'} selected={selected_count}/{len(prompts)}"
               f" existing_pass={len(completed)}"
               f" resume={int(args.resume)}"
               f" delay_seconds={args.inter_prompt_delay_seconds:.1f}"
@@ -1214,6 +1346,7 @@ def main(argv=None):
                             else args.locked_layout,
                             ref["plan_xc"], ref["plan_xg"], ref["plan_xp"])
                     prompt = path.read_text(encoding="utf-8-sig")
+                    timing_offset = log_path.stat().st_size
                     began = time.monotonic()
                     record = post_completion(args.port, prompt)
                     # Do not charge CSV/log parsing to the HTTP request wall.
@@ -1251,7 +1384,14 @@ def main(argv=None):
                             raise RuntimeError(
                                 "Replayed Chunk differs from Full Cycle for "
                                 + path.name)
+                        if reference_chunks is not None and any(
+                                key in ref and decision[key] != ref[key]
+                                for key in ("runtime_xg", "runtime_xp")):
+                            raise RuntimeError(
+                                "Replayed actual XG/XP differs from reference for " + path.name)
                         record.update(decision)
+                    if args.dual_aligned_timing:
+                        record.update(read_dual_aligned_timing(log_path, timing_offset, record))
                     record.update({
                         "prompt": path.name, "index": i,
                         "group": group_for_prompt(path.name),
@@ -1310,7 +1450,8 @@ def main(argv=None):
                             {group: sum(group_for_prompt(p.name) == group
                                         for p in prompts)
                              for group in runner.MAIN50_SHORT_GROUPS}
-                            if args.fig4b_prompts is not None else None))
+                            if args.fig4b_prompts is not None or args.only_1024
+                            else None))
                     print(f"[SERVER_PROBE] {i}/{len(prompts)}"
                           f" prompt={path.name}"
                           f" group={record['group']}"
@@ -1318,6 +1459,9 @@ def main(argv=None):
                           f" cache_n={record['cache_n']}"
                           f" prefill_ms={record['prompt_ms']:.3f}"
                           f" tps={record['prefill_tps']:.3f}"
+                          + (f" server_prompt_ms={record['server_prompt_ms']:.3f}"
+                             f" pre_pipeline_ms={record['pre_pipeline_ms']:.3f}"
+                             if args.dual_aligned_timing else "")
                           + (f" XC={record['plan_xc']}"
                              f" XG={record['plan_xg']}"
                              f" XP={record['plan_xp']}"

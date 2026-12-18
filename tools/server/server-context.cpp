@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <numeric>
@@ -3823,6 +3825,12 @@ private:
                 slot.t_print_last = t_now;
                 slot.n_decoded_last = 0;
                 slot.t_prompt_processing = (slot.t_start_generation - slot.t_start_process_prompt) / 1e3;
+                const char * aligned_timing = std::getenv("LLAMA_RPC_DUAL_ALIGNED_TIMING");
+                if (slot.n_prompt_tokens_processed >= 32 && aligned_timing && std::strcmp(aligned_timing, "1") == 0) {
+                    SRV_INF("[RPC_ALIGNED_PREFILL] event=END tokens=%d end_us=%" PRId64
+                            " prompt_start_us=%" PRId64 " status=PASS\n",
+                            slot.n_prompt_tokens_processed, t_now, slot.t_start_process_prompt);
+                }
                 metrics.on_prompt_eval(slot);
             }
 

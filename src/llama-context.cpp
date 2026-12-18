@@ -4411,6 +4411,13 @@ llm_graph_result * llama_context::process_ubatch_region_ring(
             "bankA_region=%zu bankB_region=%zu "
             "policy=FIXED_PARITY mover=CPU_SINGLE status=READY\n",
             gpu_region_order[0], gpu_region_order[1]);
+        const char * aligned_timing = std::getenv("LLAMA_RPC_DUAL_ALIGNED_TIMING");
+        if (ubatch.n_tokens >= 32 && aligned_timing && std::strcmp(aligned_timing, "1") == 0) {
+            // Initial Bank restore and request planning have finished.
+            LLAMA_LOG_INFO(
+                "[RPC_ALIGNED_PREFILL] event=BEGIN tokens=%u start_us=%" PRId64 "\n",
+                ubatch.n_tokens, ggml_time_us());
+        }
     }
     if (own_stage_resources && !isolate_device_resources) {
         ret = GGML_STATUS_FAILED;

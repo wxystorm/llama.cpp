@@ -356,3 +356,53 @@ conservative offline memory heuristic and are not the native full Planner.
 Tests validate CLI/dataset/lock logic without actual inference; hardware
 integration is still required. Use run-config.json and summary.csv for
 provenance, and keep the old forced-layout results separate.
+
+### Compare with persistent dual llama using the same Prefill interval
+
+This timing-only branch is based on the old RPC commit `3b86008d1`. It adds
+opt-in PC clock markers, without changing the RPC protocol, Phone weights,
+GPU Bank scheduler, graph execution, or Chunk policy.
+
+Use `--dual-aligned-timing` with the 32B Full Cycle layout and
+`--per-request-chunks`. The interval starts at the successful initial
+GPU Bank readiness check in `process_ubatch_region_ring`, after the
+per-request Planner and initial GPU Bank recovery. It ends at the server's
+first sampled token (after synchronized logits). Phone runtime preparation,
+embedding prelude, later Bank refills, communication and execution remain
+inside the interval. This is the corresponding execution interval to
+dual llama's CYCLE_DONE prefill_ms. It is not identical instruction by
+instruction: server sampling/logit diagnostics and runtime setup can differ
+from the dual llama argmax path. Startup and all pre-boundary PC work are
+outside this measurement.
+
+The harness requires exactly one BEGIN and END marker for each fresh
+whole-UBatch Prompt, matched token counts, one sampled token, and consistent
+PC monotonic clocks. It fails if the binary lacks the new markers, rather
+than silently reporting the old timing or subtracting overlapping durations.
+The HTTP response and server's normal `prompt eval time` remain unchanged.
+In requests.csv/jsonl, `prompt_ms` and `prefill_tps` use the aligned interval
+when the flag is set. `server_prompt_ms`, `server_prefill_tps` and
+`pre_pipeline_ms` preserve the standard timing and the excluded prefix.
+summary.csv includes both weighted TPS values.
+
+For the exact same ten 1024-group requests used by dual llama, add
+`--all50 --only-1024 --per-request-chunks --dual-aligned-timing` and
+`--replay-historical-csv tools/region-ring-experiments/sharegpt50-historical.csv`
+to the existing server probe command. The bundled CSV is the same table
+from the dual-llama experiment branch; it was copied from
+`experiments/sharegpt40-20261111/runs/ours-32b-server-plan/per-prompt-details.csv`
+at commit `84cca20460d28c82a90db27dded638c1ed63f093`. The replay validates
+all 50 recorded rows and checks actual token counts and actual XG/XP after
+tail coalescing, while executing only the selected group. The order is
+1024_01 through 1024_10. The existing planner still scores the reference
+placement but its time is excluded from the aligned interval. Its original
+cost remains in server_prompt_ms. Preserve the same independent Profile,
+GGUF, no-mmap setting and RPC worker environment used for the old run.
+The historical CSV is not a cryptographic verification of the model or
+prompt text; use the same original files. For a hash-checked baseline run,
+the existing `--replay-chunks-from` JSONL option remains available.
+
+Only rebuild the PC llama-server. The existing matching RPC worker does
+not need a rebuild because no protocol or Phone code changed. Always use
+a fresh output directory when changing timing scopes, so old and new
+measurements cannot be mixed in a resumed run.

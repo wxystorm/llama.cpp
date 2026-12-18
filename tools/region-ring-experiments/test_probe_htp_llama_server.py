@@ -15,6 +15,82 @@ import probe_htp_llama_server as probe
 
 
 class ServerProbeTests(unittest.TestCase):
+    def test_dual_aligned_timing_uses_exact_clock_interval(self):
+        raw = {"prompt_n": 1855, "prompt_ms": 9000, "prefill_tps": 1855/9,
+               "cache_n": 0, "predicted_n": 1}
+        log = ("[RPC_ALIGNED_PREFILL] event=BEGIN tokens=1855 start_us=2000000\n"
+               "runtime phone setup, region refills, compute\n"
+               "[RPC_ALIGNED_PREFILL] event=END tokens=1855 end_us=10000000 "
+               "prompt_start_us=1000000 status=PASS\n")
+        result = probe.parse_dual_aligned_timing(log, raw)
+        self.assertEqual(result["prompt_ms"], 8000)
+        self.assertAlmostEqual(result["prefill_tps"], 1855/8)
+        self.assertEqual(result["server_prompt_ms"], 9000)
+        self.assertEqual(result["pre_pipeline_ms"], 1000)
+        self.assertEqual(raw["prompt_ms"], 9000)
+        for broken in (log.splitlines()[0], log + log,
+                       log.replace("tokens=1855 start", "tokens=1852 start"),
+                       log.replace("start_us=2000000", "start_us=11000000"),
+                       log.replace("prompt_start_us=1000000", "prompt_start_us=900000")):
+            with self.assertRaises(ValueError):
+                probe.parse_dual_aligned_timing(broken, raw)
+        for wrong in (dict(raw, predicted_n=2), dict(raw, cache_n=1)):
+            with self.assertRaises(ValueError):
+                probe.parse_dual_aligned_timing(log, wrong)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "server.log"
+            path.write_bytes((log + log).encode())
+            self.assertEqual(probe.read_dual_aligned_timing(path, len(log), raw), result)
+            with self.assertRaisesRegex(RuntimeError, "Missing aligned"):
+                probe.read_dual_aligned_timing(path, path.stat().st_size, raw, timeout=0)
+
+    def test_1024_subset_report_retains_both_timing_scopes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            probe.write_reports(out, [
+                {"prompt": "prompt_1024_01.txt", "group": 1024, "prompt_n": 1000,
+                 "prompt_ms": 5000, "prefill_tps": 200, "server_prompt_ms": 6250,
+                 "server_prefill_tps": 160}], {1024: 10})
+            with (out / "summary.csv").open(encoding="utf-8-sig") as fp:
+                rows = list(csv.DictReader(fp))
+            self.assertEqual([r["group"] for r in rows], ["1024", "ALL"])
+            self.assertEqual(float(rows[0]["weighted_tps"]), 200)
+            self.assertEqual(float(rows[0]["server_weighted_tps"]), 160)
+            self.assertEqual(int(rows[-1]["expected"]), 10)
+    def test_bundled_historical_csv_replays_selected_and_actual_chunks(self):
+        table = Path(probe.__file__).with_name("sharegpt50-historical.csv")
+        prompts = [Path(f"prompt_{g}_{i:02}.txt")
+                   for g in probe.runner.MAIN50_SHORT_GROUPS for i in range(1, 11)]
+        records = probe.load_historical_csv(table, prompts, probe.DEFAULT_CANONICAL_LAYOUT)
+        self.assertEqual(len(records), 50)
+        self.assertEqual(records["prompt_1024_10.txt"],
+                         {"prompt_n": 1855, "plan_xc": 32, "plan_xg": 256,
+                          "plan_xp": 256, "runtime_xg": 265, "runtime_xp": 265})
+        self.assertEqual(records["prompt_1024_03.txt"]["runtime_xg"], 272)
+        self.assertEqual(records["prompt_0_01.txt"]["runtime_xp"], 48)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            server, model = out / "server", out / "model"
+            server.touch()
+            model.touch()
+            cmd = ["--server-exe", str(server), "--model", str(model),
+                   "--rpc", "127.0.0.1:50052", "--prompt-dir", str(out),
+                   "--profile-source", str(out), "--out", str(out / "result"),
+                   "--all50", "--per-request-chunks", "--dual-aligned-timing",
+                   "--replay-historical-csv", str(table), "--only-1024"]
+            args = probe.parse_args(cmd)
+            self.assertTrue(args.only_1024)
+            self.assertTrue(args.dual_aligned_timing)
+            with self.assertRaises(SystemExit):
+                probe.parse_args(cmd + ["--limit", "11"])
+            with self.assertRaises(SystemExit):
+                probe.parse_args([x for x in cmd if x != "--dual-aligned-timing"])
+            bad = out / "bad.csv"
+            raw = table.read_text(encoding="utf-8")
+            bad.write_text(raw + raw.splitlines()[1] + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                probe.load_historical_csv(bad, prompts, probe.DEFAULT_CANONICAL_LAYOUT)
+
     def test_legacy_fixed64_no_dag_profile_accepts_only_real_samples(self):
         with tempfile.TemporaryDirectory() as tmp:
             csv_path = Path(tmp) / "profile.csv"
@@ -193,9 +269,9 @@ class ServerProbeTests(unittest.TestCase):
 
     def test_aggregate_tps_is_tokens_divided_by_prefill_time(self):
         records = [
-            {"group": 0, "prompt_n": 64, "prefill_ms": 1000.0,
+            {"group": 0, "prompt_n": 64, "prompt_ms": 1000.0,
              "prefill_tps": 64.0},
-            {"group": 0, "prompt_n": 128, "prefill_ms": 1000.0,
+            {"group": 0, "prompt_n": 128, "prompt_ms": 1000.0,
              "prefill_tps": 128.0},
         ]
         rows = probe.report_rows(records, probe.runner.MAIN50_SHORT_GROUPS)
