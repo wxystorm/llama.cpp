@@ -265,3 +265,74 @@ Run the same Prompt, layouts, Bank count and WINDOW with resident mode off
 and on, restarting both peers each time. `smoke.py` covers the CPU copy path
 with both Bank counts, checks numerical results against the unsplit model,
 and verifies the new cache log markers.
+
+## ShareGPT50 replay: persistent PC + phone (CYC3)
+
+Both endpoints must use a build that supports `cycle-pc-sweep` and
+`cycle-phone-sweep`. Unlike CYC2 (single request), CYC3 keeps one TCP
+connection, the phone region models, and the PC resident host weights and
+bank buffers across all requests. Each request independently declares
+`total_tokens, XG, XP`. The PC computes XG-sized token intervals, assembles
+outgoing XP intervals and slices/joins returned XP intervals; the phone
+computes XP-sized intervals. Both enforce in-order KV positions per region
+and accept a partial final chunk. The phone clears KV between requests,
+recreates contexts only when XP changes, and never reuses prompt KV.
+The PC still rebuilds the region contexts as its banks rotate, including
+the initial G0/G1 bank refills before each new request.
+
+The fixed layout is G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7. The bundled
+`sharegpt50-historical.csv` preserves the 50 rows from
+`experiments/sharegpt40-20261111/runs/ours-32b-server-plan/per-prompt-details.csv`
+at commit `84cca20460d28c82a90db27dded638c1ed63f093`. Replay **actual_xg and
+actual_xp**, not planner candidates xg/xp; 14 requests have unequal
+chunks. To replay a different original experiment, pass its requests.csv
+with runtime_xg/runtime_xp and runtime_layout (all 50 rows must be PASS).
+No search/planner is invoked in the sweep. The longest anchor is first,
+then groups 0, 128, 256, 512, and 1024.
+
+Phone (Termux, HTP, from the package directory, with the same environment
+that worked for cycle-phone):
+
+```sh
+export GGML_HEXAGON_NDEV=4
+export ADSP_LIBRARY_PATH="$PWD"
+export LD_PRELOAD=/system/lib64/liblzma.so
+export LD_LIBRARY_PATH="$PWD:$PWD/lib:$PWD/bin:$PREFIX/lib:/vendor/lib64:/system/lib64"
+export LLAMA_DUAL_WINDOW=16
+export LLAMA_DUAL_TIMING=0
+./llama-dual cycle-phone-sweep ~/models/Qwen3-32B-Q4_K_M.gguf G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7 0.0.0.0 50052 6 4 2>&1 | tee phone-all50.log
+```
+
+Once DUAL_READY appears, run on PC (PowerShell):
+
+```powershell
+python .\tools\dual-llama\run_all50.py pc --exe .\build-dual-cuda\bin\Release\llama-dual.exe --model E:\llama\models\Qwen3-32B-Q4_K_M.gguf --prompts E:\llama\datasets\sharegpt\sharegpt50_short --ip 10.169.55.47 --port 50052 --out out\dual-all50
+```
+
+Adjust the IP, paths and output directory for your setup. For an initial
+smoke run use `--limit 3` with a separate output directory, then restart
+the phone and run the full sweep. Defaults: resident host weights=1,
+banks=2, window=16 on both peers, 5 seconds between requests. For CPU-only
+testing use `--backend cpu` and phone sessions=0.
+`python tools/dual-llama/run_all50.py plan` exports the historical plan
+without opening a model or socket; the phone needs no CSV or prompt files.
+
+The output includes chunk-plan.json, manifest.tsv, normalized prompt
+copies, pc.log, requests.csv, requests.jsonl, and summary.csv. Per-request
+results are flushed immediately; summary.csv is created on completion.
+A new directory is required for each sweep. `token_count_match` is recorded
+because raw-text tokenization may differ from the old server; only
+compare matched prompt token counts directly. `prefill_ms` measures from
+the request header until the drained final PC region; it includes phone
+context setup/reset, computation, network and demand bank refills, but
+not initial PC bank loads or tokenization. `preload_plus_prefill_ms`
+includes initial bank loads (and the one-time PC host preload on request
+1). Old-server timing scopes may differ. Phone `CYCLE_REQUEST_SETUP`
+reports context setup per request; timing.py and cycle_timing.py remain
+single-run analyzers, so split logs by CYCLE_REQUEST before attempting
+per-request timeline analysis. Run `sweep_smoke.py` with a CPU executable
+to exercise asymmetric chunks, tail intervals, repeated prompts and
+request isolation. The asymmetric CPU check allows a small relative L2
+deviation because changing batch shapes changes floating-point rounding;
+equal-chunk CPU checks retain the original tolerance. Real CUDA/HTP
+performance and compatibility must be validated on target devices.

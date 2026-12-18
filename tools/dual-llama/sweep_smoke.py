@@ -1,0 +1,95 @@
+"""Check repeated and asymmetric chunks on a persistent two-process CPU session."""
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
+
+
+def test(exe, model, directory, banks, window):
+    # Smaller/larger/nondivisible chunks, same-XP reuse, 1-token tail and long prompt.
+    shapes = [(24, 48, 65), (32, 75, 73), (48, 96, 167), (32, 96, 190),
+              (96, 48, 243), (128, 128, 383), (265, 265, 1853), (32, 96, 190), (32, 96, 190)]
+    manifest = directory / "sweep.tsv"
+    lines = []
+    for i, (xg, xp, n) in enumerate(shapes):
+        prompt = directory / f"prompt-{i}.txt"
+        # The tiny tokenizer adds two tokens; different repeated characters exercise reset.
+        pattern = "0123456789ABCDEF" if i in (3, 7, 8) else "abcdef9876543210"[i % 4:]
+        prompt.write_text((pattern * (n // len(pattern) + 1))[:n], encoding="utf-8")
+        lines.append(f"{xg}\t{xp}\t{prompt}\n")
+    manifest.write_text("".join(lines), encoding="utf-8")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = str(listener.getsockname()[1])
+    env = dict(os.environ, LLAMA_DUAL_WINDOW=str(window), LLAMA_DUAL_SWEEP_DELAY="0",
+               LLAMA_DUAL_RESIDENT_WEIGHTS="1", LLAMA_DUAL_TIMING="0")
+    phone_path = directory / "phone.log"
+    with phone_path.open("wb") as log:
+        phone = subprocess.Popen([exe, "cycle-phone-sweep", str(model), LAYOUT, "127.0.0.1", port, "2", "0"],
+                                 stderr=log, env=env)
+        try:
+            deadline = time.monotonic() + 30
+            while b"DUAL_READY" not in phone_path.read_bytes():
+                if phone.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(phone_path.read_text(errors="replace")[-2000:])
+                time.sleep(.05)
+            pc = subprocess.run([exe, "cycle-pc-sweep", str(model), LAYOUT, "127.0.0.1", port, "2",
+                                 "cpu", str(banks), str(manifest), "--check"],
+                                capture_output=True, env=env, timeout=240)
+            (directory / "pc.log").write_bytes(pc.stderr)
+            if pc.returncode:
+                raise RuntimeError(pc.stderr[-4000:])
+            assert phone.wait(timeout=15) == 0
+            phone_log = phone_path.read_bytes()
+            assert b"CYCLE_SWEEP_DONE role=phone requests=9" in phone_log
+            assert b"CYCLE_SWEEP_DONE role=pc requests=9" in pc.stderr
+            assert pc.stderr.count(b"CYCLE_HOST_CACHE ") == 1
+            assert phone_log.count(b"context_reused=1") == 2
+            pc_cases = pc.stderr.split(b"CYCLE_REQUEST role=pc ")[1:]
+            phone_cases = phone_log.split(b"CYCLE_REQUEST role=phone ")[1:]
+            assert len(pc_cases) == len(phone_cases) == len(shapes)
+            fingerprints = []
+            max_rel = 0.0
+            for i, ((xg, xp, n), p, h) in enumerate(zip(shapes, pc_cases, phone_cases), 1):
+                done = re.search(rb"CYCLE_DONE pc tokens=(\d+) [^\n]* xg=(\d+) xp=(\d+)", p)
+                assert done, p[-2000:]
+                total, actual_xg, actual_xp = map(int, done.groups())
+                assert (actual_xg, actual_xp, total) == (xg, xp, n + 2)
+                ng, np = (total + xg - 1) // xg, (total + xp - 1) // xp
+                checks = re.findall(rb"CYCLE_CHECK pos=(\d+) n=(\d+) rel_l2=([^ ]+) fingerprint=([0-9a-f]+)", p)
+                assert len(checks) == ng
+                fingerprints.append([v[3] for v in checks])
+                max_rel = max(max_rel, *(float(v[2]) for v in checks))
+                for stage in range(6):
+                    rows = re.findall(rb"CYCLE_PC g=" + str(stage).encode() + rb" bank=\d+ pos=(\d+) n=(\d+)", p)
+                    assert [(int(a), int(b)) for a, b in rows] == [(j, min(xg, total-j)) for j in range(0, total, xg)]
+                for stage in range(5):
+                    rows = re.findall(rb"CYCLE_PHONE p=" + str(stage).encode() + rb" pos=(\d+) n=(\d+)", h)
+                    assert [(int(a), int(b)) for a, b in rows] == [(j, min(xp, total-j)) for j in range(0, total, xp)]
+                assert p.count(b"CYCLE_PC ") == 6 * ng
+                assert h.count(b"CYCLE_PHONE ") == 5 * np
+                assert p.count(b"CYCLE_PC_SEND ") == p.count(b"CYCLE_PC_RECV ") == 5 * np
+                assert h.count(b"CYCLE_PHONE_RX ") == h.count(b"CYCLE_PHONE_TX ") == 5 * np
+                print(f"PASS banks={banks} window={window} request={i} tokens={total} XG={xg} XP={xp}", flush=True)
+            assert fingerprints[3] == fingerprints[7] == fingerprints[8], "request state leakage"
+            print(f"PASS repeated logits exactly match; max relative L2={max_rel:.8g}", flush=True)
+        finally:
+            if phone.poll() is None:
+                phone.kill()
+                phone.wait()
+
+
+if __name__ == "__main__":
+    exe = str(Path(sys.argv[1]).resolve())
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        model = directory / "cycle.gguf"
+        subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "64"], check=True)
+        for banks, window in ((1, 1), (2, 16)):
+            test(exe, model, directory, banks, window)

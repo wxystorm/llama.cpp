@@ -23,6 +23,8 @@ static constexpr fd_t invalid_fd = -1;
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <fstream>
+#include <sstream>
 #include <mutex>
 #include <thread>
 #include <memory>
@@ -121,7 +123,7 @@ struct runner {
     bool cycle_pc = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
-           const llama_model * weight_source = nullptr) {
+           const llama_model * weight_source = nullptr, bool defer_context = false) {
         const int count = sessions ? sessions : int(ngl > 0);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % sessions) : "CUDA0";
@@ -152,7 +154,7 @@ struct runner {
         require(model != nullptr, "cannot load dense Qwen3");
         dim = llama_model_n_embd(model.get());
         vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-        if (!pc_region) { initialize(threads, ngl, split); }
+        if (!pc_region && !defer_context) { initialize(threads, ngl, split); }
     }
 
     void initialize(int threads, int ngl, int split) {
@@ -184,7 +186,8 @@ struct runner {
 #include "cycle.inc"
 
 int run(int argc, char ** argv) {
-    if (argc >= 2 && (!strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-phone"))) {
+    if (argc >= 2 && (!strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-phone") ||
+                     !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep"))) {
         return cycle_run(argc, argv);
     }
     const bool phone = argc >= 2 && !strcmp(argv[1], "phone");

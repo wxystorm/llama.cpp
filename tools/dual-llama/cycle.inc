@@ -135,8 +135,10 @@ struct cycle_workers {
     }
 
     ~cycle_workers() {
-        cancel();
-        join();
+        if (reader.joinable() || writer.joinable()) {
+            cancel();
+            join();
+        }
     }
 };
 
@@ -323,7 +325,7 @@ struct cycle_phone_link {
     }
 };
 
-static void cycle_check(runner & ref, llama_token * ids, int pos, int n, const float * scores) {
+static void cycle_check(runner & ref, llama_token * ids, int pos, int n, const float * scores, bool equal_chunks) {
     const float * expected = ref.run(pos, n, ids, nullptr, false);
     double        diff = 0, norm = 0;
     for (int i = 0; i < ref.vocab; ++i) {
@@ -332,18 +334,256 @@ static void cycle_check(runner & ref, llama_token * ids, int pos, int n, const f
         norm += double(expected[i]) * expected[i];
     }
     const double rel = sqrt(diff / std::max(norm, 1e-20));
-    fprintf(stderr, "CYCLE_CHECK pos=%d n=%d rel_l2=%.8g\n", pos, n, rel);
-    require(rel <= 1e-4, "cycle logits mismatch");
+    // Changing microbatch shapes changes CPU attention/GEMM rounding (including
+    // FP16 KV). Keep the original strict equal-shape check; explicitly allow a
+    // small numerical deviation for heterogeneous shapes in CPU smoke tests.
+    const double tolerance = equal_chunks ? 1e-4 : 5e-3;
+    uint64_t fingerprint = 14695981039346656037ULL;
+    for (int i = 0; i < ref.vocab; ++i) {
+        uint32_t bits;
+        memcpy(&bits, scores + i, sizeof(bits));
+        fingerprint = (fingerprint ^ bits) * 1099511628211ULL;
+    }
+    fprintf(stderr, "CYCLE_CHECK pos=%d n=%d rel_l2=%.8g fingerprint=%016llx\n",
+            pos, n, rel, (unsigned long long) fingerprint);
+    require(rel <= tolerance, "cycle logits mismatch");
+}
+
+template<typename Load>
+static void cycle_execute(connection & link, const std::vector<region> & regions, cycle_bank * slots,
+                          Load load, int count, int stages, int threads, bool cuda, int window,
+                          int dim, int vocab, int total, int xp, std::vector<llama_token> & tokens,
+                          runner * ref, int64_t start, int64_t cold_start, int64_t preload_us,
+                          int64_t & load_us) {
+    const int chunks = (total + xp - 1) / xp;
+    const int transactions = (stages - 1) * chunks;
+    std::vector<int> progress(stages);
+    // One buffer per logical chunk, independent of the number of regions.
+    // A full region may drain even with a single weight bank.
+    std::vector<packet> free;
+    reserve_packets(free, chunks, size_t(xp) * dim);
+    std::vector<packet> assembling(stages);
+    std::vector<float> input;
+    if (chunk != xp) { input.resize(size_t(chunk) * dim); }
+    const bool equal_chunks = chunk == xp;
+    // Ready queues contain contiguous XP intervals. XG may consume part of a packet.
+    auto recycle = [&](packet && job) { free.push_back(std::move(job)); };
+    auto take = [&]() {
+        packet job;
+        if (!free.empty()) { job = std::move(free.back()); free.pop_back(); }
+        return job;
+    };
+    cycle_link io(link, stages, window, transactions);
+    llama_token next         = -1;
+    int64_t     bank_wait_us = 0;
+    int         owner[]      = { 0, 1 };
+    while (progress.back() < total) {
+        int    g = -1;
+        packet job{};
+        {
+            std::unique_lock<std::mutex> lock(io.io.mutex);
+            for (;;) {
+                io.io.check();
+                int waiting = -1;
+                for (int i = 0; i < stages; ++i) {
+                    if (progress[i] == total || owner[i % count] != i) {
+                        continue;
+                    }
+                    const int end = std::min(total, progress[i] + chunk);
+                    if (i && (io.ready[i].empty() ||
+                              io.ready[i].back().pos + io.ready[i].back().n < uint32_t(end))) {
+                        continue;
+                    }
+                    auto & slot = slots[i % count];
+                    if (slot.loading.valid() &&
+                        slot.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                        if (waiting < 0) {
+                            waiting = i;
+                        }
+                        continue;
+                    }
+                    g = i;
+                    break;
+                }
+                if (g >= 0) {
+                    break;
+                }
+                if (waiting >= 0) {
+                    lock.unlock();
+                    const auto before = ggml_time_us();
+                    slots[waiting % count].loading.wait();
+                    bank_wait_us += ggml_time_us() - before;
+                    lock.lock();
+                } else {
+                    io.io.changed.wait(lock);
+                }
+            }
+            if (g && equal_chunks) {
+                job = std::move(io.ready[g].front());
+                io.ready[g].pop_front();
+            } else if (g) {
+                auto & ready = io.ready[g];
+                const int end = std::min(total, progress[g] + chunk);
+                int at = progress[g];
+                while (at < end) {
+                    require(!ready.empty(), "missing interval");
+                    auto & src = ready.front();
+                    require(src.pos <= uint32_t(at) && uint32_t(at) < src.pos + src.n,
+                            "noncontiguous ready interval");
+                    const int n = std::min(end - at, int(src.pos + src.n) - at);
+                    std::copy_n(src.hidden.data() + size_t(at - src.pos) * dim,
+                                size_t(n) * dim, input.data() + size_t(at - progress[g]) * dim);
+                    at += n;
+                    if (uint32_t(at) == src.pos + src.n) {
+                        recycle(std::move(src));
+                        ready.pop_front();
+                    }
+                }
+            }
+        }
+        auto & slot = slots[g % count];
+        if (slot.loading.valid()) {
+            slot.active = slot.loading.get();
+        }
+        auto &     local = *slot.active;
+        const bool last  = g + 1 == stages;
+        const auto r     = regions[2 * g];
+        const int  pos = progress[g], n = std::min(chunk, total - pos);
+        require(!g || !equal_chunks || (job.pos == uint32_t(pos) && job.n == uint32_t(n)), "out-of-order hidden rows");
+        if (!local.ctx) {
+            local.initialize(threads, cuda ? r.size() : 0, last ? -r.lo : r.hi);
+        }
+        const auto begin = ggml_time_us();
+        float *    out   = local.run(pos, n, g ? nullptr : tokens.data() + pos, g ? (equal_chunks ? job.hidden.data() : input.data()) : nullptr, !last);
+        fprintf(stderr, "CYCLE_PC g=%d bank=%d pos=%d n=%d begin_us=%lld end_us=%lld\n", g, g % count, pos, n,
+                (long long) begin, (long long) ggml_time_us());
+        if (last) {
+            if (ref) {
+                cycle_check(*ref, tokens.data() + pos, pos, n, out, equal_chunks);
+            }
+            for (int k = 0; k < vocab; ++k) {
+                require(std::isfinite(out[k]), "nonfinite logit");
+            }
+            next = llama_token(std::max_element(out, out + vocab) - out);
+            if (equal_chunks) { recycle(std::move(job)); }
+        } else if (equal_chunks) {
+            if (!g) {
+                require(!free.empty(), "missing PC chunk buffer");
+                job = std::move(free.back());
+                free.pop_back();
+            }
+            job.region_id = g;
+            job.pos       = pos;
+            job.n         = n;
+            job.hidden.resize(size_t(n) * dim);
+            std::copy_n(out, job.hidden.size(), job.hidden.data());
+            job.queued_us = ggml_time_us();
+            std::lock_guard<std::mutex> lock(io.io.mutex);
+            io.io.check();
+            io.pending.push_back(std::move(job));
+            io.io.changed.notify_all();
+        } else {
+            auto & dst = assembling[g];
+            int consumed = 0;
+            while (consumed < n) {
+                if (!dst.n) {
+                    dst = take();
+                    dst.region_id = g;
+                    dst.pos = pos + consumed;
+                    dst.n = std::min(xp, total - int(dst.pos));
+                    dst.hidden.clear();
+                    dst.hidden.reserve(size_t(dst.n) * dim);
+                }
+                const int filled = int(dst.hidden.size() / dim);
+                require(dst.pos + filled == uint32_t(pos + consumed), "noncontiguous outgoing interval");
+                const int append = std::min(n - consumed, int(dst.n) - filled);
+                dst.hidden.insert(dst.hidden.end(), out + size_t(consumed) * dim,
+                                  out + size_t(consumed + append) * dim);
+                consumed += append;
+                if (dst.hidden.size() == size_t(dst.n) * dim) {
+                    dst.queued_us = ggml_time_us();
+                    std::lock_guard<std::mutex> lock(io.io.mutex);
+                    io.io.check();
+                    io.pending.push_back(std::move(dst));
+                    dst = packet{};
+                    io.io.changed.notify_all();
+                }
+            }
+        }
+        progress[g] += n;
+        if (progress[g] == total) {
+            // All outputs have been materialized. No decode KV survives this one-shot request.
+            llama_synchronize(local.ctx.get());
+            slot.active.reset();
+            const int refill = g + count;
+            owner[g % count] = refill;
+            if (refill < stages) {
+                if (count == 1) {
+                    const auto before = ggml_time_us();
+                    slot.active       = load(refill);
+                    bank_wait_us += ggml_time_us() - before;
+                } else {
+                    slot.loading = std::async(std::launch::async, load, refill);
+                }
+            }
+        }
+    }
+    io.io.finish();
+    require((!equal_chunks || free.size() == size_t(chunks)) && io.inflight == 0 && io.pending.empty() && io.awaiting.empty() &&
+            std::all_of(io.ready.begin(), io.ready.end(), [](const auto & q) { return q.empty(); }) &&
+            std::all_of(assembling.begin(), assembling.end(), [](const auto & p) { return !p.n; }),
+            "PC buffers not drained");
+    const auto elapsed = ggml_time_us() - start;
+    fprintf(stderr, "CYCLE_PIPELINE role=pc window=%d peak_inflight=%d buffers=%d transactions=%d\n",
+            window, io.peak_inflight, int(free.size()), transactions);
+    fprintf(stderr,
+            "CYCLE_DONE pc tokens=%d first_id=%d banks=%d prefill_ms=%.3f tps=%.3f "
+            "preload_plus_prefill_ms=%.3f pc_cold_ms=%.3f load_sum_ms=%.3f bank_wait_ms=%.3f xg=%d xp=%d\n",
+            total, next, count, elapsed / 1e3, total * 1e6 / elapsed, (preload_us + elapsed) / 1e3,
+            (start - cold_start + elapsed) / 1e3, load_us / 1e3, bank_wait_us / 1e3, chunk, xp);
+}
+
+struct sweep_request {
+    int xg, xp;
+    std::string prompt;
+};
+
+static std::vector<sweep_request> read_sweep(const char * path) {
+    std::ifstream manifest(path);
+    require(bool(manifest), "cannot open sweep manifest");
+    std::vector<sweep_request> requests;
+    std::string line;
+    while (std::getline(manifest, line)) {
+        if (!line.empty() && line.back() == '\r') { line.pop_back(); }
+        if (line.empty()) { continue; }
+        std::istringstream row(line);
+        std::string xg, xp, file;
+        require(bool(std::getline(row, xg, '\t')) && bool(std::getline(row, xp, '\t')) &&
+                bool(std::getline(row, file)) && !file.empty(), "manifest requires XG TAB XP TAB PROMPT_FILE");
+        std::ifstream in(file, std::ios::binary);
+        require(bool(in), "cannot open sweep prompt file");
+        std::ostringstream content;
+        content << in.rdbuf();
+        require(!in.bad(), "cannot read sweep prompt");
+        std::string prompt = content.str();
+        if (prompt.compare(0, 3, "\xef\xbb\xbf") == 0) { prompt.erase(0, 3); }
+        require(!prompt.empty() && prompt.size() <= 1u << 20, "empty or oversized sweep prompt");
+        requests.push_back({number(xg.c_str(), 1, capacity), number(xp.c_str(), 1, capacity), std::move(prompt)});
+    }
+    require(!requests.empty(), "empty sweep manifest");
+    return requests;
 }
 
 static int cycle_run(int argc, char ** argv) {
-    const bool pc    = !strcmp(argv[1], "cycle-pc");
+    const bool sweep = !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep");
+    const bool pc    = !strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-pc-sweep");
     const bool check = pc && argc == 11 && !strcmp(argv[10], "--check");
     require(pc ? (argc == 10 || check) : argc == 8,
             "cycle-phone MODEL LAYOUT IP PORT THREADS SESSIONS | cycle-pc MODEL LAYOUT IP PORT THREADS cpu|cuda BANKS "
-            "PROMPT [--check]");
+            "PROMPT [--check]; use cycle-pc-sweep MANIFEST and cycle-phone-sweep for persistent requests");
     const char * chunk_env = std::getenv("LLAMA_DUAL_CHUNK");
-    chunk = chunk_env ? number(chunk_env, 1, capacity) : 128;
+    chunk = !sweep && chunk_env ? number(chunk_env, 1, capacity) : 128;
+    const auto requests = sweep && pc ? read_sweep(argv[9]) : std::vector<sweep_request>{};
     fprintf(stderr, "CYCLE_CHUNK size=%d\n", chunk);
     const char * window_env = std::getenv("LLAMA_DUAL_WINDOW");
     const int window = window_env ? number(window_env, 1, 16) : 4;
@@ -363,7 +603,7 @@ static int cycle_run(int argc, char ** argv) {
     // Sources outlive the leased GPU Banks and their asynchronous uploads.
     std::vector<std::unique_ptr<runner>> canonical(stages);
     const char * resident_env = std::getenv("LLAMA_DUAL_RESIDENT_WEIGHTS");
-    const bool resident = pc && resident_env && !strcmp(resident_env, "1");
+    const bool resident = pc && (resident_env ? !strcmp(resident_env, "1") : sweep);
     cycle_bank                           slots[2];
     if (resident) {
         const auto start = ggml_time_us();
@@ -402,7 +642,7 @@ static int cycle_run(int argc, char ** argv) {
             const auto r = regions[2 * i + 1];
             require(sessions <= r.size(), "sessions must fit every P region");
             phone[i] =
-                std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, sessions, r.lo, offset);
+                std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, sessions, r.lo, offset, nullptr, false, nullptr, sweep);
             require(llama_model_n_layer(phone[i]->model.get()) == layers, "layout does not cover model");
             if (sessions) {
                 offset = (offset + r.size()) % sessions;
@@ -417,13 +657,13 @@ static int cycle_run(int argc, char ** argv) {
     const uint64_t           size = llama_model_size(first.model.get());
     std::vector<llama_token> tokens(capacity);
     int                      total = 0;
-    if (pc) {
+    if (pc && !sweep) {
         total = llama_tokenize(llama_model_get_vocab(first.model.get()), argv[9], int(strlen(argv[9])), tokens.data(),
                                capacity, true, true);
         require(total > 0 && total <= capacity, "invalid prompt length");
     }
     std::unique_ptr<runner> ref;
-    if (check) {
+    if (check && !sweep) {
         ref = std::make_unique<runner>(argv[2], 0, threads, 0);
     }
     connection link;
@@ -431,14 +671,14 @@ static int cycle_run(int argc, char ** argv) {
     int one = 1;
     require(setsockopt(link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
             "cannot set TCP_NODELAY");
-    std::vector<uint32_t> hello = { 0x43594332,           uint32_t(dim), uint32_t(vocab), uint32_t(size),
-                                    uint32_t(size >> 32), uint32_t(chunk),         capacity,        uint32_t(regions.size()),
+    std::vector<uint32_t> hello = { sweep ? 0x43594333u : 0x43594332u,           uint32_t(dim), uint32_t(vocab), uint32_t(size),
+                                    uint32_t(size >> 32), sweep ? 0u : uint32_t(chunk),         capacity,        uint32_t(regions.size()),
                                     uint32_t(window), uint32_t(total) };
     auto                  peer  = hello;
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
     require(std::equal(hello.begin(), hello.end() - 1, peer.begin()), "cycle model/protocol/window mismatch");
-    if (!pc) {
+    if (!pc && !sweep) {
         require(peer.back() && peer.back() <= capacity, "invalid prompt size");
         total = int(peer.back());
     }
@@ -450,6 +690,82 @@ static int cycle_run(int argc, char ** argv) {
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
     require(peer == hello, "cycle layout mismatch");
+    if (sweep && !pc) {
+        int index = 0, previous_xp = 0;
+        for (;;) {
+            uint32_t request[3];
+            link.transfer(request, sizeof(request), false);
+            if (!request[0]) {
+                require(!request[1] && !request[2], "invalid sweep stop");
+                break;
+            }
+            require(request[0] <= capacity && request[1] > 0 && request[1] <= capacity &&
+                    request[2] > 0 && request[2] <= capacity, "invalid sweep request");
+            total = int(request[0]);
+            chunk = int(request[2]);
+            fprintf(stderr, "CYCLE_REQUEST role=phone index=%d tokens=%d xg=%u xp=%d\n",
+                    ++index, total, request[1], chunk);
+            const auto setup = ggml_time_us();
+            if (chunk != previous_xp) {
+                for (auto & runner : phone) { runner->ctx.reset(); }
+                for (int i = 0; i < stages - 1; ++i) {
+                    const auto r = regions[2 * i + 1];
+                    phone[i]->initialize(threads, sessions ? r.size() : 0, r.hi);
+                }
+            } else {
+                for (auto & runner : phone) {
+                    llama_synchronize(runner->ctx.get());
+                    llama_memory_clear(llama_get_memory(runner->ctx.get()), false);
+                }
+            }
+            fprintf(stderr, "CYCLE_REQUEST_SETUP role=phone index=%d setup_ms=%.3f context_reused=%d\n",
+                    index, (ggml_time_us() - setup) / 1e3, int(previous_xp == chunk));
+            previous_xp = chunk;
+            const int transactions = (stages - 1) * ((total + chunk - 1) / chunk);
+            cycle_phone_link transport(link, dim, total, stages - 1, window, transactions);
+            transport.run(phone);
+            fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
+        }
+        fprintf(stderr, "CYCLE_SWEEP_DONE role=phone requests=%d\n", index);
+        return 0;
+    }
+    if (sweep) {
+        const char * delay_env = std::getenv("LLAMA_DUAL_SWEEP_DELAY");
+        const int delay = delay_env ? number(delay_env, 0, 120) : 5;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto & request = requests[i];
+            chunk = request.xg;
+            const auto request_start = i ? ggml_time_us() : cold_start;
+            fprintf(stderr, "CYCLE_REQUEST role=pc index=%zu xg=%d xp=%d\n", i + 1, chunk, request.xp);
+            auto request_preload = preload_us;
+            if (i) {
+                load_us = 0;
+                const auto begin = ggml_time_us();
+                for (int b = 0; b < count; ++b) {
+                    require(!slots[b].active && !slots[b].loading.valid(), "previous bank not drained");
+                    slots[b].active = load(b);
+                }
+                request_preload = ggml_time_us() - begin;
+            }
+            total = llama_tokenize(llama_model_get_vocab(slots[0].active->model.get()), request.prompt.data(),
+                                   int(request.prompt.size()), tokens.data(), capacity, true, true);
+            require(total > 0 && total <= capacity, "invalid sweep prompt length");
+            if (check) { ref = std::make_unique<runner>(argv[2], 0, threads, 0); }
+            uint32_t header[] = { uint32_t(total), uint32_t(chunk), uint32_t(request.xp) };
+            const auto start = ggml_time_us();
+            link.transfer(header, sizeof(header), true);
+            cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
+                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us);
+            ref.reset();
+            if (i + 1 < requests.size()) {
+                std::this_thread::sleep_for(std::chrono::seconds(delay));
+            }
+        }
+        uint32_t stop[3]{};
+        link.transfer(stop, sizeof(stop), true);
+        fprintf(stderr, "CYCLE_SWEEP_DONE role=pc requests=%zu\n", requests.size());
+        return 0;
+    }
     const int chunks = (total + chunk - 1) / chunk;
     const int transactions = (stages - 1) * chunks;
     if (!pc) {
@@ -458,127 +774,7 @@ static int cycle_run(int argc, char ** argv) {
         fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         return 0;
     }
-    const auto start = ggml_time_us();
-    std::vector<int> progress(stages);
-    // One buffer per logical chunk, independent of the number of regions.
-    // A full region may drain even with a single weight bank.
-    std::vector<packet> free;
-    reserve_packets(free, chunks, size_t(chunk) * dim);
-    cycle_link io(link, stages, window, transactions);
-    llama_token next         = -1;
-    int64_t     bank_wait_us = 0;
-    int         owner[]      = { 0, 1 };
-    while (progress.back() < total) {
-        int    g = -1;
-        packet job{};
-        {
-            std::unique_lock<std::mutex> lock(io.io.mutex);
-            for (;;) {
-                io.io.check();
-                int waiting = -1;
-                for (int i = 0; i < stages; ++i) {
-                    if (progress[i] == total || owner[i % count] != i || (i && io.ready[i].empty())) {
-                        continue;
-                    }
-                    auto & slot = slots[i % count];
-                    if (slot.loading.valid() &&
-                        slot.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-                        if (waiting < 0) {
-                            waiting = i;
-                        }
-                        continue;
-                    }
-                    g = i;
-                    break;
-                }
-                if (g >= 0) {
-                    break;
-                }
-                if (waiting >= 0) {
-                    lock.unlock();
-                    const auto before = ggml_time_us();
-                    slots[waiting % count].loading.wait();
-                    bank_wait_us += ggml_time_us() - before;
-                    lock.lock();
-                } else {
-                    io.io.changed.wait(lock);
-                }
-            }
-            if (g) {
-                job = std::move(io.ready[g].front());
-                io.ready[g].pop_front();
-            }
-        }
-        auto & slot = slots[g % count];
-        if (slot.loading.valid()) {
-            slot.active = slot.loading.get();
-        }
-        auto &     local = *slot.active;
-        const bool last  = g + 1 == stages;
-        const auto r     = regions[2 * g];
-        const int  pos = progress[g], n = std::min(chunk, total - pos);
-        require(!g || (job.pos == uint32_t(pos) && job.n == uint32_t(n)), "out-of-order hidden rows");
-        if (!local.ctx) {
-            local.initialize(threads, cuda ? r.size() : 0, last ? -r.lo : r.hi);
-        }
-        const auto begin = ggml_time_us();
-        float *    out   = local.run(pos, n, g ? nullptr : tokens.data() + pos, g ? job.hidden.data() : nullptr, !last);
-        fprintf(stderr, "CYCLE_PC g=%d bank=%d pos=%d n=%d begin_us=%lld end_us=%lld\n", g, g % count, pos, n,
-                (long long) begin, (long long) ggml_time_us());
-        if (last) {
-            if (ref) {
-                cycle_check(*ref, tokens.data() + pos, pos, n, out);
-            }
-            for (int k = 0; k < vocab; ++k) {
-                require(std::isfinite(out[k]), "nonfinite logit");
-            }
-            next = llama_token(std::max_element(out, out + vocab) - out);
-            free.push_back(std::move(job));
-        } else {
-            if (!g) {
-                require(!free.empty(), "missing PC chunk buffer");
-                job = std::move(free.back());
-                free.pop_back();
-            }
-            job.region_id = g;
-            job.pos       = pos;
-            job.n         = n;
-            job.hidden.resize(size_t(n) * dim);
-            std::copy_n(out, job.hidden.size(), job.hidden.data());
-            job.queued_us = ggml_time_us();
-            std::lock_guard<std::mutex> lock(io.io.mutex);
-            io.io.check();
-            io.pending.push_back(std::move(job));
-            io.io.changed.notify_all();
-        }
-        progress[g] += n;
-        if (progress[g] == total) {
-            // All outputs have been materialized. No decode KV survives this one-shot request.
-            llama_synchronize(local.ctx.get());
-            slot.active.reset();
-            const int refill = g + count;
-            owner[g % count] = refill;
-            if (refill < stages) {
-                if (count == 1) {
-                    const auto before = ggml_time_us();
-                    slot.active       = load(refill);
-                    bank_wait_us += ggml_time_us() - before;
-                } else {
-                    slot.loading = std::async(std::launch::async, load, refill);
-                }
-            }
-        }
-    }
-    io.io.finish();
-    require(free.size() == size_t(chunks) && io.inflight == 0 && io.pending.empty() && io.awaiting.empty(),
-            "PC buffers not drained");
-    const auto elapsed = ggml_time_us() - start;
-    fprintf(stderr, "CYCLE_PIPELINE role=pc window=%d peak_inflight=%d buffers=%d transactions=%d\n",
-            window, io.peak_inflight, chunks, transactions);
-    fprintf(stderr,
-            "CYCLE_DONE pc tokens=%d first_id=%d banks=%d prefill_ms=%.3f tps=%.3f "
-            "preload_plus_prefill_ms=%.3f pc_cold_ms=%.3f load_sum_ms=%.3f bank_wait_ms=%.3f\n",
-            total, next, count, elapsed / 1e3, total * 1e6 / elapsed, (preload_us + elapsed) / 1e3,
-            (start - cold_start + elapsed) / 1e3, load_us / 1e3, bank_wait_us / 1e3);
+    cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
+                  chunk, tokens, ref.get(), ggml_time_us(), cold_start, preload_us, load_us);
     return 0;
 }
