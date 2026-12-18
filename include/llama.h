@@ -341,6 +341,7 @@ extern "C" {
         // Fixed cycle: start of an intermediate interval ending at positive split.
         int32_t dual_region_begin;
         bool dual_pc_region;
+        bool dual_htp_round_robin; // stripe local layers across the ordered HTP devices
         // Caller-owned CUDA weight slot, exclusively leased through model destruction.
         ggml_backend_buffer_t * dual_weight_bank;
     };

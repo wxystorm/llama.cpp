@@ -336,3 +336,31 @@ request isolation. The asymmetric CPU check allows a small relative L2
 deviation because changing batch shapes changes floating-point rounding;
 equal-chunk CPU checks retain the original tolerance. Real CUDA/HTP
 performance and compatibility must be validated on target devices.
+
+## RPC-aligned HTP placement (placement-only A/B)
+
+The phone's fixed-cycle modes support `LLAMA_DUAL_HTP_MAPPING=rpc`.
+This matches the old RPC plan-controlled mapping: for zero-based phone
+region rank `p` and layer offset `l`, select HTP `(p + l) % S`, where
+`S` is the session count. Unset or `legacy` retains the previous
+contiguous per-region split and cumulative rotation. The PC command,
+wire protocol, layout, chunks, bank scheduling and timing are unchanged.
+Rebuild the phone executable and libllama together; the existing PC
+executable can be reused. On Termux, before the existing cycle-phone
+or cycle-phone-sweep command:
+
+```sh
+export LLAMA_DUAL_HTP_MAPPING=rpc
+```
+
+Check `CYCLE_HTP_MAPPING mode=rpc sessions=4` and the actual
+`DUAL_LAYER layer=... device=HTP...` records. For the standard 32B
+G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7 layout the expected HTP sequences are
+0,1,2,3; 1,2,3,0; 2,3,0,1,2; 3,0,1,2; 0,1,2,3.
+Use `legacy` and restart the phone for the control experiment.
+The CPU-only mapping regression can be run from the repo root:
+
+```sh
+c++ -std=c++17 tools/dual-llama/htp_mapping_test.cpp -o /tmp/dual-htp-mapping-test
+/tmp/dual-htp-mapping-test
+```

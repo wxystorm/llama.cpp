@@ -15,6 +15,7 @@ static constexpr fd_t invalid_fd = -1;
 #endif
 
 #include "llama.h"
+#include "../../src/llama-dual-placement.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -123,7 +124,7 @@ struct runner {
     bool cycle_pc = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
-           const llama_model * weight_source = nullptr, bool defer_context = false) {
+           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false) {
         const int count = sessions ? sessions : int(ngl > 0);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % sessions) : "CUDA0";
@@ -145,6 +146,7 @@ struct runner {
         mp.dual_region_begin = begin;
         cycle_pc = pc_region;
         mp.dual_pc_region = pc_region;
+        mp.dual_htp_round_robin = sessions > 0 && htp_round_robin;
         mp.dual_weight_bank = bank;
         // The non-mmap loader streams GGUF ranges through pinned upload buffers on CUDA.
         mp.use_mmap = !pc_region;

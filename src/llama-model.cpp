@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-dual-placement.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -2383,7 +2384,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (offset < 0 || offset >= n_gpu_layers) {
                 return {cpu_dev, &pimpl->cpu_buft_list};
             }
-            auto * dev = devices.at(size_t(offset) * devices.size() / n_gpu_layers).dev;
+            const size_t index = llama_dual_layer_device_index(offset, n_gpu_layers, devices.size(),
+                                                               params.dual_htp_round_robin);
+            auto * dev = devices.at(index).dev;
             return {dev, &pimpl->gpu_buft_list.at(dev)};
         }
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
@@ -3853,6 +3856,7 @@ llama_model_params llama_model_default_params() {
         /*.dual_qwen3_split            =*/ 0,
         /*.dual_region_begin           =*/ 0,
         /*.dual_pc_region              =*/ false,
+        /*.dual_htp_round_robin        =*/ false,
         /*.dual_weight_bank            =*/ nullptr,
     };
 

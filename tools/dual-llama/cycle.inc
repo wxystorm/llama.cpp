@@ -637,12 +637,21 @@ static int cycle_run(int argc, char ** argv) {
             slots[i].active = load(i);
         }
     } else {
+        const char * mapping_env = std::getenv("LLAMA_DUAL_HTP_MAPPING");
+        require(!mapping_env || !strcmp(mapping_env, "legacy") || !strcmp(mapping_env, "rpc"),
+                "LLAMA_DUAL_HTP_MAPPING must be legacy or rpc");
+        const bool rpc_mapping = sessions > 0 && mapping_env && !strcmp(mapping_env, "rpc");
+        if (sessions) {
+            fprintf(stderr, "CYCLE_HTP_MAPPING mode=%s sessions=%d\n", rpc_mapping ? "rpc" : "legacy", sessions);
+        }
         int offset = 0;
         for (int i = 0; i < stages - 1; ++i) {
             const auto r = regions[2 * i + 1];
             require(sessions <= r.size(), "sessions must fit every P region");
+            const int rotate = sessions ? llama_dual_phone_region_rotation(i, offset, sessions, rpc_mapping) : 0;
             phone[i] =
-                std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, sessions, r.lo, offset, nullptr, false, nullptr, sweep);
+                std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, sessions, r.lo, rotate,
+                                         nullptr, false, nullptr, sweep, rpc_mapping);
             require(llama_model_n_layer(phone[i]->model.get()) == layers, "layout does not cover model");
             if (sessions) {
                 offset = (offset + r.size()) % sessions;
