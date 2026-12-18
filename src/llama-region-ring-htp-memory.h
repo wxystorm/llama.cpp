@@ -1,10 +1,11 @@
 #pragma once
 
 // Read-only capacity check for Phone-owned Qwen3 Graphless HTP plans.
-// Mirror the RPC server's per-REGION starting session followed by per-LAYER
-// round-robin assignment. The four FastRPC sessions have separate virtual
+// Mirror the RPC server's selected per-Region/per-layer placement.
+// The four FastRPC sessions have separate virtual
 // mappings but draw from the SAME physical Phone RAM.
 #include "llama-region-ring.h"
+#include "../ggml/src/ggml-rpc/phone-htp-placement.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,7 @@ struct htp_memory_limits {
     // Host-side RPC activations and FastRPC staging share Phone RAM too.
     long double shared_host_reserve_bytes = 256.0L * HTP_MEMORY_MIB;
     int session_count = 4;
+    ggml_phone_htp_placement::mode placement = ggml_phone_htp_placement::mode::striped;
     int tokens = 0;
     int kv_start = 0;
     int xp = 0;
@@ -132,10 +134,12 @@ inline bool htp_plan_memory_feasible(
         if (region.layer_begin < 0 || region.layer_end <= region.layer_begin) {
             return finish(htp_memory_reject::INVALID);
         }
-        const size_t first_session = phone_region_rank++ % 4;
+        const size_t first_session = ggml_phone_htp_placement::first_session(
+            limits.placement, phone_region_rank++, usage.phone_layers, limits.session_count);
         for (int l = region.layer_begin; l < region.layer_end; ++l) {
-            const size_t session =
-                (first_session + (size_t) (l - region.layer_begin)) % 4;
+            const size_t session = ggml_phone_htp_placement::layer_session(
+                limits.placement, first_session, l - region.layer_begin,
+                region.layer_end - region.layer_begin, limits.session_count);
             const size_t raw_weight_bytes = layer_bytes(l);
             if (raw_weight_bytes == 0) {
                 return finish(htp_memory_reject::INVALID);

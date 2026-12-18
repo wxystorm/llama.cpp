@@ -13,6 +13,7 @@
 #include "phone-stage-binding-map.h"
 #include "phone-autonomous-policy.h"
 #include "phone-npu-serial-policy.h"
+#include "phone-htp-placement.h"
 #include "phone-npu-serial-executor.h"
 #include "phone-owned-execution-plan.h"
 
@@ -4372,7 +4373,8 @@ static bool ggml_backend_rpc_phone_npu_weight_preload(
         ggml_backend_t backend, uint32_t region,
         uint32_t first_layer, uint32_t layer_count) {
     const bool reset_request =
-        region == UINT32_MAX && first_layer == 0 && layer_count == 0;
+        region == UINT32_MAX && layer_count == 0 &&
+        ggml_phone_htp_placement::valid_reset_code(first_layer);
     if (!backend || !ggml_backend_is_rpc(backend) ||
             (!reset_request &&
              (region >= ggml_phone_owned::k_wire_region_limit ||
@@ -6595,6 +6597,11 @@ private:
     std::mutex phone_npu_plan_mapping_mutex;
     std::unordered_map<uint32_t, int> phone_npu_region_layer;
     std::unordered_map<uint32_t, size_t> phone_npu_region_session;
+    ggml_phone_htp_placement::mode phone_npu_placement =
+        ggml_phone_htp_placement::mode::striped;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> phone_npu_region_range;
+    size_t phone_npu_mapped_layers = 0;
+    uint32_t phone_npu_mapped_end = 0;
     std::unordered_map<uint32_t, size_t> phone_npu_layer_session;
     ggml_phone_owned::registry phone_owned_plans;
     // Canonical PC KV must be bound for EVERY internal NPU layer before
@@ -6621,10 +6628,15 @@ private:
     size_t phone_npu_session_for_region_layer(
             uint32_t region, uint32_t offset) const {
         const auto it = phone_npu_region_session.find(region);
-        return it == phone_npu_region_session.end() ||
-                phone_npu_executors.empty() ?
-            SIZE_MAX :
-            (it->second + offset) % phone_npu_executors.size();
+        if (it == phone_npu_region_session.end()) { return SIZE_MAX; }
+        size_t layers = 0;
+        if (phone_npu_placement == ggml_phone_htp_placement::mode::dual_legacy) {
+            const auto range = phone_npu_region_range.find(region);
+            if (range == phone_npu_region_range.end()) { return SIZE_MAX; }
+            layers = range->second.second;
+        }
+        return ggml_phone_htp_placement::layer_session(
+            phone_npu_placement, it->second, offset, layers, phone_npu_executors.size());
     }
     ggml_phone_npu_serial::full_region_executor *
     phone_npu_executor_for_region_layer(
@@ -6670,9 +6682,9 @@ private:
     std::vector<size_t> phone_npu_sessions_for_region(
             uint32_t region, uint32_t n_layers = 1) const {
         std::vector<size_t> sessions;
-        for (size_t offset = 0;
-                offset < std::min<size_t>(n_layers, phone_npu_executors.size());
-                ++offset) {
+        const size_t scan_count = ggml_phone_htp_placement::lock_scan_count(
+            phone_npu_placement, n_layers, phone_npu_executors.size());
+        for (size_t offset = 0; offset < scan_count; ++offset) {
             const size_t index = phone_npu_session_for_region_layer(
                 region, static_cast<uint32_t>(offset));
             if (index < phone_npu_backend_locks.size()) {
@@ -8187,7 +8199,15 @@ bool rpc_server::phone_npu_weight_preload(
     // an idle RUN boundary; otherwise independent Plans would gradually
     // exhaust shared phone RAM despite valid per-Plan memory budgets.
     if (phone_npu_plan_controlled && request.region == UINT32_MAX &&
-            request.first_layer == 0 && request.layer_count == 0) {
+            request.layer_count == 0 &&
+            ggml_phone_htp_placement::valid_reset_code(request.first_layer)) {
+        const auto placement = static_cast<ggml_phone_htp_placement::mode>(request.first_layer);
+        if (placement == ggml_phone_htp_placement::mode::dual_legacy &&
+                phone_npu_executors.size() != 4) {
+            GGML_LOG_ERROR("[PHONE_NPU_PLAN] event=RESET status=REJECT"
+                           " reason=DUAL_LEGACY_REQUIRES_FOUR_HTP_SESSIONS\n");
+            return false;
+        }
         {
             std::lock_guard<std::mutex> active_guard(phone_input_mutex);
             if (!phone_input_stream_runs.empty()) {
@@ -8213,13 +8233,18 @@ bool rpc_server::phone_npu_weight_preload(
         }
         phone_npu_serial_regions.clear();
         phone_npu_region_session.clear();
+        phone_npu_region_range.clear();
+        phone_npu_mapped_layers = 0;
+        phone_npu_mapped_end = 0;
+        phone_npu_placement = placement;
         phone_npu_region_layer.clear();
         phone_npu_layer_session.clear();
         GGML_LOG_INFO(
             "[PHONE_NPU_PLAN] event=RESET source=PC_PLAN"
             " sessions=%zu released_weights=%zu"
-            " rpc_visible=CPU status=PASS\n",
-            phone_npu_executors.size(), released);
+            " rpc_visible=CPU mapping=%s status=PASS\n",
+            phone_npu_executors.size(), released,
+            ggml_phone_htp_placement::name(phone_npu_placement));
         return true;
     }
     const char * htp_env = std::getenv("GGML_RPC_PHONE_HTP_ONLY");
@@ -8255,10 +8280,29 @@ bool rpc_server::phone_npu_weight_preload(
             }
         }
         std::lock_guard<std::mutex> guard(phone_npu_plan_mapping_mutex);
+        if (phone_npu_placement == ggml_phone_htp_placement::mode::dual_legacy) {
+            const auto range = std::make_pair(request.first_layer, request.layer_count);
+            const auto existing = phone_npu_region_range.find(request.region);
+            if ((existing != phone_npu_region_range.end() && existing->second != range) ||
+                (existing == phone_npu_region_range.end() &&
+                 request.first_layer < phone_npu_mapped_end)) {
+                GGML_LOG_ERROR("[PHONE_NPU_PLAN] event=MAP status=REJECT"
+                               " region=%u reason=INVALID_DUAL_LEGACY_REGION_ORDER_OR_RANGE\n",
+                               request.region);
+                return false;
+            }
+        }
         if (!phone_npu_serial_regions.count(request.region)) {
-            const size_t index =
-                phone_npu_region_session.size() % phone_npu_executors.size();
+            const size_t index = ggml_phone_htp_placement::first_session(
+                phone_npu_placement, phone_npu_region_session.size(),
+                phone_npu_mapped_layers, phone_npu_executors.size());
             phone_npu_region_session.emplace(request.region, index);
+            if (phone_npu_placement == ggml_phone_htp_placement::mode::dual_legacy) {
+                phone_npu_region_range.emplace(request.region,
+                    std::make_pair(request.first_layer, request.layer_count));
+                phone_npu_mapped_layers += request.layer_count;
+                phone_npu_mapped_end = request.first_layer + request.layer_count;
+            }
             phone_npu_serial_regions.insert(request.region);
             GGML_LOG_INFO(
                 "[PHONE_NPU_PLAN] event=MAP source=PC_EARLY_WEIGHTS"
@@ -8387,6 +8431,16 @@ bool rpc_server::phone_owned_plan_register(
                        " region=%u reason=%s\n",
                        plan.run_id, plan.region, reason);
         return false;
+    }
+    if (phone_npu_placement == ggml_phone_htp_placement::mode::dual_legacy) {
+        const auto range = phone_npu_region_range.find(plan.region);
+        if (range == phone_npu_region_range.end() ||
+            range->second.first != plan.layer ||
+            range->second.second != ggml_phone_owned::layer_count(plan)) {
+            GGML_LOG_ERROR("[PHONE_OWNED_PLAN] event=REJECT region=%u"
+                           " reason=DUAL_LEGACY_PRELOAD_RANGE_MISMATCH\n", plan.region);
+            return false;
+        }
     }
     std::vector<ggml_phone_owned::region_plan> child_plans;
     for (uint32_t offset = 0;
@@ -8597,9 +8651,11 @@ bool rpc_server::phone_owned_plan_register(
         }
         GGML_LOG_INFO(
             "[PHONE_NPU_SERIAL] event=REGION_CHAIN_READY"
-            " region=%u first_layer=%u layers=%zu session_policy=STRIPED"
+            " region=%u first_layer=%u layers=%zu session_policy=%s"
             " wall_ms=%.3f status=READY\n",
             plan.region, plan.layer, child_plans.size(),
+            phone_npu_placement == ggml_phone_htp_placement::mode::dual_legacy ?
+                "DUAL_LEGACY" : "STRIPED",
             (ggml_time_us() - begin_us) / 1000.0);
     }
     // Optional Phone-local Qwen3 graph construction check. No RPC graph is
@@ -10245,7 +10301,8 @@ void rpc_server::phone_auto_compute_loop() {
                 found_plan ? ggml_phone_owned::layer_count(chain_plan) : 0u,
                 req.key.chunk, req.n_tokens,
                 found_plan && ggml_phone_owned::layer_count(chain_plan) > 1 ?
-                    "HTP_STRIPED" : phone_npu_name_for_region(req.key.region),
+                    (phone_npu_placement == ggml_phone_htp_placement::mode::dual_legacy ?
+                        "HTP_DUAL_LEGACY" : "HTP_STRIPED") : phone_npu_name_for_region(req.key.region),
                 profile.input_read_ms, profile.input_upload_ms,
                 profile.htp_compute_ms, profile.output_copy_ms,
                 ok ? "PASS" : "FAIL",

@@ -10931,6 +10931,11 @@ static bool llama_hybrid_region_ring_planner_evaluate(
             " status=SKIPPED\n");
     }
     llama_ring_planner::htp_memory_limits htp_limits;
+    if (!ggml_phone_htp_placement::parse(
+            std::getenv("LLAMA_REGION_RING_HTP_MAPPING"), htp_limits.placement)) {
+        LLAMA_LOG_ERROR("[REGION_RING_HTP_MAPPING] status=REJECT reason=INVALID_MODE\n");
+        return false;
+    }
     if (have_layer_weights) {
         const auto planner_layer_bytes =
             [&profile, weight_fallback](int l) -> size_t {

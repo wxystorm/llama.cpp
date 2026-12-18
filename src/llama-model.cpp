@@ -27,6 +27,7 @@
 //新加的
 #include "../ggml/src/ggml-impl.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "../ggml/src/ggml-rpc/phone-htp-placement.h"
 //
 #include <algorithm>
 #include <cassert>
@@ -2194,11 +2195,24 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     std::future<bool> phone_early_weights;
     const char * early_rpc = std::getenv("LLAMA_REGION_RING_PHONE_EARLY_WEIGHT_RPC");
     const char * htp_only = std::getenv("LLAMA_REGION_RING_PHONE_HTP_ONLY");
-    if (early_rpc && *early_rpc &&
+    ggml_phone_htp_placement::mode htp_placement;
+    if (!ggml_phone_htp_placement::parse(
+            std::getenv("LLAMA_REGION_RING_HTP_MAPPING"), htp_placement)) {
+        throw std::runtime_error("LLAMA_REGION_RING_HTP_MAPPING must be striped or dual_legacy");
+    }
+    const bool early_weights_enabled = early_rpc && *early_rpc &&
             htp_only && std::strcmp(htp_only, "1") == 0 &&
             (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_LLAMA) &&
             !hybrid_ring_plan_layout.empty() &&
-            std::strchr(early_rpc, ',') == nullptr) {
+            std::strchr(early_rpc, ',') == nullptr;
+    const char * plan_controlled_mapping =
+        std::getenv("LLAMA_REGION_RING_PHONE_PLAN_CONTROLLED");
+    if (htp_placement == ggml_phone_htp_placement::mode::dual_legacy &&
+            (!early_weights_enabled || !plan_controlled_mapping ||
+             std::strcmp(plan_controlled_mapping, "1") != 0)) {
+        throw std::runtime_error("dual_legacy HTP mapping requires plan-controlled HTP-only early weights");
+    }
+    if (early_weights_enabled) {
         struct early_phone_region {
             uint32_t index;
             uint32_t begin;
@@ -2217,6 +2231,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 });
             }
         }
+        if (htp_placement == ggml_phone_htp_placement::mode::dual_legacy &&
+                phone_ranges.empty()) {
+            throw std::runtime_error("dual_legacy HTP mapping requires Phone regions");
+        }
         if (!phone_ranges.empty()) {
             const std::string endpoint(early_rpc);
             LLAMA_LOG_INFO(
@@ -2225,7 +2243,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 " execution=CONCURRENT status=RUNNING\n",
                 phone_ranges.size(), endpoint.c_str());
             phone_early_weights = std::async(std::launch::async,
-                [endpoint, phone_ranges]() -> bool {
+                [endpoint, phone_ranges, htp_placement]() -> bool {
                     const int64_t start_us = ggml_time_us();
                     // The remote backend is already discovered by --rpc,
                     // but do not dereference a missing registry on failure.
@@ -2263,7 +2281,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         // Same RPC procedure, reserved reset descriptor.
                         // Clear old HTP weight/graph residency before the
                         // next PC-selected Region list is installed.
-                        if (!preload(rpc.get(), UINT32_MAX, 0, 0)) {
+                        LLAMA_LOG_INFO("[REGION_RING_HTP_MAPPING] mode=%s source=PC_PLAN\n",
+                                       ggml_phone_htp_placement::name(htp_placement));
+                        if (!preload(rpc.get(), UINT32_MAX,
+                                     static_cast<uint32_t>(htp_placement), 0)) {
                             LLAMA_LOG_ERROR(
                                 "[REGION_RING_PHONE_EARLY_WEIGHTS]"
                                 " event=FAIL reason=PHONE_PLAN_EPOCH_RESET\n");

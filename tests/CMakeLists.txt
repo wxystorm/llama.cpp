@@ -359,6 +359,12 @@ set_target_properties(test-region-ring-planner PROPERTIES
 target_include_directories(test-region-ring-planner PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_test(test-region-ring-planner)
 
+# Standalone HTP layer placement A/B (no phone or model required).
+add_executable(test-phone-htp-placement test-phone-htp-placement.cpp)
+target_compile_features(test-phone-htp-placement PRIVATE cxx_std_17)
+target_include_directories(test-phone-htp-placement PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_test(test-phone-htp-placement)
+
 # The Arena return opt-in must not leak into adjacent Phone stages or
 # parallel CPU/GPU workers. The mode test needs no model or live RPC server.
 add_executable(test-meta-phone-full-stream-mode test-meta-phone-full-stream-mode.cpp)
