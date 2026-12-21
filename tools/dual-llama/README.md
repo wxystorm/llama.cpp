@@ -417,3 +417,24 @@ Run the deterministic ranking regression from the repo root:
 c++ -std=c++17 tools/dual-llama/planner_ranking_test.cpp -o /tmp/dual-planner-ranking-test
 /tmp/dual-planner-ranking-test
 ```
+
+### Legacy tail coalescing (optional)
+
+For a fixed-width diagnostic, set both endpoints to
+`LLAMA_DUAL_CHUNK=256` and `LLAMA_DUAL_COALESCE_TAIL=1` before starting
+`cycle-phone` / `cycle-pc`. Both peers use the adjusted width and log
+`CYCLE_TAIL_COALESCE`. The fixed-mode protocol checks that both peers
+enable this option.
+
+For a calibrated sweep, add `--coalesce-tail` to the PC's
+`run_all50.py pc --planner` command. Rebuild both endpoints: calibration
+can now sample width 320, and the PC sends the actual adjusted XG/XP to
+the phone in each request header. The DAG evaluates adjusted widths,
+deduplicates equivalent pairs and retains independent XG/XP.
+The CSV records both requested and runtime widths. Without this option,
+the planner and historical replay retain their previous behavior.
+
+The existing Region Ring rule merges a tail of at most one quarter of
+the requested width by redistributing tokens over the full chunks:
+771 at 256 becomes 257+257+257, and 1855 at 256 becomes seven chunks
+of 265. Larger tails are unchanged.

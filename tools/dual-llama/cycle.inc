@@ -607,6 +607,8 @@ static int cycle_run(int argc, char ** argv) {
     const int                            count      = pc ? number(argv[8], 1, 2) : 0;
     const char * plan_env = std::getenv("LLAMA_DUAL_PLANNER");
     const bool adaptive = sweep && pc && plan_env && !strcmp(plan_env, "1");
+    const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
+    const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
     require(!adaptive || count == 2, "dual DAG requires two banks");
     cycle_profile profile;
     const auto                           cold_start = ggml_time_us();
@@ -670,7 +672,7 @@ static int cycle_run(int argc, char ** argv) {
             const int rotate = sessions ? llama_dual_phone_region_rotation(i, offset, sessions, rpc_mapping) : 0;
             phone[i] =
                 std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, local_sessions, r.lo, rotate,
-                                         nullptr, false, nullptr, sweep, rpc_mapping, sessions);
+                                         nullptr, false, nullptr, sweep || coalesce, rpc_mapping, sessions);
             require(llama_model_n_layer(phone[i]->model.get()) == layers, "layout does not cover model");
             if (sessions) {
                 offset = (offset + r.size()) % sessions;
@@ -691,7 +693,7 @@ static int cycle_run(int argc, char ** argv) {
         require(total > 0 && total <= capacity, "invalid prompt length");
     }
     std::unique_ptr<runner> ref;
-    if (check && !sweep) {
+    if (check && !sweep && !coalesce) {
         ref = std::make_unique<runner>(argv[2], 0, threads, 0);
     }
     connection link;
@@ -699,7 +701,8 @@ static int cycle_run(int argc, char ** argv) {
     int one = 1;
     require(setsockopt(link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
             "cannot set TCP_NODELAY");
-    std::vector<uint32_t> hello = { sweep ? 0x43594333u : 0x43594332u,           uint32_t(dim), uint32_t(vocab), uint32_t(size),
+    std::vector<uint32_t> hello = { sweep ? 0x43594333u : coalesce ? 0x43594334u : 0x43594332u,
+                                    uint32_t(dim), uint32_t(vocab), uint32_t(size),
                                     uint32_t(size >> 32), sweep ? 0u : uint32_t(chunk),         capacity,        uint32_t(regions.size()),
                                     uint32_t(window), uint32_t(total) };
     auto                  peer  = hello;
@@ -718,6 +721,24 @@ static int cycle_run(int argc, char ** argv) {
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
     require(peer == hello, "cycle layout mismatch");
+    if (!sweep && coalesce) {
+        const int requested = chunk;
+        chunk = llama_region_ring_coalesced_chunk_width(total, requested);
+        fprintf(stderr, "CYCLE_TAIL_COALESCE role=%s tokens=%d requested_xg=%d requested_xp=%d xg=%d xp=%d\n",
+                argv[1], total, requested, requested, chunk, chunk);
+        if (!pc) {
+            for (int i = 0; i < stages - 1; ++i) {
+                const auto r = regions[2 * i + 1];
+                phone[i]->initialize(threads, sessions ? r.size() : 0, r.hi);
+            }
+        } else if (check) {
+            ref = std::make_unique<runner>(argv[2], 0, threads, 0);
+        }
+        // Do not charge the adjusted phone context initialization to prefill.
+        uint32_t ready = 1;
+        link.transfer(&ready, sizeof(ready), !pc);
+        require(ready == 1, "invalid coalesced context ready");
+    }
     if (sweep && !pc) {
         int index = 0, previous_xp = 0;
         for (;;) {
@@ -733,7 +754,7 @@ static int cycle_run(int argc, char ** argv) {
             total = int(request[0]);
             chunk = int(request[2]);
             if (sampling) {
-                require(chunk <= 256 && total >= chunk, "invalid calibration shape");
+                require(chunk <= 320 && total >= chunk, "invalid calibration shape");
                 probe_frame(link, chunk, dim, false);
             } else {
                 ++index;
@@ -782,8 +803,11 @@ static int cycle_run(int argc, char ** argv) {
             const int anchor_n = llama_tokenize(llama_model_get_vocab(first.model.get()), anchor.data(),
                                                 int(anchor.size()), tokens.data(), capacity, true, true);
             require(anchor_n >= 32 && anchor_n <= capacity, "invalid calibration anchor");
-            for (int width : {16, 24, 32, 64, 96, 128, 192, 256}) {
-                if (width > anchor_n) { break; }
+            for (int sample_width : {16, 24, 32, 64, 96, 128, 192, 256, 320}) {
+                if (sample_width > 256 && !coalesce) { break; }
+                if (sample_width > anchor_n && !coalesce) { break; }
+                const int width = std::min(sample_width, anchor_n);
+                if (!profile.samples.empty() && width == profile.samples.back().width) { break; }
                 chunk = width;
                 const int n = std::min(anchor_n / width, 4) * width;
                 uint32_t header[] = {uint32_t(n), 0, uint32_t(width)};
@@ -833,15 +857,24 @@ static int cycle_run(int argc, char ** argv) {
             require(total > 0 && total <= capacity, "invalid sweep prompt length");
             double plan_ms = 0, predicted = 0;
             int tried = 0;
+            std::array<int, 2> requested = {request.xg, request.xp};
             if (adaptive) {
                 const auto begin = ggml_time_us();
-                const auto best = profile.choose(regions, total, dim, tried);
+                const auto best = profile.choose(regions, total, dim, tried, coalesce, &requested);
                 plan_ms = (ggml_time_us() - begin)/1e3;
                 chunk = request.xg = best.xg;
                 request.xp = best.xp;
                 predicted = best.wall_ms;
-                fprintf(stderr, "CYCLE_SELECT index=%zu tokens=%d xg=%d xp=%d planner_ms=%.3f predicted_ms=%.3f tried=%d\n",
-                        i+1, total, chunk, request.xp, plan_ms, predicted, tried);
+                fprintf(stderr, "CYCLE_SELECT index=%zu tokens=%d xg=%d xp=%d planner_ms=%.3f predicted_ms=%.3f tried=%d requested_xg=%d requested_xp=%d\n",
+                        i+1, total, chunk, request.xp, plan_ms, predicted, tried, requested[0], requested[1]);
+            }
+            if (coalesce) {
+                if (!adaptive) {
+                    chunk = request.xg = llama_region_ring_coalesced_chunk_width(total, requested[0]);
+                    request.xp = llama_region_ring_coalesced_chunk_width(total, requested[1]);
+                }
+                fprintf(stderr, "CYCLE_TAIL_COALESCE role=pc index=%zu tokens=%d requested_xg=%d requested_xp=%d xg=%d xp=%d\n",
+                        i+1, total, requested[0], requested[1], chunk, request.xp);
             }
             fprintf(stderr, "CYCLE_REQUEST role=pc index=%zu xg=%d xp=%d\n", i + 1, chunk, request.xp);
             if (check) { ref = std::make_unique<runner>(argv[2], 0, threads, 0); }

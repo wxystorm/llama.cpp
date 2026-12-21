@@ -66,7 +66,9 @@ def summarize(row, metrics, index):
             raise ValueError("Invalid prefill")
         return dict(index=index, prompt=row["prompt"], status="PASS", prompt_n=tokens,
                     runtime_layout=row["layout"], runtime_xg=int(metrics["xg"]), runtime_xp=int(metrics["xp"]),
-                    xg=int(metrics["xg"]), xp=int(metrics["xp"]), planner_ms=plan, tried=int(metrics["tried"]),
+                    xg=int(metrics["xg"]), xp=int(metrics["xp"]),
+                    requested_xg=int(metrics.get("requested_xg", metrics["xg"])),
+                    requested_xp=int(metrics.get("requested_xp", metrics["xp"])), planner_ms=plan, tried=int(metrics["tried"]),
                     predicted_ms=float(metrics["predicted_ms"]), prefill_ms=wall, prefill_tps=float(metrics["tps"]),
                     prefill_with_plan_ms=wall + plan, prefill_with_plan_tps=1000*tokens/(wall+plan),
                     preload_plus_prefill_ms=float(metrics["preload_plus_prefill_ms"]),
@@ -94,7 +96,7 @@ def run_pc(a, rows):
     manifest = prepare(out, rows, a.prompts)
     (out / ("jobs.json" if a.planner else "chunk-plan.json")).write_text(json.dumps(rows, indent=2), encoding="utf-8")
     env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
-               LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident), LLAMA_DUAL_SWEEP_DELAY=str(a.delay))
+               LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident), LLAMA_DUAL_SWEEP_DELAY=str(a.delay))
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -107,6 +109,7 @@ def run_pc(a, rows):
             (out / "requests.jsonl").open("w", encoding="utf-8") as records:
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         writer = None
+        selection = {}
         try:
             for line in proc.stdout:
                 log.write(line)
@@ -115,7 +118,9 @@ def run_pc(a, rows):
                 if "CYCLE_SAMPLE " in text or "CYCLE_CALIBRATION " in text:
                     with (out / "profile.jsonl").open("a", encoding="utf-8") as f:
                         f.write(json.dumps(dict(re.findall(r"(\w+)=([^\s]+)", text))) + "\n")
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ")):
+                if "CYCLE_SELECT " in text:
+                    selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
@@ -123,6 +128,13 @@ def run_pc(a, rows):
                 if i >= len(rows):
                     raise RuntimeError("Too many completions")
                 metrics = dict(re.findall(r"(\w+)=([^\s]+)", text))
+                if selection:
+                    if int(selection["index"]) != i + 1:
+                        raise RuntimeError("Planner selection/completion mismatch")
+                    for key in ("requested_xg", "requested_xp"):
+                        if key in selection:
+                            metrics[key] = selection[key]
+                    selection = {}
                 result = summarize(rows[i], metrics, i + 1)
                 results.append(result)
                 if writer is None:
@@ -174,6 +186,7 @@ def main():
     p.add_argument("--history")
     p.add_argument("--layout", default=LAYOUT)
     p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
+    p.add_argument("--coalesce-tail", action="store_true", help="Use legacy small-tail coalescing before DAG selection")
     p.add_argument("--plan", default="chunk-plan.json")
     p.add_argument("--prompts", default=r"E:\llama\datasets\sharegpt\sharegpt50_short")
     p.add_argument("--exe", default="./llama-dual")
@@ -192,6 +205,8 @@ def main():
     a = p.parse_args()
     if a.planner and (a.history or a.mode == "plan" or a.banks != 2):
         p.error("--planner requires a two-bank sweep without --history")
+    if a.coalesce_tail and (not a.planner or a.mode != "pc"):
+        p.error("--coalesce-tail requires pc --planner")
     a.history = a.history or DEFAULT_HISTORY
     if a.mode == "plan":
         Path(a.plan).write_text(json.dumps(load_history(a.history, a.layout), indent=2), encoding="utf-8")

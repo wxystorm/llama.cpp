@@ -23,7 +23,8 @@ struct cycle_profile {
     }
 
     llama_ring_planner::candidate choose(const std::vector<region> & regions, int total, int dim,
-                                         int & tried) const {
+                                         int & tried, bool coalesce = false,
+                                         std::array<int, 2> * requested = nullptr) const {
         using namespace llama_ring_planner;
         model m;
         m.layers = regions.back().hi;
@@ -56,17 +57,23 @@ struct cycle_profile {
         std::vector<int> widths;
         if (total <= 256) { widths = {16, 24}; }
         widths.insert(widths.end(), first_cycle_chunk_candidates.begin(), first_cycle_chunk_candidates.end());
+        std::unordered_set<uint32_t> evaluated;
         for (int xg : widths) {
             if (2*xg > total || xg > samples.back().width) { continue; }
             for (int xp : widths) {
                 if (xp > total || xp > samples.back().width) { continue; }
                 candidate c;
-                c.xg = xg;
-                c.xp = xp;
+                c.xg = coalesce ? llama_region_ring_coalesced_chunk_width(total, xg) : xg;
+                c.xp = coalesce ? llama_region_ring_coalesced_chunk_width(total, xp) : xp;
+                if (c.xg > samples.back().width || c.xp > samples.back().width) { continue; }
+                if (!evaluated.insert((uint32_t(c.xg) << 16) | uint32_t(c.xp)).second) { continue; }
                 c.cycles = int(layout.size()/2);
                 ++tried;
                 if (simulate(m, layout, c) && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
-                    (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) { best = std::move(c); }
+                    (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) {
+                    best = std::move(c);
+                    if (requested) { *requested = {xg, xp}; }
+                }
             }
         }
         require(best.wall_ms > 0, "no dual DAG plan: need >=32 tokens and a valid calibration");
