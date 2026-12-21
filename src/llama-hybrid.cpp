@@ -11726,12 +11726,21 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                     "reason=INVALID_CHUNK_CAP supported=16,24(only_when_short),32,48,64,80,96,112,128,160,192,256\n");
                 return false;
             }
+            // Without CPU stages or bounded slots, XC affects neither the
+            // score nor memory. Keep the first width to preserve tie order.
+            const bool search_xc = locked_model.slot_pool != 0 ||
+                locked_model.fixed_planner_chunk > 0 ||
+                std::any_of(locked_regions.begin(), locked_regions.end(),
+                    [](const auto & region) {
+                        return region.device == llama_region_ring_device::CPU ||
+                            llama_region_ring_stage_is_directional(region.kind);
+                    });
             LLAMA_LOG_ERROR(
                 "[REGION_RING_PLAN_LOCK] event=CHUNK_SEARCH_BOUNDS"
                 " max_xg=%d max_xp=%d short_grid=%d min_width=%d"
-                " policy=AUTOMATIC_UNDER_CAP\n",
+                " policy=AUTOMATIC_UNDER_CAP search_xc=%d\n",
                 max_plan_xg, max_plan_xp, short_chunk_search ? 1 : 0,
-                widths.front());
+                widths.front(), search_xc ? 1 : 0);
             for (const int xg : widths) {
                 if (xg > max_plan_xg || xg > model.tokens) { continue; }
                 // Two-Bank streaming requires at least two GPU chunks for
@@ -11742,6 +11751,7 @@ static bool llama_hybrid_region_ring_planner_evaluate(
                     continue;
                 }
                 for (const int xc : widths) {
+                    if (!search_xc && xc != widths.front()) { break; }
                     if (xc > model.tokens) { continue; }
                     for (const int xp : widths) {
                         // Phone-owned Plan v4 validates chunk_tokens <=
