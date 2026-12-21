@@ -28,6 +28,8 @@ static std::vector<region> parse_layout(const std::string & spec) {
     return regions;
 }
 
+#include "planner.inc"
+
 struct cycle_bank {
     ggml_backend_buffer_t                weights = nullptr;
     std::unique_ptr<runner>              active;
@@ -290,7 +292,7 @@ struct cycle_phone_link {
         }
     }
 
-    void run(std::vector<std::unique_ptr<runner>> & phone) {
+    void run(std::vector<std::unique_ptr<runner>> & phone, std::vector<double> * sample = nullptr) {
         io.start([this] { receive(); }, [this] { send(); });
         std::vector<int> progress(regions);
         for (int left = transactions; left; --left) {
@@ -311,6 +313,9 @@ struct cycle_phone_link {
                     "queue_ms=%.3f copy_ms=%.3f\n", job.region_id, job.pos, job.n, (end - begin) / 1e3,
                     (long long) begin, (long long) end, (begin - job.received_us) / 1e3,
                     (job.queued_us - end) / 1e3);
+            if (sample && job.n == uint32_t(chunk)) {
+                sample->at(job.region_id) += std::max<int64_t>(1, end - begin) / 1e3;
+            }
             progress[job.region_id] += job.n;
 
             lock.lock();
@@ -354,7 +359,8 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
                           Load load, int count, int stages, int threads, bool cuda, int window,
                           int dim, int vocab, int total, int xp, std::vector<llama_token> & tokens,
                           runner * ref, int64_t start, int64_t cold_start, int64_t preload_us,
-                          int64_t & load_us) {
+                          int64_t & load_us, std::vector<double> * sample = nullptr,
+                          double plan_ms = 0, double predicted = 0, int tried = 0) {
     const int chunks = (total + xp - 1) / xp;
     const int transactions = (stages - 1) * chunks;
     std::vector<int> progress(stages);
@@ -455,6 +461,9 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         }
         const auto begin = ggml_time_us();
         float *    out   = local.run(pos, n, g ? nullptr : tokens.data() + pos, g ? (equal_chunks ? job.hidden.data() : input.data()) : nullptr, !last);
+        if (sample && n == chunk) {
+            sample->at(2*g) += std::max<int64_t>(1, ggml_time_us() - begin) / 1e3;
+        }
         fprintf(stderr, "CYCLE_PC g=%d bank=%d pos=%d n=%d begin_us=%lld end_us=%lld\n", g, g % count, pos, n,
                 (long long) begin, (long long) ggml_time_us());
         if (last) {
@@ -533,14 +542,16 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             std::all_of(io.ready.begin(), io.ready.end(), [](const auto & q) { return q.empty(); }) &&
             std::all_of(assembling.begin(), assembling.end(), [](const auto & p) { return !p.n; }),
             "PC buffers not drained");
+    if (sample) { return; }
     const auto elapsed = ggml_time_us() - start;
     fprintf(stderr, "CYCLE_PIPELINE role=pc window=%d peak_inflight=%d buffers=%d transactions=%d\n",
             window, io.peak_inflight, int(free.size()), transactions);
     fprintf(stderr,
             "CYCLE_DONE pc tokens=%d first_id=%d banks=%d prefill_ms=%.3f tps=%.3f "
-            "preload_plus_prefill_ms=%.3f pc_cold_ms=%.3f load_sum_ms=%.3f bank_wait_ms=%.3f xg=%d xp=%d\n",
+            "preload_plus_prefill_ms=%.3f pc_cold_ms=%.3f load_sum_ms=%.3f bank_wait_ms=%.3f xg=%d xp=%d "
+            "planner_ms=%.3f predicted_ms=%.3f tried=%d\n",
             total, next, count, elapsed / 1e3, total * 1e6 / elapsed, (preload_us + elapsed) / 1e3,
-            (start - cold_start + elapsed) / 1e3, load_us / 1e3, bank_wait_us / 1e3, chunk, xp);
+            (start - cold_start + elapsed) / 1e3, load_us / 1e3, bank_wait_us / 1e3, chunk, xp, plan_ms, predicted, tried);
 }
 
 struct sweep_request {
@@ -583,7 +594,7 @@ static int cycle_run(int argc, char ** argv) {
             "PROMPT [--check]; use cycle-pc-sweep MANIFEST and cycle-phone-sweep for persistent requests");
     const char * chunk_env = std::getenv("LLAMA_DUAL_CHUNK");
     chunk = !sweep && chunk_env ? number(chunk_env, 1, capacity) : 128;
-    const auto requests = sweep && pc ? read_sweep(argv[9]) : std::vector<sweep_request>{};
+    auto requests = sweep && pc ? read_sweep(argv[9]) : std::vector<sweep_request>{};
     fprintf(stderr, "CYCLE_CHUNK size=%d\n", chunk);
     const char * window_env = std::getenv("LLAMA_DUAL_WINDOW");
     const int window = window_env ? number(window_env, 1, 16) : 4;
@@ -594,10 +605,16 @@ static int cycle_run(int argc, char ** argv) {
     const bool cuda     = pc && !strcmp(argv[7], "cuda");
     require(!pc || cuda || !strcmp(argv[7], "cpu"), "expected cpu or cuda");
     const int                            count      = pc ? number(argv[8], 1, 2) : 0;
+    const char * plan_env = std::getenv("LLAMA_DUAL_PLANNER");
+    const bool adaptive = sweep && pc && plan_env && !strcmp(plan_env, "1");
+    require(!adaptive || count == 2, "dual DAG requires two banks");
+    cycle_profile profile;
     const auto                           cold_start = ggml_time_us();
     int64_t                              load_us    = 0;
     const int                            stages     = int(regions.size() / 2) + 1;
     const int                            layers     = regions.back().hi;
+    profile.refill_ms.resize(stages);
+    bool calibrating = adaptive;
     std::vector<std::unique_ptr<runner>> phone(stages - 1);
     std::mutex                           loader;
     // Sources outlive the leased GPU Banks and their asynchronous uploads.
@@ -627,6 +644,7 @@ static int cycle_run(int argc, char ** argv) {
         require(slot.weights, "missing weight bank");
         const auto end = ggml_time_us();
         load_us += end - start;
+        if (calibrating) { profile.refill_ms[g] = std::max<int64_t>(1, end - start) / 1e3; }
         fprintf(stderr, "CYCLE_LOAD g=%d bank=%d layers=%d..%d begin_us=%lld end_us=%lld load_ms=%.3f bytes=%zu\n", g,
                 g % count, r.lo, r.hi - 1, (long long) start, (long long) end, (end - start) / 1e3,
                 ggml_backend_buffer_get_size(slot.weights));
@@ -647,11 +665,12 @@ static int cycle_run(int argc, char ** argv) {
         int offset = 0;
         for (int i = 0; i < stages - 1; ++i) {
             const auto r = regions[2 * i + 1];
-            require(sessions <= r.size(), "sessions must fit every P region");
+            // Short regions use a subset of the globally rotated HTP devices.
+            const int local_sessions = std::min(sessions, r.size());
             const int rotate = sessions ? llama_dual_phone_region_rotation(i, offset, sessions, rpc_mapping) : 0;
             phone[i] =
-                std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, sessions, r.lo, rotate,
-                                         nullptr, false, nullptr, sweep, rpc_mapping);
+                std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, local_sessions, r.lo, rotate,
+                                         nullptr, false, nullptr, sweep, rpc_mapping, sessions);
             require(llama_model_n_layer(phone[i]->model.get()) == layers, "layout does not cover model");
             if (sessions) {
                 offset = (offset + r.size()) % sessions;
@@ -708,12 +727,19 @@ static int cycle_run(int argc, char ** argv) {
                 require(!request[1] && !request[2], "invalid sweep stop");
                 break;
             }
-            require(request[0] <= capacity && request[1] > 0 && request[1] <= capacity &&
+            const bool sampling = request[1] == 0; // reserved calibration header
+            require(request[0] <= capacity && request[1] <= capacity &&
                     request[2] > 0 && request[2] <= capacity, "invalid sweep request");
             total = int(request[0]);
             chunk = int(request[2]);
+            if (sampling) {
+                require(chunk <= 256 && total >= chunk, "invalid calibration shape");
+                probe_frame(link, chunk, dim, false);
+            } else {
+                ++index;
+            }
             fprintf(stderr, "CYCLE_REQUEST role=phone index=%d tokens=%d xg=%u xp=%d\n",
-                    ++index, total, request[1], chunk);
+                    index, total, request[1], chunk);
             const auto setup = ggml_time_us();
             if (chunk != previous_xp) {
                 for (auto & runner : phone) { runner->ctx.reset(); }
@@ -732,7 +758,14 @@ static int cycle_run(int argc, char ** argv) {
             previous_xp = chunk;
             const int transactions = (stages - 1) * ((total + chunk - 1) / chunk);
             cycle_phone_link transport(link, dim, total, stages - 1, window, transactions);
-            transport.run(phone);
+            std::vector<double> sample(stages - 1);
+            transport.run(phone, sampling ? &sample : nullptr);
+            if (sampling) {
+                link.transfer(sample.data(), sample.size()*sizeof(double), true);
+                for (auto & r : phone) { r->ctx.reset(); }
+                previous_xp = 0;
+                continue;
+            }
             fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         }
         fprintf(stderr, "CYCLE_SWEEP_DONE role=phone requests=%d\n", index);
@@ -741,12 +774,51 @@ static int cycle_run(int argc, char ** argv) {
     if (sweep) {
         const char * delay_env = std::getenv("LLAMA_DUAL_SWEEP_DELAY");
         const int delay = delay_env ? number(delay_env, 0, 120) : 5;
+        if (adaptive) {
+            const auto calibration = ggml_time_us();
+            std::vector<double> refill_sum(stages);
+            int64_t last_preload = 0;
+            const auto & anchor = requests.front().prompt;
+            const int anchor_n = llama_tokenize(llama_model_get_vocab(first.model.get()), anchor.data(),
+                                                int(anchor.size()), tokens.data(), capacity, true, true);
+            require(anchor_n >= 32 && anchor_n <= capacity, "invalid calibration anchor");
+            for (int width : {16, 24, 32, 64, 96, 128, 192, 256}) {
+                if (width > anchor_n) { break; }
+                chunk = width;
+                const int n = std::min(anchor_n / width, 4) * width;
+                uint32_t header[] = {uint32_t(n), 0, uint32_t(width)};
+                link.transfer(header, sizeof(header), true);
+                const double net = probe_frame(link, width, dim, true);
+                std::vector<double> times(regions.size()), remote(stages - 1);
+                cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window,
+                              dim, vocab, n, width, tokens, nullptr, ggml_time_us(), 0, 0, load_us, &times);
+                link.transfer(remote.data(), remote.size()*sizeof(double), false);
+                for (int j = 0; j < stages - 1; ++j) { times[2*j+1] = remote[j]; }
+                for (size_t j = 0; j < times.size(); ++j) {
+                    times[j] /= n / width;
+                    require(std::isfinite(times[j]) && times[j] > 0, "invalid calibration");
+                    fprintf(stderr, "CYCLE_SAMPLE region=%zu width=%d chunks=%d compute_ms=%.6f link_ms=%.6f refill_ms=%.6f\n",
+                            j, width, n/width, times[j], net, j%2 ? 0.0 : profile.refill_ms[j/2]);
+                }
+                for (int j = 0; j < stages; ++j) { refill_sum[j] += profile.refill_ms[j]; }
+                profile.samples.push_back({width, net, std::move(times)});
+                load_us = 0;
+                for (int b = 0; b < count; ++b) { slots[b].active = load(b); }
+                last_preload = load_us;
+            }
+            calibrating = false;
+            for (int j = 0; j < stages; ++j) {
+                profile.refill_ms[j] = refill_sum[j] / profile.samples.size();
+            }
+            fprintf(stderr, "CYCLE_CALIBRATION samples=%zu elapsed_ms=%.3f\n",
+                    profile.samples.size(), (ggml_time_us() - calibration)/1e3);
+            load_us = last_preload;
+        }
         for (size_t i = 0; i < requests.size(); ++i) {
-            const auto & request = requests[i];
+            auto & request = requests[i];
             chunk = request.xg;
-            const auto request_start = i ? ggml_time_us() : cold_start;
-            fprintf(stderr, "CYCLE_REQUEST role=pc index=%zu xg=%d xp=%d\n", i + 1, chunk, request.xp);
-            auto request_preload = preload_us;
+            const auto request_start = (i || adaptive) ? ggml_time_us() : cold_start;
+            auto request_preload = adaptive ? load_us : preload_us;
             if (i) {
                 load_us = 0;
                 const auto begin = ggml_time_us();
@@ -759,12 +831,25 @@ static int cycle_run(int argc, char ** argv) {
             total = llama_tokenize(llama_model_get_vocab(slots[0].active->model.get()), request.prompt.data(),
                                    int(request.prompt.size()), tokens.data(), capacity, true, true);
             require(total > 0 && total <= capacity, "invalid sweep prompt length");
+            double plan_ms = 0, predicted = 0;
+            int tried = 0;
+            if (adaptive) {
+                const auto begin = ggml_time_us();
+                const auto best = profile.choose(regions, total, dim, tried);
+                plan_ms = (ggml_time_us() - begin)/1e3;
+                chunk = request.xg = best.xg;
+                request.xp = best.xp;
+                predicted = best.wall_ms;
+                fprintf(stderr, "CYCLE_SELECT index=%zu tokens=%d xg=%d xp=%d planner_ms=%.3f predicted_ms=%.3f tried=%d\n",
+                        i+1, total, chunk, request.xp, plan_ms, predicted, tried);
+            }
+            fprintf(stderr, "CYCLE_REQUEST role=pc index=%zu xg=%d xp=%d\n", i + 1, chunk, request.xp);
             if (check) { ref = std::make_unique<runner>(argv[2], 0, threads, 0); }
             uint32_t header[] = { uint32_t(total), uint32_t(chunk), uint32_t(request.xp) };
             const auto start = ggml_time_us();
             link.transfer(header, sizeof(header), true);
             cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
-                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us);
+                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried);
             ref.reset();
             if (i + 1 < requests.size()) {
                 std::this_thread::sleep_for(std::chrono::seconds(delay));

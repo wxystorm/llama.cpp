@@ -2,6 +2,7 @@
 #include "models.h"
 
 #include <cstdlib>
+#include <cstdio>
 
 static int llama_ffn_chunk_count() {
     constexpr int default_chunks = 2;
@@ -87,18 +88,36 @@ void llama_model_llama::load_arch_hparams(llama_model_loader & ml) {
 void llama_model_llama::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+    // Interior cycle regions receive hidden rows directly. Retain the table
+    // on a tied terminal head to support TENSOR_DUPLICATED.
+    const bool skip_embedding = dual_begin() > 0 && (dual_split() > 0 ||
+        (params.dual_pc_region && ml->get_weight("output.weight")));
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab },
+                             skip_embedding ? TENSOR_SKIP : 0);
+
+    // Skip remote blocks (including optional scales and packed QKV) before
+    // creating tensors. Account for them like the loader's TENSOR_SKIP path.
+    if (dual_split()) {
+        for (const auto & entry : ml->weights_map) {
+            int il = -1;
+            if (std::sscanf(entry.first.c_str(), "blk.%d.", &il) == 1 && !owns_block(il)) {
+                ml->size_data -= ggml_nbytes(entry.second.tensor);
+                ++ml->n_created;
+            }
+        }
+    }
 
     // output
-    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-
+    const int skip_head = dual_split() > 0 ? TENSOR_SKIP : 0;
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, skip_head);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED | skip_head);
     // if output is NULL, init from the input tok embed
-    if (output == NULL) {
+    if (!skip_head && output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }
 
     for (int i = 0; i < n_layer; ++i) {
+        if (!owns_block(i)) { continue; }
         auto & layer = layers[i];  //一个层的张量目录
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, 0);
@@ -113,12 +132,12 @@ void llama_model_llama::load_arch_tensors(llama_model_loader &) {
 
         if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
             layer.rope_long  = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_LONG, "weight", i), { n_rot / 2 },
-                                             TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                                             TENSOR_NOT_REQUIRED | (i != dual_begin() ? TENSOR_DUPLICATED : 0));
             layer.rope_short = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_SHORT, "weight", i), { n_rot / 2 },
-                                             TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                                             TENSOR_NOT_REQUIRED | (i != dual_begin() ? TENSOR_DUPLICATED : 0));
         } else {
             layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_rot / 2 },
-                                             TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+                                             TENSOR_NOT_REQUIRED | (i != dual_begin() ? TENSOR_DUPLICATED : 0));
         }
 
         if (n_expert == 0) {
@@ -161,10 +180,12 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     const bool stage_graph       = params.hybrid_layer_end >= 0;
-    const int  layer_begin       = stage_graph ? params.hybrid_layer_begin : 0;
-    const int  layer_end         = stage_graph ? params.hybrid_layer_end : n_layer;
+    const int split = model.dual_split();
+    GGML_ASSERT(!split || !stage_graph);
+    const int  layer_begin       = stage_graph ? params.hybrid_layer_begin : model.dual_begin();
+    const int  layer_end         = stage_graph ? params.hybrid_layer_end : (split > 0 ? split : n_layer);
     const bool hidden_input      = stage_graph && params.hybrid_hidden_input;
-    const bool build_output_head = !stage_graph || params.hybrid_output_head;
+    const bool build_output_head = split <= 0 && (!stage_graph || params.hybrid_output_head);
     const bool embedding_only    = stage_graph && params.hybrid_embedding_only;
     // The final PC head is a legal zero-layer interval: consume the last
     // Region's F32 hidden state and apply only RMSNorm and LM projection.
@@ -177,7 +198,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     GGML_ASSERT(layer_begin >= 0 &&
                 (layer_begin < layer_end || head_only) &&
                 layer_end <= n_layer);
-    GGML_ASSERT(layer_begin == 0 || hidden_input);
+    GGML_ASSERT(layer_begin == 0 || hidden_input || split != 0);
     GGML_ASSERT(!build_output_head || layer_end == n_layer);
     GGML_ASSERT(!hidden_input || (ubatch.token == nullptr && ubatch.embd != nullptr));
     GGML_ASSERT(!embedding_only || (layer_begin == 0 && !hidden_input));
@@ -199,7 +220,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     ggml_tensor * inpL_attn_norm = nullptr;
     llm_graph_qkv inpL_qkv       = { nullptr, nullptr, nullptr };
 
-    inpL = hidden_input ? build_inp_stage() : build_inp_embd(model.tok_embd);
+    inpL = (hidden_input || !model.tok_embd) ? build_inp_stage() : build_inp_embd(model.tok_embd);
 
     if (embedding_only) {
         if (!ggml_is_contiguous(inpL)) {
@@ -568,6 +589,11 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     }
     cur = inpL;
 
+    if (split > 0) {
+        res->t_embd = cur;
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
     if (!build_output_head) {
         res->t_stage_output = cur;
         ggml_build_forward_expand(gf, cur);

@@ -1,4 +1,4 @@
-# Dual llama for dense Qwen3
+# Dual llama for dense Qwen3 and Llama
 
 One process per endpoint, one request per connection. The phone runs token embedding and blocks [0,K) on CPU or HTP. The PC tokenizes raw text, sends token IDs, feeds returned unnormalized FP32 hidden rows into blocks [K,N), and runs the output head and greedy sampling. Both ranks open identical local GGUF files and create independent llama contexts with KV storage filtered to their own blocks. Nonlocal block tensors are skipped. The PC also maps the token embedding table for the standard dual-input graph and tied output support. This is a fixed split, with no ring planner, RPC or async prebuild.
 
@@ -139,7 +139,7 @@ python tools/dual-llama/timing.py pc.log phone.log -o dual-timing.csv
 
 ## Fixed cycle prefill (experimental)
 
-Use the same dense Qwen3 GGUF on both peers. Rebuild both executables and
+Use the same dense Qwen3 or dense llama GGUF on both peers. Rebuild both executables and
 libllama together after this change to llama_model_params. No DSP changes.
 The existing phone/pc commands still use the original single cut.
 Cycle mode has its own protocol, no planner, one prompt (1..2048 tokens),
@@ -171,8 +171,8 @@ Select-String -Path pc-cycle.log -Pattern 'CYCLE_DONE|CYCLE_LOAD|CYCLE_PLAN'
 
 - G and P alternate from G to G and must cover all blocks exactly. The phone
   keeps a runner per P interval, each with its own KV and graph, sharing HTP
-  devices. Use SESSIONS=0 for CPU, otherwise each P must have at least that
-  many layers. Check available RAM and per-session memory. There is no auto-fit.
+  devices. Use SESSIONS=0 for CPU, otherwise each P uses up to SESSIONS
+  devices, rotating within the full session pool even for a single layer. Check available RAM and per-session memory. There is no auto-fit.
 - The PC keeps one or two weight buffers, grows a free buffer on demand,
   and rebuilds the model metadata and context for each interval. CPU mode
   exercises the same bank allocator. CUDA uses the normal non-mmap GGUF
@@ -280,14 +280,14 @@ recreates contexts only when XP changes, and never reuses prompt KV.
 The PC still rebuilds the region contexts as its banks rotate, including
 the initial G0/G1 bank refills before each new request.
 
-The fixed layout is G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7. The bundled
+The default replay layout is G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7. The bundled
 `sharegpt50-historical.csv` preserves the 50 rows from
 `experiments/sharegpt40-20261111/runs/ours-32b-server-plan/per-prompt-details.csv`
 at commit `84cca20460d28c82a90db27dded638c1ed63f093`. Replay **actual_xg and
 actual_xp**, not planner candidates xg/xp; 14 requests have unequal
 chunks. To replay a different original experiment, pass its requests.csv
 with runtime_xg/runtime_xp and runtime_layout (all 50 rows must be PASS).
-No search/planner is invoked in the sweep. The longest anchor is first,
+Historical replay does not invoke the planner. The longest anchor is first,
 then groups 0, 128, 256, 512, and 1024.
 
 Phone (Termux, HTP, from the package directory, with the same environment
@@ -364,3 +364,47 @@ The CPU-only mapping regression can be run from the repo root:
 c++ -std=c++17 tools/dual-llama/htp_mapping_test.cpp -o /tmp/dual-htp-mapping-test
 /tmp/dual-htp-mapping-test
 ```
+
+## Calibrated dual sweep (fixed G/P layout, live XG and XP)
+
+Rebuild both endpoints together. The phone accepts the normal sweep command.
+Use an identical layout on both ends. Example for Qwen3-14B with 40 layers,
+from the Android package directory with working Hexagon libraries:
+
+```sh
+export GGML_HEXAGON_NDEV=4 LLAMA_DUAL_HTP_MAPPING=rpc LLAMA_DUAL_WINDOW=16
+./llama-dual cycle-phone-sweep "$HOME/models/Qwen3-14B-Q4_K_M.gguf" G9,P1,G9,P1,G9,P1,G10 0.0.0.0 50052 6 4
+```
+
+On PC set PHONE_IP to the phone LAN address. Remove --limit 3 for all 50,
+restart the phone and use a fresh output directory.
+
+```powershell
+python tools/dual-llama/run_all50.py pc --planner --layout G9,P1,G9,P1,G9,P1,G10 --exe .\build-dual-cuda\bin\Release\llama-dual.exe --model E:\llama\models\Qwen3-14B-Q4_K_M.gguf --ip $env:PHONE_IP --limit 3 --out out\dual14-smoke
+```
+
+The first prompt supplies calibration prefixes (up to four full chunks per
+width, 16/24/32/64/96/128/192/256). The reserved XG=0 request header starts
+a calibration pass on both peers. Each pass measures real local region calls,
+bank refills and three FP32 frame echoes. It does not count as a benchmark
+request. The phone discards its calibration contexts. Each launch samples
+again. See profile.jsonl and pc.log for raw measurements.
+
+The PC uses the Region Ring event DAG on the exact supplied layout and
+actual prompt length. Two banks and at least 32 tokens are required. Search
+uses the normal grid with 16/24 added for prompts up to 256 tokens and
+2*XG <= tokens. No history CSV is needed. Manifest widths are placeholders
+in planner mode. Read requests.csv for the executed widths and tried count.
+The initial bank reload, calibration and planner time are excluded from
+prefill_ms. Subsequent in-flight refills remain part of prefill. The separate
+prefill_with_plan_ms includes online search. Compare predicted_ms against
+prefill_ms, keeping in mind that per-region samples average over observed KV
+positions and interpolate by width, with the smallest sample used for shorter
+tails. The link model uses half the median RTT per direction and does not model
+window backpressure or duplex contention. Context setup is not separately
+modeled. There is no automatic placement, device memory prediction or 70B
+mmap support in this mode. Check the GGUF architecture (llama or qwen3,
+dense text only) and real device memory before scaling up.
+
+Run `python tools/dual-llama/plan_smoke.py build/bin/llama-dual` for local
+CPU loopback with reference logits on both architectures.

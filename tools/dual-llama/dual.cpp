@@ -15,6 +15,7 @@ static constexpr fd_t invalid_fd = -1;
 #endif
 
 #include "llama.h"
+#include "../../src/llama-region-ring-planner.h"
 #include "../../src/llama-dual-placement.h"
 #include <algorithm>
 #include <cmath>
@@ -124,10 +125,10 @@ struct runner {
     bool cycle_pc = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
-           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false) {
+           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0) {
         const int count = sessions ? sessions : int(ngl > 0);
         for (int i = 0; i < count; ++i) {
-            const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % sessions) : "CUDA0";
+            const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % (session_pool ? session_pool : sessions)) : "CUDA0";
             auto * dev = ggml_backend_dev_by_name(name.c_str());
             if (!dev) {
                 throw std::runtime_error(name + (sessions ?
@@ -153,7 +154,7 @@ struct runner {
         if (pc_region && !ngl) { mp.use_extra_bufts = false; }
         model.reset(weight_source ? llama_dual_model_load_from_resident(path, mp, weight_source) :
                      llama_model_load_from_file(path, mp));
-        require(model != nullptr, "cannot load dense Qwen3");
+        require(model != nullptr, "cannot load dense Qwen3/Llama");
         dim = llama_model_n_embd(model.get());
         vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
         if (!pc_region && !defer_context) { initialize(threads, ngl, split); }

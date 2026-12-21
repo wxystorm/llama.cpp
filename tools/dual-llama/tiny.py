@@ -41,6 +41,11 @@ kv = {
     "tokenizer.ggml.bos_token_id": 1,
     "tokenizer.ggml.eos_token_id": 2,
 }
+arch = sys.argv[3] if len(sys.argv) > 3 else "qwen3"
+if arch not in ("qwen3", "llama"):
+    raise ValueError(arch)
+kv = {k.replace("qwen3.", arch + "."): v for k, v in kv.items()}
+kv["general.architecture"] = arch
 nv = len(kv["tokenizer.ggml.tokens"])
 shapes = {"token_embd": (64, nv), "output_norm": (64,), "output": (64, nv)}
 for i in range(layers):
@@ -49,6 +54,8 @@ for i in range(layers):
         "attn_q_norm": (32,), "attn_k_norm": (32,), "attn_output": (64, 64),
         "ffn_norm": (64,), "ffn_gate": (64, 128), "ffn_up": (64, 128), "ffn_down": (128, 64),
     }.items():
+        if arch == "llama" and name in ("attn_q_norm", "attn_k_norm"):
+            continue
         shapes[f"blk.{i}.{name}"] = shape
 
 header = b"GGUF" + pack("IQQ", 3, len(shapes), len(kv))

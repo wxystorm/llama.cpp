@@ -207,6 +207,8 @@ struct model {
     // measured/proxied host->CUDA transfer time for those bytes.
     std::function<bool(int, int, size_t &)> gpu_region_weight_bytes;
     std::function<bool(size_t, double &)> gpu_weight_h2d_ms;
+    // Optional measured full bank refill for a concrete region.
+    std::function<bool(int, int, double &)> region_refill_ms;
     // APPLY_WIDE GPU budget: fraction of backend-reported free VRAM.
     // CUDA residency additionally charges the two weight Bank peaks, KV,
     // cross-stage Slots, profiled per-Bank compute buffers and miscellaneous
@@ -1454,12 +1456,12 @@ inline bool simulate(const model & m,
         if (m.gpu_weight_streaming && gpu_rank[r] >= 2) {
             size_t bytes = 0;
             double ms = 0.0;
-            if (!m.gpu_region_weight_bytes ||
-                    !m.gpu_weight_h2d_ms ||
-                    !m.gpu_region_weight_bytes(
-                        regions[r].layer_begin, regions[r].layer_end, bytes) ||
-                    !m.gpu_weight_h2d_ms(bytes, ms) ||
-                    !std::isfinite(ms) || ms < 0.0) {
+            const bool measured = m.region_refill_ms ?
+                m.region_refill_ms(regions[r].layer_begin, regions[r].layer_end, ms) :
+                (m.gpu_region_weight_bytes && m.gpu_weight_h2d_ms &&
+                 m.gpu_region_weight_bytes(regions[r].layer_begin, regions[r].layer_end, bytes) &&
+                 m.gpu_weight_h2d_ms(bytes, ms));
+            if (!measured || !std::isfinite(ms) || ms < 0.0) {
                 return reject("WEIGHT_PROFILE_MISSING");
             }
             gpu_weight_load_ms[r] = ms;

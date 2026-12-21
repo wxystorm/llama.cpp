@@ -1,4 +1,4 @@
-"""Replay the historical 50-prompt actual XG/XP plan on persistent dual llama."""
+"""Run ShareGPT50 with calibrated fixed-layout DAG planning or historical replay."""
 import argparse
 import csv
 import json
@@ -14,14 +14,14 @@ DEFAULT_HISTORY = HERE / "sharegpt50-historical.csv"
 EXPECTED = {f"prompt_{g}_{i:02}.txt" for g in (0, 128, 256, 512, 1024) for i in range(1, 11)}
 
 
-def load_history(path):
+def load_history(path, expected_layout=LAYOUT):
     rows = []
     with Path(path).open(encoding="utf-8-sig", newline="") as f:
         for raw in csv.DictReader(f):
             r = {k.lower(): v for k, v in raw.items()}
             name = Path((r.get("prompt_file") or r.get("prompt") or "").replace(chr(92), "/")).name
             layout = r.get("runtime_layout") or r.get("layout")
-            if r.get("status") != "PASS" or layout != LAYOUT or name not in EXPECTED:
+            if r.get("status") != "PASS" or layout != expected_layout or name not in EXPECTED:
                 raise ValueError(f"Invalid historical row (status/layout/name): {name}")
             xg = int(r.get("runtime_xg") or r["actual_xg"])
             xp = int(r.get("runtime_xp") or r["actual_xp"])
@@ -57,6 +57,21 @@ def prepare(out, rows, prompts):
 
 def summarize(row, metrics, index):
     tokens = int(metrics["tokens"])
+    if row.get("adaptive"):
+        if int(metrics["tried"]) < 1 or float(metrics["predicted_ms"]) <= 0:
+            raise ValueError("Missing live DAG selection")
+        wall = float(metrics["prefill_ms"])
+        plan = float(metrics["planner_ms"])
+        if tokens <= 0 or wall <= 0:
+            raise ValueError("Invalid prefill")
+        return dict(index=index, prompt=row["prompt"], status="PASS", prompt_n=tokens,
+                    runtime_layout=row["layout"], runtime_xg=int(metrics["xg"]), runtime_xp=int(metrics["xp"]),
+                    xg=int(metrics["xg"]), xp=int(metrics["xp"]), planner_ms=plan, tried=int(metrics["tried"]),
+                    predicted_ms=float(metrics["predicted_ms"]), prefill_ms=wall, prefill_tps=float(metrics["tps"]),
+                    prefill_with_plan_ms=wall + plan, prefill_with_plan_tps=1000*tokens/(wall+plan),
+                    preload_plus_prefill_ms=float(metrics["preload_plus_prefill_ms"]),
+                    bank_wait_ms=float(metrics["bank_wait_ms"]), load_sum_ms=float(metrics["load_sum_ms"]),
+                    first_id=int(metrics["first_id"]))
     if (int(metrics["xg"]), int(metrics["xp"])) != (row["xg"], row["xp"]):
         raise ValueError("Runtime chunks disagree with historical plan")
     wall = float(metrics["prefill_ms"])
@@ -77,13 +92,13 @@ def run_pc(a, rows):
     out = Path(a.out or ("dual-all50-" + time.strftime("%Y%m%d-%H%M%S"))).resolve()
     out.mkdir(parents=True, exist_ok=False)
     manifest = prepare(out, rows, a.prompts)
-    (out / "chunk-plan.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    env = dict(os.environ, LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
+    (out / ("jobs.json" if a.planner else "chunk-plan.json")).write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
                LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident), LLAMA_DUAL_SWEEP_DELAY=str(a.delay))
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
-    cmd = [a.exe, "cycle-pc-sweep", a.model, LAYOUT, a.ip, str(a.port), str(a.threads or 8), a.backend,
+    cmd = [a.exe, "cycle-pc-sweep", a.model, a.layout, a.ip, str(a.port), str(a.threads or 8), a.backend,
            str(a.banks), str(manifest)]
     print("Output:", out, flush=True)
     print("Command:", subprocess.list2cmdline(cmd), flush=True)
@@ -97,7 +112,10 @@ def run_pc(a, rows):
                 log.write(line)
                 log.flush()
                 text = line.decode("utf-8", errors="replace")
-                if "CYCLE_REQUEST role=pc " in text:
+                if "CYCLE_SAMPLE " in text or "CYCLE_CALIBRATION " in text:
+                    with (out / "profile.jsonl").open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(dict(re.findall(r"(\w+)=([^\s]+)", text))) + "\n")
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
@@ -117,7 +135,7 @@ def run_pc(a, rows):
                 print(f"[{i+1:02d}/{len(rows)}] {result['prompt']} "
                       f"n={result['prompt_n']} XG={result['xg']} XP={result['xp']} "
                       f"{result['prefill_tps']:.3f} tok/s "
-                      f"token_count_match={result['token_count_match']}", flush=True)
+                      f"planner_ms={result.get('planner_ms', 'replay')}", flush=True)
             rc = proc.wait()
             if rc or len(results) != len(rows):
                 raise RuntimeError(f"Failed/incomplete sweep: {len(results)}/{len(rows)}, rc={rc}; see {out/'pc.log'}")
@@ -129,6 +147,14 @@ def run_pc(a, rows):
     stats = []
     for group in ["all"] + groups:
         selected = [r for r in results if group == "all" or r["prompt"].split("_")[1] == group]
+        if a.planner:
+            n = len(selected)
+            total = sum(r["prompt_n"] for r in selected)
+            stats.append(dict(group=group, count=n, mean_tps=sum(r["prefill_tps"] for r in selected)/n,
+                              weighted_tps=1000*total/sum(r["prefill_ms"] for r in selected),
+                              weighted_tps_with_plan=1000*total/sum(r["prefill_with_plan_ms"] for r in selected),
+                              mean_planner_ms=sum(r["planner_ms"] for r in selected)/n))
+            continue
         stats.append(dict(group=group, count=len(selected), token_count_matches=sum(r["token_count_match"] for r in selected),
                           mean_tps=sum(r["prefill_tps"] for r in selected) / len(selected),
                           weighted_tps=1000 * sum(r["prompt_n"] for r in selected) / sum(r["prefill_ms"] for r in selected),
@@ -145,7 +171,9 @@ def run_pc(a, rows):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["plan", "pc", "phone"])
-    p.add_argument("--history", default=str(DEFAULT_HISTORY))
+    p.add_argument("--history")
+    p.add_argument("--layout", default=LAYOUT)
+    p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
     p.add_argument("--plan", default="chunk-plan.json")
     p.add_argument("--prompts", default=r"E:\llama\datasets\sharegpt\sharegpt50_short")
     p.add_argument("--exe", default="./llama-dual")
@@ -162,17 +190,26 @@ def main():
     p.add_argument("--limit", type=int, default=50, choices=range(1, 51))
     p.add_argument("--out")
     a = p.parse_args()
+    if a.planner and (a.history or a.mode == "plan" or a.banks != 2):
+        p.error("--planner requires a two-bank sweep without --history")
+    a.history = a.history or DEFAULT_HISTORY
     if a.mode == "plan":
-        Path(a.plan).write_text(json.dumps(load_history(a.history), indent=2), encoding="utf-8")
+        Path(a.plan).write_text(json.dumps(load_history(a.history, a.layout), indent=2), encoding="utf-8")
         return
     if not a.model:
         p.error("--model required")
     if a.mode == "phone":
         env = dict(os.environ, LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0")
-        subprocess.run([a.exe, "cycle-phone-sweep", a.model, LAYOUT, "0.0.0.0", str(a.port), str(a.threads or 6),
+        subprocess.run([a.exe, "cycle-phone-sweep", a.model, a.layout, "0.0.0.0", str(a.port), str(a.threads or 6),
                         str(a.sessions)], env=env, check=True)
     else:
-        run_pc(a, load_history(a.history)[:a.limit])
+        if a.planner:
+            names = sorted(EXPECTED, key=lambda x: (x != "prompt_1024_10.txt", int(x.split("_")[1]), x))
+            # Manifest widths are ignored when the native planner is enabled.
+            rows = [dict(prompt=name, adaptive=True, layout=a.layout, xg=128, xp=128) for name in names]
+        else:
+            rows = load_history(a.history, a.layout)
+        run_pc(a, rows[:a.limit])
 
 
 if __name__ == "__main__":
