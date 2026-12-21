@@ -17,6 +17,7 @@ static constexpr fd_t invalid_fd = -1;
 #include "llama.h"
 #include "../../src/llama-region-ring-planner.h"
 #include "../../src/llama-dual-placement.h"
+#include "planner-ranking.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

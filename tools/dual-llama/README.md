@@ -393,8 +393,11 @@ again. See profile.jsonl and pc.log for raw measurements.
 The PC uses the Region Ring event DAG on the exact supplied layout and
 actual prompt length. Two banks and at least 32 tokens are required. Search
 uses the normal grid with 16/24 added for prompts up to 256 tokens and
-2*XG <= tokens. No history CSV is needed. Manifest widths are placeholders
-in planner mode. Read requests.csv for the executed widths and tried count.
+2*XG <= tokens. When DAG makespans are equal, prefer equal XG/XP to avoid
+interval assembly, then fewer phone transfer frames and lower combined
+phone compute and transfer service time. No history CSV is needed.
+Manifest widths are placeholders in planner mode. Read requests.csv for
+the executed widths and tried count.
 The initial bank reload, calibration and planner time are excluded from
 prefill_ms. Subsequent in-flight refills remain part of prefill. The separate
 prefill_with_plan_ms includes online search. Compare predicted_ms against
@@ -408,3 +411,9 @@ dense text only) and real device memory before scaling up.
 
 Run `python tools/dual-llama/plan_smoke.py build/bin/llama-dual` for local
 CPU loopback with reference logits on both architectures.
+Run the deterministic ranking regression from the repo root:
+
+```sh
+c++ -std=c++17 tools/dual-llama/planner_ranking_test.cpp -o /tmp/dual-planner-ranking-test
+/tmp/dual-planner-ranking-test
+```

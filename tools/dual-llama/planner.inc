@@ -66,7 +66,7 @@ struct cycle_profile {
                 c.cycles = int(layout.size()/2);
                 ++tried;
                 if (simulate(m, layout, c) && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
-                    (!best.wall_ms || c.wall_ms < best.wall_ms)) { best = std::move(c); }
+                    (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) { best = std::move(c); }
             }
         }
         require(best.wall_ms > 0, "no dual DAG plan: need >=32 tokens and a valid calibration");
