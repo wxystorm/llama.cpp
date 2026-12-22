@@ -35,9 +35,9 @@ static std::vector<llama_token> jup_tokens(runner & r, const std::string & path,
 }
 
 static std::unique_ptr<runner> jup_model(const char * path, int split, int begin, int threads,
-                                         int ngl, int sessions, bool pc, bool mmap, bool head_cuda = false) {
+                                         int ngl, int sessions, bool pc, bool mmap, bool cuda_backend = false) {
     auto r = std::make_unique<runner>(path, split, threads, ngl, sessions, begin, 0, nullptr, pc,
-                                      nullptr, true, false, sessions, pc && mmap, true, head_cuda);
+                                      nullptr, true, false, sessions, pc && mmap, true, cuda_backend);
     r->initialize(threads, ngl, split);
     return r;
 }
@@ -266,7 +266,7 @@ static int jupiter_run(int argc, char ** argv) {
     chunk = maximum;
     std::unique_ptr<runner> cpu, gpu, phone, head, ref;
     if (pc) {
-        if (c) { cpu = jup_model(argv[2], c, 0, threads, 0, 0, true, mmap); }
+        if (c) { cpu = jup_model(argv[2], c, 0, threads, 0, 0, true, mmap, cuda); }
         gpu = jup_model(argv[2], c+g, c, threads, cuda ? g : 0, 0, true, mmap);
         chunk = 1;
         head = jup_model(argv[2], -layers, 0, threads, 0, 0, true, mmap, cuda);

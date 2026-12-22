@@ -22,6 +22,11 @@ It ports the Jupiter experiment from
 - PC CPU and GPU prefix intervals have separate local contexts. This allows
   the historical three-stage schedule without cross-device RPC; the
   two-physical-stage policy runs both intervals sequentially per chunk.
+  With the CUDA backend, the CPU-weight prefix also registers CUDA with
+  zero GPU-resident transformer layers, preserving llama's standard host
+  tensor operation offload, KV offload and host/extra buffer defaults.
+  This is not a custom weight cache. The CPU stage timer includes any
+  operations and transfers actually scheduled on CUDA for that prefix.
   Local CPU/GPU hidden handoff and context graph management can differ from
   the previous single-PC-context executor. Service timers include local
   graph and tensor-host access overhead, not pure HTP/CUDA kernel timers.

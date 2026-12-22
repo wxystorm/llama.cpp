@@ -51,6 +51,11 @@ def test_executor(exe, root, arch, layers, layout, mmap):
             assert pc.stdout.count("cuts=20,22")==1,pc.stdout
             assert pc.stderr.count("CYCLE_CHECK ")==3,pc.stderr[-3000:]
             assert pc.stdout.count("JUPITER_DUAL_SAMPLE ")==3,pc.stdout
+            assert (f"JUPITER_DUAL_PC_MODEL begin=0 end={layout[0]} ngl=0 "
+                    "cuda_backend=0 no_host=0 extra_bufts=1") in pc.stderr
+            assert (f"JUPITER_DUAL_PC_CONTEXT end={layout[0]} ngl=0 "
+                    "op_offload=1 offload_kqv=1") in pc.stderr
+            assert "JUPITER_DUAL_PC_CONTEXT" not in log.read_text(errors="replace")
             if mmap:
                 assert "mmap = false" not in pc.stderr
             print(f"{arch} layers={layers} mmap={mmap}: PASS",flush=True)

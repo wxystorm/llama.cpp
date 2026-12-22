@@ -129,8 +129,8 @@ struct runner {
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
            const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0, bool pc_mmap = false,
-           bool jupiter = false, bool head_cuda = false) {
-        const int count = sessions ? sessions : int(ngl > 0 || head_cuda);
+           bool jupiter = false, bool cuda_backend = false) {
+        const int count = sessions ? sessions : int(ngl > 0 || cuda_backend);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % (session_pool ? session_pool : sessions)) : "CUDA0";
             auto * dev = ggml_backend_dev_by_name(name.c_str());
@@ -145,7 +145,8 @@ struct runner {
         auto mp = llama_model_default_params();
         mp.devices = devices.data();
         mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
-        mp.no_host = true;
+        const bool jupiter_pc = jupiter && pc_region;
+        if (!jupiter_pc) { mp.no_host = true; }
         mp.n_gpu_layers = ngl;
         mp.dual_qwen3_split = split;
         mp.dual_region_begin = begin;
@@ -158,7 +159,11 @@ struct runner {
         require(!pc_mmap || (pc_region && !weight_source && llama_supports_mmap()), "invalid or unsupported PC mmap");
         mp.use_mmap = !pc_region || pc_mmap;
         if (pc_mmap) { mp.use_direct_io = false; mp.use_mlock = false; }
-        if (pc_region && !ngl) { mp.use_extra_bufts = false; }
+        if (pc_region && !ngl && !jupiter_pc) { mp.use_extra_bufts = false; }
+        if (jupiter_pc) {
+            fprintf(stderr, "JUPITER_DUAL_PC_MODEL begin=%d end=%d ngl=%d cuda_backend=%d no_host=%d extra_bufts=%d\n",
+                    begin, split, ngl, count > 0, int(mp.no_host), int(mp.use_extra_bufts));
+        }
         model.reset(weight_source ? llama_dual_model_load_from_resident(path, mp, weight_source) :
                      llama_model_load_from_file(path, mp));
         require(model != nullptr, "cannot load dense Qwen3/Llama");
@@ -174,8 +179,14 @@ struct runner {
         cp.n_threads = cp.n_threads_batch = threads;
         cp.embeddings = split > 0;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        cp.offload_kqv = ngl > 0;
-        if (cycle_pc) { cp.op_offload = false; }
+        if (jupiter_mode && cycle_pc) {
+            // Jupiter retains the default host-weight operation offload policy.
+            fprintf(stderr, "JUPITER_DUAL_PC_CONTEXT end=%d ngl=%d op_offload=%d offload_kqv=%d\n",
+                    split, ngl, int(cp.op_offload), int(cp.offload_kqv));
+        } else {
+            cp.offload_kqv = ngl > 0;
+            if (cycle_pc) { cp.op_offload = false; }
+        }
         if (jupiter_mode) { cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; }
         ctx.reset(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "cannot initialize context");
