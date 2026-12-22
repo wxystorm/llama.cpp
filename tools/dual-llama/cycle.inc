@@ -765,7 +765,7 @@ static int cycle_run(int argc, char ** argv) {
             const auto r = regions[topology.gpu[g]];
             const int split = g + 1 == stages ? -r.lo : r.hi;
             auto m = std::make_shared<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
-                                             &slot.weights, true, canonical[g]->model.get(), false, false, 0, false, false, false, true);
+                                             &slot.weights, true, canonical[g]->model.get(), false, false, 0, false, true);
             require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
             auto * buft = llama_dual_model_bank_type(m->model.get());
             const size_t bytes = llama_dual_model_bank_size(m->model.get());
