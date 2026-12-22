@@ -1,0 +1,3 @@
+source_run,samples,elapsed_ms
+dual-32b-bank-reuse-all50-1,8,25842.503
+dual-32b-bank-reuse-rerun30,8,24158.486
