@@ -246,16 +246,27 @@ no Phone-region weights are added to the cache. Each Bank refill binds the
 next Region model and uploads from CPU-resident tensors rather than reading
 GGUF tensor data again. CUDA uses a dedicated transfer backend with two 32 MiB
 pinned staging slots and events, falling back to synchronous copies when
-unsupported. The existing Region model metadata and Context creation remain.
+unsupported. By default the CPU-resident path also prepares Region model/tensor
+descriptors and fixed copy lists once. It allocates each Bank to its largest
+assigned Region before binding any descriptors, then reuses a single uploader
+(32 MiB x 2 pinned blocks) across Banks. Only Bank contents are re-uploaded;
+non-Bank weights stay loaded. Contexts, KV and graph scratch are still created
+and destroyed on every Region lease. Set `LLAMA_DUAL_BANK_REUSE=0` on the PC
+to restore the previous CPU-resident loader for a controlled A/B test.
+The ordinary mmap and file-read paths never enable this optimization.
 Host RAM must accommodate all G-region weights plus the ordinary compute and
 OS allocations; do not enable on a memory-constrained PC.
 
 - `CYCLE_HOST_CACHE`: one-time CPU preload duration.
+- `CYCLE_BANK_REUSE`, `CYCLE_BANK_PREPARE`, `CYCLE_BANK_CAPACITY`, and
+  `DUAL_BANK_BIND`: one-time preparation and fixed Bank capacities, outside
+  timed prefill. `DUAL_WEIGHT_UPLOADER` reports whether pinned staging is available.
 - `DUAL_WEIGHT_COPY`: host/device bytes, staged bytes, staging copy and total
   transfer wall time for each G region. `staged_bytes=0` with nonzero GPU bytes
   indicates synchronous fallback.
 - `CYCLE_LOAD`: entire Region load/rebind (metadata plus copies). Compare
-  G2 onward separately from initial Bank preload.
+  G2 onward separately from initial Bank preload. With reuse enabled,
+  this measures only refilling already-bound weights and restoring padding.
 - `CYCLE_DONE`: compare `prefill_ms`, `bank_wait_ms`, and
   `preload_plus_prefill_ms` separately; CPU preload is included in the last
   metric, not the timed prefill. The experiment does not assert a speedup
@@ -264,7 +275,12 @@ OS allocations; do not enable on a memory-constrained PC.
 Run the same Prompt, layouts, Bank count and WINDOW with resident mode off
 and on, restarting both peers each time. `smoke.py` covers the CPU copy path
 with both Bank counts, checks numerical results against the unsplit model,
-and verifies the new cache log markers.
+and verifies the new cache log markers. To compare the resident legacy and
+reused paths with fixed chunks and exact logits fingerprints:
+
+```sh
+python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --bank-reuse-ab
+```
 
 ## ShareGPT50 replay: persistent PC + phone (CYC3)
 
@@ -460,7 +476,8 @@ in-flight reloads remain inside.
 Check `CYCLE_WEIGHT_SOURCE mode=MMAP resident=0 mmap=1` and
 `loading model tensors ... (mmap = true, direct_io = false)`
 in the PC log. Do not expect `CYCLE_HOST_CACHE`. Without
-`--mmap` the existing resident/default and file-read paths are unchanged.
+`--mmap` the resident path uses the reusable Bank loader by default;
+file-read remains unchanged.
 
 For Llama 3.3 70B, both endpoints need the identical 80-layer GGUF,
 a memory-fitting fixed G/P layout, and matching HTP support.

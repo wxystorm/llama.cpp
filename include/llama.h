@@ -516,6 +516,22 @@ extern "C" {
               struct llama_model_params   params,
                 const struct llama_model * source);
 
+    // Prepare immutable Region descriptors without allocating/filling the shared Bank.
+    // The CPU source and Bank must outlive the prepared model. Bind once, then refill
+    // only while the Bank is exclusively leased and no previous context is alive.
+    LLAMA_API struct llama_model * llama_dual_model_prepare_from_resident(
+                             const char * path_model,
+                struct llama_model_params params,
+                const struct llama_model * source);
+    LLAMA_API size_t llama_dual_model_bank_size(const struct llama_model * model);
+    LLAMA_API ggml_backend_buffer_type_t llama_dual_model_bank_type(const struct llama_model * model);
+    LLAMA_API bool llama_dual_model_bind_bank(struct llama_model * model, ggml_backend_buffer_t bank);
+
+    struct llama_dual_weight_uploader;
+    LLAMA_API struct llama_dual_weight_uploader * llama_dual_weight_uploader_init(ggml_backend_buffer_type_t buft);
+    LLAMA_API void llama_dual_weight_uploader_free(struct llama_dual_weight_uploader * uploader);
+    LLAMA_API bool llama_dual_model_refill_bank(struct llama_model * model, struct llama_dual_weight_uploader * uploader);
+
     // Load a model from an open FILE pointer
     LLAMA_API struct llama_model * llama_model_load_from_file_ptr(
                                    FILE * file,

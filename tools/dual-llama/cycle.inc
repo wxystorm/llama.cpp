@@ -32,8 +32,9 @@ static std::vector<region> parse_layout(const std::string & spec) {
 
 struct cycle_bank {
     ggml_backend_buffer_t                weights = nullptr;
-    std::unique_ptr<runner>              active;
-    std::future<std::unique_ptr<runner>> loading;
+    std::shared_ptr<runner>              active;
+    std::vector<std::shared_ptr<runner>> prepared;
+    std::future<std::shared_ptr<runner>> loading;
 
     ~cycle_bank() {
         if (loading.valid()) {
@@ -41,6 +42,7 @@ struct cycle_bank {
             loading = {};
         }
         active.reset();
+        prepared.clear();
         if (weights) {
             ggml_backend_buffer_free(weights);
         }
@@ -523,6 +525,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         if (progress[g] == total) {
             // All outputs have been materialized. No decode KV survives this one-shot request.
             llama_synchronize(local.ctx.get());
+            local.ctx.reset();
             slot.active.reset();
             const int refill = g + count;
             owner[g % count] = refill;
@@ -631,7 +634,17 @@ static int cycle_run(int argc, char ** argv) {
         fprintf(stderr, "CYCLE_WEIGHT_SOURCE mode=%s resident=%d mmap=%d\n",
                 pc_mmap ? "MMAP" : resident ? "CPU_RESIDENT" : "FILE_READ", int(resident), int(pc_mmap));
     }
-    cycle_bank                           slots[2];
+    const char * reuse_env = std::getenv("LLAMA_DUAL_BANK_REUSE");
+    require(!reuse_env || !strcmp(reuse_env, "0") || !strcmp(reuse_env, "1"),
+            "LLAMA_DUAL_BANK_REUSE must be 0 or 1");
+    const bool reuse = resident && (!reuse_env || !strcmp(reuse_env, "1"));
+    if (pc) {
+        fprintf(stderr, "CYCLE_BANK_REUSE enabled=%d\n", int(reuse));
+    }
+    // Uploader and canonical CPU sources outlive every Bank and its future.
+    std::unique_ptr<llama_dual_weight_uploader, decltype(&llama_dual_weight_uploader_free)> uploader{
+        nullptr, llama_dual_weight_uploader_free};
+    cycle_bank slots[2];
     if (resident) {
         const auto start = ggml_time_us();
         for (int g = 0; g < stages; ++g) {
@@ -642,15 +655,57 @@ static int cycle_run(int argc, char ** argv) {
         }
         fprintf(stderr, "CYCLE_HOST_CACHE regions=%d preload_ms=%.3f source=CPU_RESIDENT\n", stages, (ggml_time_us() - start) / 1e3);
     }
-    auto                                 load = [&](int g) {
+    if (reuse) {
+        const auto start = ggml_time_us();
+        ggml_backend_buffer_type_t type = nullptr;
+        size_t required[2] = {};
+        for (int b = 0; b < count; ++b) { slots[b].prepared.resize(stages); }
+        for (int g = 0; g < stages; ++g) {
+            auto & slot = slots[g % count];
+            const auto r = regions[2 * g];
+            const int split = g + 1 == stages ? -r.lo : r.hi;
+            auto m = std::make_shared<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
+                                             &slot.weights, true, canonical[g]->model.get(), false, false, 0, false, true);
+            require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
+            auto * buft = llama_dual_model_bank_type(m->model.get());
+            const size_t bytes = llama_dual_model_bank_size(m->model.get());
+            require(buft && bytes && (!type || buft == type), "incompatible prepared Bank buffer type");
+            type = buft;
+            required[g % count] = std::max(required[g % count], bytes);
+            slot.prepared[g] = std::move(m);
+        }
+        for (int b = 0; b < count; ++b) {
+            auto & slot = slots[b];
+            slot.weights = ggml_backend_buft_alloc_buffer(type, required[b]);
+            require(slot.weights, "prepared weight Bank allocation failed; try one bank or smaller G regions");
+            for (auto & m : slot.prepared) {
+                if (m) {
+                    require(llama_dual_model_bind_bank(m->model.get(), slot.weights), "cannot bind prepared Region");
+                }
+            }
+            fprintf(stderr, "CYCLE_BANK_CAPACITY bank=%d bytes=%zu\n", b, ggml_backend_buffer_get_size(slot.weights));
+        }
+        uploader.reset(llama_dual_weight_uploader_init(type));
+        require(uploader != nullptr, "cannot initialize reusable Bank uploader");
+        fprintf(stderr, "CYCLE_BANK_PREPARE regions=%d banks=%d elapsed_ms=%.3f\n",
+                stages, count, (ggml_time_us() - start) / 1e3);
+    }
+    auto load = [&](int g) {
         auto &                      slot  = slots[g % count];
         const auto                  r     = regions[2 * g];
         const int                   split = g + 1 == stages ? -r.lo : r.hi;
         std::lock_guard<std::mutex> lock(loader);
         const auto                  start = ggml_time_us();
-        auto m = std::make_unique<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
-                                          &slot.weights, true, canonical[g] ? canonical[g]->model.get() : nullptr,
-                                          false, false, 0, pc_mmap);
+        std::shared_ptr<runner> m;
+        if (reuse) {
+            m = slot.prepared[g];
+            require(m && !m->ctx, "prepared Region is still in use");
+            require(llama_dual_model_refill_bank(m->model.get(), uploader.get()), "prepared Bank refill failed");
+        } else {
+            m = std::make_shared<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
+                                         &slot.weights, true, canonical[g] ? canonical[g]->model.get() : nullptr,
+                                         false, false, 0, pc_mmap);
+        }
         require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
         require(slot.weights, "missing weight bank");
         const auto end = ggml_time_us();

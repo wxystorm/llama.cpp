@@ -1452,7 +1452,234 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // Borrowed source and Bank: owned by the Cycle runtime, not by this model.
+    const llama_model * dual_source = nullptr;
+    ggml_context * dual_bank_ctx = nullptr;
+    ggml_backend_buffer_type_t dual_bank_buft = nullptr;
+    size_t dual_bank_bytes = 0;
+    ggml_backend_buffer_t dual_bound_bank = nullptr;
+    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> dual_bank_copies;
 };
+
+// One uploader is shared by the serialized Bank loader. The two pinned blocks
+// and events remain live across Regions, calibration samples and requests.
+struct llama_dual_weight_uploader {
+    static constexpr size_t staging_size = 32 * 1024 * 1024;
+    ggml_backend_buffer_type_t buft;
+    ggml_backend_ptr backend;
+    ggml_backend_buffer_ptr buffers[2];
+    ggml_backend_event_ptr events[2];
+    bool async = false;
+
+    explicit llama_dual_weight_uploader(ggml_backend_buffer_type_t type) : buft(type) {
+        auto * dev = ggml_backend_buft_get_device(buft);
+        if (!ggml_backend_buft_is_host(buft) && dev && buft == ggml_backend_dev_buffer_type(dev)) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            if (props.caps.async && props.caps.events && props.caps.host_buffer) {
+                auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+                if (host_buft) {
+                    backend.reset(ggml_backend_dev_init(dev, nullptr));
+                    for (int i = 0; i < 2 && backend; ++i) {
+                        buffers[i].reset(ggml_backend_buft_alloc_buffer(host_buft, staging_size));
+                        events[i].reset(ggml_backend_event_new(dev));
+                    }
+                    async = backend && buffers[0] && buffers[1] && events[0] && events[1] &&
+                            ggml_backend_buffer_get_type(buffers[0].get()) == host_buft &&
+                            ggml_backend_buffer_get_type(buffers[1].get()) == host_buft;
+                }
+            }
+        }
+        if (!async) {
+            for (int i = 0; i < 2; ++i) {
+                events[i].reset();
+                buffers[i].reset();
+            }
+            backend.reset();
+        }
+        LLAMA_LOG_INFO("DUAL_WEIGHT_UPLOADER async=%d pinned_bytes=%zu reuse=1\n",
+                int(async), async ? 2 * staging_size : size_t(0));
+    }
+
+    ~llama_dual_weight_uploader() {
+        if (backend) { ggml_backend_synchronize(backend.get()); }
+    }
+};
+
+void llama_model::dual_prepare_resident(const llama_model * source) {
+    pimpl->dual_source = source;
+}
+
+size_t llama_model::dual_bank_size() const {
+    return pimpl->dual_bank_bytes;
+}
+
+ggml_backend_buffer_type_t llama_model::dual_bank_type() const {
+    return pimpl->dual_bank_buft;
+}
+
+void llama_model::dual_bind_bank(ggml_backend_buffer_t bank) {
+    if (!pimpl->dual_source || !pimpl->dual_bank_ctx || pimpl->dual_bound_bank || !bank ||
+            !params.dual_weight_bank || *params.dual_weight_bank != bank ||
+            ggml_backend_buffer_get_type(bank) != pimpl->dual_bank_buft ||
+            ggml_backend_buffer_get_size(bank) < pimpl->dual_bank_bytes) {
+        throw std::runtime_error("invalid prepared Region Bank binding");
+    }
+
+    // CUDA's allocation hook clears quantized padding. During descriptor-only
+    // binding this would write to overlapping Regions on the default stream.
+    // Defer padding initialization until the exclusive refill instead.
+    ggml_backend_buffer_set_usage(bank, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    auto alloc = ggml_tallocr_new(bank);
+    for (auto * t = ggml_get_first_tensor(pimpl->dual_bank_ctx); t; t = ggml_get_next_tensor(pimpl->dual_bank_ctx, t)) {
+        if (t->view_src || ggml_tallocr_alloc(&alloc, t) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("cannot bind prepared weight Bank tensor");
+        }
+    }
+
+    ggml_backend_buffer_set_usage(bank, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    size_t fixed_bytes = 0;
+    for (auto & entry : pimpl->ctxs_bufs) {
+        auto * ctx = entry.first.get();
+        for (auto * dst = ggml_get_first_tensor(ctx); dst; dst = ggml_get_next_tensor(ctx, dst)) {
+            const auto * src = pimpl->dual_source->get_tensor(dst->name);
+            if (!src || !src->buffer || !ggml_backend_buffer_is_host(src->buffer) || !src->data ||
+                    !dst->buffer || !dst->data || src->type != dst->type ||
+                    !ggml_are_same_shape(src, dst) || !ggml_are_same_stride(src, dst) ||
+                    !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+                throw std::runtime_error(format("incompatible prepared resident tensor '%s'", dst->name));
+            }
+            if (dst->buffer == bank) {
+                pimpl->dual_bank_copies.emplace_back(src, dst);
+            } else {
+                // CPU embeddings (or other non-Bank weights) have their own
+                // persistent buffer and do not need to be copied each request.
+                ggml_backend_tensor_copy(src, dst);
+                fixed_bytes += ggml_nbytes(dst);
+            }
+        }
+    }
+    if (pimpl->dual_bank_copies.empty()) {
+        throw std::runtime_error("empty prepared Bank copy plan");
+    }
+
+    const int end = dual_split() > 0 ? dual_split() : int(hparams.n_layer());
+    for (int il = end - int(n_gpu_layers()); il < end; ++il) {
+        const auto & layer = layers[il];
+        auto * dev = dev_layer(il);
+        int resident = 0;
+        for (auto * w : {layer.wo, layer.ffn_gate, layer.ffn_up, layer.ffn_down}) {
+            if (w && w->buffer && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) == dev) {
+                ++resident;
+            }
+        }
+        LLAMA_LOG_INFO("DUAL_LAYER layer=%d device=%s resident_wo_ffn=%d/4\n", il, ggml_backend_dev_name(dev), resident);
+        if (!resident) {
+            throw std::runtime_error("dual-llama: no Wo/FFN weights on requested device");
+        }
+    }
+    pimpl->dual_bound_bank = bank;
+    LLAMA_LOG_INFO("DUAL_BANK_BIND begin=%d split=%d tensors=%zu required_bytes=%zu fixed_bytes=%zu\n",
+            dual_begin(), dual_split(), pimpl->dual_bank_copies.size(), pimpl->dual_bank_bytes, fixed_bytes);
+}
+
+void llama_model::dual_refill_bank(llama_dual_weight_uploader & staging) {
+    auto * bank = pimpl->dual_bound_bank;
+    if (!bank || !params.dual_weight_bank || *params.dual_weight_bank != bank ||
+            staging.buft != pimpl->dual_bank_buft) {
+        throw std::runtime_error("prepared Region Bank no longer matches its binding");
+    }
+    const int64_t begin_us = ggml_time_us();
+    int64_t stage_us = 0;
+    size_t bytes_total = 0;
+    bool used[2] = {false, false};
+    int slot = 0;
+    for (const auto & pair : pimpl->dual_bank_copies) {
+        auto * src = pair.first;
+        auto * dst = pair.second;
+        const size_t bytes = ggml_nbytes(dst);
+        // A different Region may have overwritten this tensor's quantization
+        // padding. CUDA normally clears it at tensor allocation; restore it
+        // here without reallocating or changing the tensor's address.
+        const size_t alloc_bytes = ggml_backend_buffer_get_alloc_size(bank, dst);
+        if (ggml_is_quantized(dst->type) && alloc_bytes > bytes) {
+            // A temporary byte descriptor describes just the allocated padding
+            // (not part of dst's logical shape). The backend's synchronous
+            // memset prevents a default-stream padding write racing compute.
+            ggml_tensor padding = {};
+            padding.type = GGML_TYPE_I8;
+            padding.buffer = bank;
+            padding.data = static_cast<char *>(dst->data) + bytes;
+            padding.ne[0] = alloc_bytes - bytes;
+            padding.nb[0] = 1;
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                padding.ne[d] = 1;
+                padding.nb[d] = alloc_bytes - bytes;
+            }
+            ggml_backend_tensor_memset(&padding, 0, 0, alloc_bytes - bytes);
+        }
+        if (staging.async) {
+            for (size_t off = 0; off < bytes; ) {
+                const size_t n = std::min(staging.staging_size, bytes - off);
+                if (used[slot]) { ggml_backend_event_synchronize(staging.events[slot].get()); }
+                void * data = ggml_backend_buffer_get_base(staging.buffers[slot].get());
+                const auto stage_begin = ggml_time_us();
+                ggml_backend_tensor_get(src, data, off, n);
+                stage_us += ggml_time_us() - stage_begin;
+                ggml_backend_tensor_set_async(staging.backend.get(), dst, data, off, n);
+                ggml_backend_event_record(staging.events[slot].get(), staging.backend.get());
+                used[slot] = true;
+                slot = 1 - slot;
+                off += n;
+            }
+        } else {
+            ggml_backend_tensor_copy(src, dst);
+        }
+        bytes_total += bytes;
+    }
+    if (staging.async) { ggml_backend_synchronize(staging.backend.get()); }
+    const bool host = ggml_backend_buffer_is_host(bank);
+    LLAMA_LOG_INFO("DUAL_WEIGHT_COPY begin=%d split=%d cpu_bytes=%zu gpu_bytes=%zu staged_bytes=%zu stage_ms=%.3f wall_ms=%.3f source=CPU_RESIDENT reuse=1\n",
+            dual_begin(), dual_split(), host ? bytes_total : size_t(0), host ? size_t(0) : bytes_total,
+            staging.async ? bytes_total : size_t(0), stage_us / 1e3, (ggml_time_us() - begin_us) / 1e3);
+}
+
+size_t llama_dual_model_bank_size(const llama_model * model) { return model->dual_bank_size(); }
+ggml_backend_buffer_type_t llama_dual_model_bank_type(const llama_model * model) { return model->dual_bank_type(); }
+
+bool llama_dual_model_bind_bank(llama_model * model, ggml_backend_buffer_t bank) {
+    try {
+        model->dual_bind_bank(bank);
+        return true;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
+llama_dual_weight_uploader * llama_dual_weight_uploader_init(ggml_backend_buffer_type_t buft) {
+    if (!buft) { return nullptr; }
+    try { return new llama_dual_weight_uploader(buft); }
+    catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+void llama_dual_weight_uploader_free(llama_dual_weight_uploader * uploader) { delete uploader; }
+
+bool llama_dual_model_refill_bank(llama_model * model, llama_dual_weight_uploader * uploader) {
+    if (!uploader) { return false; }
+    try {
+        model->dual_refill_bank(*uploader);
+        return true;
+    } catch (const std::exception & e) {
+        if (uploader->backend) { ggml_backend_synchronize(uploader->backend.get()); }
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
     if (params.tensor_split != nullptr) {
@@ -2757,21 +2984,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!bytes || bytes > ggml_backend_buft_get_max_size(buft)) {
                 throw std::runtime_error("invalid weight bank size");
             }
-            if (bank && (ggml_backend_buffer_get_type(bank) != buft || ggml_backend_buffer_get_size(bank) < bytes)) {
-                ggml_backend_buffer_free(bank);
-                bank = nullptr;
-            }
-            if (!bank) { bank = ggml_backend_buft_alloc_buffer(buft, bytes); }
-            if (!bank) { throw std::runtime_error("weight bank allocation failed, try one bank or smaller G regions"); }
-            ggml_backend_buffer_reset(bank);
-            ggml_backend_buffer_set_usage(bank, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            auto alloc = ggml_tallocr_new(bank);
-            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
-                if (t->view_src || ggml_tallocr_alloc(&alloc, t) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error("cannot bind weight bank tensor");
+            if (pimpl->dual_source) {
+                if (pimpl->dual_bank_ctx) {
+                    throw std::runtime_error("multiple deferred weight Bank contexts");
                 }
+                pimpl->dual_bank_ctx = ctx;
+                pimpl->dual_bank_buft = buft;
+                pimpl->dual_bank_bytes = bytes;
+            } else {
+                if (bank && (ggml_backend_buffer_get_type(bank) != buft || ggml_backend_buffer_get_size(bank) < bytes)) {
+                    ggml_backend_buffer_free(bank);
+                    bank = nullptr;
+                }
+                if (!bank) { bank = ggml_backend_buft_alloc_buffer(buft, bytes); }
+                if (!bank) { throw std::runtime_error("weight bank allocation failed, try one bank or smaller G regions"); }
+                ggml_backend_buffer_reset(bank);
+                ggml_backend_buffer_set_usage(bank, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                auto alloc = ggml_tallocr_new(bank);
+                for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                    if (t->view_src || ggml_tallocr_alloc(&alloc, t) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error("cannot bind weight bank tensor");
+                    }
+                }
+                for (uint32_t idx = 0; idx < ml.files.size(); ++idx) { buf_map.emplace(idx, bank); }
             }
-            for (uint32_t idx = 0; idx < ml.files.size(); ++idx) { buf_map.emplace(idx, bank); }
         } else if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
@@ -2860,6 +3096,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        return true;
+    }
+
+    if (pimpl->dual_source) {
+        if (!pimpl->dual_bank_ctx || ml.dual_weight_source != pimpl->dual_source ||
+                !params.dual_pc_region || !dual_split() || ml.use_mmap ||
+                pimpl->dual_source->arch != arch || pimpl->dual_source->dual_split() != dual_split() ||
+                pimpl->dual_source->dual_begin() != dual_begin) {
+            throw std::runtime_error("invalid prepared resident Bank source");
+        }
+        // All metadata and allocation requirements are now known. The caller
+        // binds this Region only after allocating the maximum size for its Bank.
         return true;
     }
 

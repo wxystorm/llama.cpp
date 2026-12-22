@@ -366,7 +366,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params,
-        const llama_model * dual_weight_source) {
+        const llama_model * dual_weight_source, bool dual_prepare_only) {
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
             params.check_tensors, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
@@ -374,6 +374,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
+        if (dual_prepare_only) {
+            model_ptr->dual_prepare_resident(dual_weight_source);
+        }
 
         bool ok = llama_prepare_model_devices(params, model_ptr.get());
         if (!ok) {
@@ -692,7 +695,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params,
-        const llama_model * dual_weight_source = nullptr) {
+        const llama_model * dual_weight_source = nullptr, bool dual_prepare_only = false) {
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {
@@ -733,7 +736,7 @@ static struct llama_model * llama_model_load_from_file_impl(
         };
     }
 
-    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params, dual_weight_source);
+    const auto [status, model] = llama_model_load(metadata, set_tensor_data, set_tensor_data_ud, path_model, splits, file, params, dual_weight_source, dual_prepare_only);
     GGML_ASSERT(status <= 0);
     if (status < 0) {
         if (status == -1) {
@@ -785,6 +788,16 @@ struct llama_model * llama_dual_model_load_from_resident(
     }
     std::vector<std::string> splits;
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, nullptr, params, source);
+}
+
+struct llama_model * llama_dual_model_prepare_from_resident(
+        const char * path_model, struct llama_model_params params, const llama_model * source) {
+    if (!source || !params.dual_pc_region || !params.dual_weight_bank || params.vocab_only || params.no_alloc || params.use_mmap) {
+        LLAMA_LOG_ERROR("%s: invalid resident Bank parameters\n", __func__);
+        return nullptr;
+    }
+    std::vector<std::string> splits;
+    return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, nullptr, params, source, true);
 }
 
 struct llama_model * llama_model_load_from_splits(

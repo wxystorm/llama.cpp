@@ -11,10 +11,13 @@ import time
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 
 
-def test(exe, model, directory, banks, window):
+def test(exe, model, directory, banks, window, reuse=True, quick=False):
     # Smaller/larger/nondivisible chunks, same-XP reuse, 1-token tail and long prompt.
     shapes = [(24, 48, 65), (32, 75, 73), (48, 96, 167), (32, 96, 190),
               (96, 48, 243), (128, 128, 383), (265, 265, 1853), (32, 96, 190), (32, 96, 190)]
+    layout = "G1,P1,G1,P1,G2,P1,G1,P1,G1,P1,G2" if quick else LAYOUT
+    if quick:
+        shapes[6] = (265, 265, 273)
     manifest = directory / "sweep.tsv"
     lines = []
     for i, (xg, xp, n) in enumerate(shapes):
@@ -28,10 +31,11 @@ def test(exe, model, directory, banks, window):
         listener.bind(("127.0.0.1", 0))
         port = str(listener.getsockname()[1])
     env = dict(os.environ, LLAMA_DUAL_WINDOW=str(window), LLAMA_DUAL_SWEEP_DELAY="0",
-               LLAMA_DUAL_RESIDENT_WEIGHTS="1", LLAMA_DUAL_TIMING="0")
+               LLAMA_DUAL_RESIDENT_WEIGHTS="1", LLAMA_DUAL_TIMING="0",
+               LLAMA_DUAL_BANK_REUSE=str(int(reuse)), LLAMA_DUAL_PLANNER="0")
     phone_path = directory / "phone.log"
     with phone_path.open("wb") as log:
-        phone = subprocess.Popen([exe, "cycle-phone-sweep", str(model), LAYOUT, "127.0.0.1", port, "2", "0"],
+        phone = subprocess.Popen([exe, "cycle-phone-sweep", str(model), layout, "127.0.0.1", port, "2", "0"],
                                  stderr=log, env=env)
         try:
             deadline = time.monotonic() + 30
@@ -39,7 +43,7 @@ def test(exe, model, directory, banks, window):
                 if phone.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError(phone_path.read_text(errors="replace")[-2000:])
                 time.sleep(.05)
-            pc = subprocess.run([exe, "cycle-pc-sweep", str(model), LAYOUT, "127.0.0.1", port, "2",
+            pc = subprocess.run([exe, "cycle-pc-sweep", str(model), layout, "127.0.0.1", port, "2",
                                  "cpu", str(banks), str(manifest), "--check"],
                                 capture_output=True, env=env, timeout=240)
             (directory / "pc.log").write_bytes(pc.stderr)
@@ -51,6 +55,16 @@ def test(exe, model, directory, banks, window):
             assert b"CYCLE_SWEEP_DONE role=pc requests=9" in pc.stderr
             assert pc.stderr.count(b"CYCLE_HOST_CACHE ") == 1
             assert phone_log.count(b"context_reused=1") == 2
+            assert f"CYCLE_BANK_REUSE enabled={int(reuse)}".encode() in pc.stderr
+            if reuse:
+                assert pc.stderr.count(b"DUAL_BANK_BIND ") == 6
+                assert pc.stderr.count(b"DUAL_WEIGHT_UPLOADER ") == 1
+                assert pc.stderr.count(b"CYCLE_BANK_PREPARE ") == 1
+                assert pc.stderr.count(b"CYCLE_BANK_CAPACITY ") == banks
+                assert len(re.findall(rb"DUAL_WEIGHT_COPY [^\n]* reuse=1", pc.stderr)) == 6 * len(shapes)
+            else:
+                assert b"DUAL_BANK_BIND " not in pc.stderr
+                assert b"CYCLE_BANK_PREPARE " not in pc.stderr
             pc_cases = pc.stderr.split(b"CYCLE_REQUEST role=pc ")[1:]
             phone_cases = phone_log.split(b"CYCLE_REQUEST role=phone ")[1:]
             assert len(pc_cases) == len(phone_cases) == len(shapes)
@@ -79,6 +93,7 @@ def test(exe, model, directory, banks, window):
                 print(f"PASS banks={banks} window={window} request={i} tokens={total} XG={xg} XP={xp}", flush=True)
             assert fingerprints[3] == fingerprints[7] == fingerprints[8], "request state leakage"
             print(f"PASS repeated logits exactly match; max relative L2={max_rel:.8g}", flush=True)
+            return fingerprints
         finally:
             if phone.poll() is None:
                 phone.kill()
@@ -90,6 +105,11 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         model = directory / "cycle.gguf"
-        subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "64"], check=True)
+        quick = "--quick" in sys.argv[2:]
+        subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "13" if quick else "64"], check=True)
         for banks, window in ((1, 1), (2, 16)):
-            test(exe, model, directory, banks, window)
+            reused = test(exe, model, directory, banks, window, quick=quick)
+            if "--bank-reuse-ab" in sys.argv[2:]:
+                legacy = test(exe, model, directory, banks, window, reuse=False, quick=quick)
+                assert reused == legacy, "Bank reuse changed logits"
+                print(f"PASS exact legacy/reuse fingerprint parity banks={banks}", flush=True)

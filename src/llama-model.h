@@ -739,6 +739,12 @@ struct llama_model {
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 
+    void dual_prepare_resident(const llama_model * source);
+    size_t dual_bank_size() const;
+    ggml_backend_buffer_type_t dual_bank_type() const;
+    void dual_bind_bank(ggml_backend_buffer_t bank);
+    void dual_refill_bank(llama_dual_weight_uploader & uploader);
+
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
 
