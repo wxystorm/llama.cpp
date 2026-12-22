@@ -100,7 +100,10 @@ void llama_model_llama::load_arch_tensors(llama_model_loader &) {
     if (dual_split()) {
         for (const auto & entry : ml->weights_map) {
             int il = -1;
-            if (std::sscanf(entry.first.c_str(), "blk.%d.", &il) == 1 && !owns_block(il)) {
+            const bool shared_rope = dual_split() == -n_layer &&
+                (entry.first == "rope_freqs.weight" || entry.first == "rope_factors_long.weight" ||
+                 entry.first == "rope_factors_short.weight");
+            if (shared_rope || (std::sscanf(entry.first.c_str(), "blk.%d.", &il) == 1 && !owns_block(il))) {
                 ml->size_data -= ggml_nbytes(entry.second.tensor);
                 ++ml->n_created;
             }
@@ -189,9 +192,9 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     const bool embedding_only    = stage_graph && params.hybrid_embedding_only;
     // The final PC head is a legal zero-layer interval: consume the last
     // Region's F32 hidden state and apply only RMSNorm and LM projection.
-    const bool head_only = stage_graph && layer_begin == n_layer &&
+    const bool head_only = split == -n_layer || (stage_graph && layer_begin == n_layer &&
         layer_end == n_layer && hidden_input && build_output_head &&
-        !embedding_only;
+        !embedding_only);
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
     GGML_ASSERT(n_embd_head == n_rot);

@@ -1647,7 +1647,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         throw std::runtime_error("invalid dual region bounds");
     }
     if (dual_split() && ((arch != LLM_ARCH_QWEN3 && arch != LLM_ARCH_LLAMA) || hparams.n_expert != 0 ||
-                         std::abs(int64_t(dual_split())) >= int64_t(hparams.n_layer()))) {
+                         (std::abs(int64_t(dual_split())) > int64_t(hparams.n_layer()) ||
+                          (dual_split() == int64_t(hparams.n_layer()) && !params.dual_region_begin) ||
+                          (dual_split() == -int64_t(hparams.n_layer()) && !params.dual_pc_region)))) {
         throw std::runtime_error("dual-llama requires dense Qwen3 or Llama and a split inside the model");
     }
 
@@ -2508,7 +2510,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_LLAMA) &&
         !hybrid_layer_modes.empty() &&
         hybrid_layer_modes.back() == llama_hybrid_layer_mode::PC_ONLY;
-    if (phone_final_pc_head || pc_terminal_head) {
+    if (dual_split() == -n_layer_all && params.dual_pc_region && !devices.empty()) {
+        auto * dev = devices.front().dev;
+        pimpl->dev_output = {dev, &pimpl->gpu_buft_list.at(dev)};
+    } else if (phone_final_pc_head || pc_terminal_head) {
         pimpl->dev_output = { cpu_dev, &pimpl->cpu_buft_list };
         LLAMA_LOG_INFO(
             "[%s] event=WEIGHT_PLACEMENT backend=CPU "
@@ -2968,6 +2973,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (dual_split() == -n_layer_all && params.dual_pc_region && !devices.empty()) {
+        auto * dev = devices.front().dev;
+        if (!output || !output->buffer || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) != dev) {
+            throw std::runtime_error("Jupiter: output head is not on requested PC device");
+        }
+        LLAMA_LOG_INFO("JUPITER_DUAL_HEAD backend=%s\n", ggml_backend_dev_name(dev));
+    }
     if (dual_split()) {
         for (int il = dual_end - n_gpu_layers; il < dual_end; ++il) {
             const auto & layer = layers[il];

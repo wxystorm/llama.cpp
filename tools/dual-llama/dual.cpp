@@ -27,6 +27,7 @@ static constexpr fd_t invalid_fd = -1;
 #include <deque>
 #include <future>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <mutex>
 #include <thread>
@@ -124,10 +125,12 @@ struct runner {
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
     int dim, vocab;
     bool cycle_pc = false;
+    bool jupiter_mode = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
-           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0, bool pc_mmap = false) {
-        const int count = sessions ? sessions : int(ngl > 0);
+           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0, bool pc_mmap = false,
+           bool jupiter = false, bool head_cuda = false) {
+        const int count = sessions ? sessions : int(ngl > 0 || head_cuda);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % (session_pool ? session_pool : sessions)) : "CUDA0";
             auto * dev = ggml_backend_dev_by_name(name.c_str());
@@ -147,6 +150,7 @@ struct runner {
         mp.dual_qwen3_split = split;
         mp.dual_region_begin = begin;
         cycle_pc = pc_region;
+        jupiter_mode = jupiter;
         mp.dual_pc_region = pc_region;
         mp.dual_htp_round_robin = sessions > 0 && htp_round_robin;
         mp.dual_weight_bank = bank;
@@ -172,6 +176,7 @@ struct runner {
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         cp.offload_kqv = ngl > 0;
         if (cycle_pc) { cp.op_offload = false; }
+        if (jupiter_mode) { cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; }
         ctx.reset(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "cannot initialize context");
     }
@@ -190,8 +195,12 @@ struct runner {
 };
 
 #include "cycle.inc"
+#include "jupiter.inc"
 
 int run(int argc, char ** argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "jupiter-pc") || !strcmp(argv[1], "jupiter-phone"))) {
+        return jupiter_run(argc, argv);
+    }
     if (argc >= 2 && (!strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-phone") ||
                      !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep"))) {
         return cycle_run(argc, argv);
