@@ -34,10 +34,13 @@ struct cycle_profile {
         m.shared_phone_link = false;
         m.gpu_weight_streaming = true;
         std::vector<llama_region_ring_region> layout;
-        std::vector<int> index(m.layers, -1);
+        std::vector<int> index(m.layers, -1), gpu_rank(m.layers, -1);
+        int gpu_count = 0, phone_count = 0;
         for (size_t i = 0; i < regions.size(); ++i) {
             index[regions[i].lo] = int(i);
-            layout.emplace_back(i % 2 ? device::PHONE : device::GPU, regions[i].lo, regions[i].hi);
+            layout.emplace_back(regions[i].phone ? device::PHONE : device::GPU, regions[i].lo, regions[i].hi);
+            if (regions[i].phone) { ++phone_count; }
+            else { gpu_rank[regions[i].lo] = gpu_count++; }
         }
         // The simulator checks the generic callback but dispatches by exact region.
         m.compute_ms = [](device, int, int, int, double &) { return false; };
@@ -50,7 +53,7 @@ struct cycle_profile {
             return ms > 0;
         };
         m.region_refill_ms = [&](int lo, int, double & ms) {
-            ms = refill_ms.at(index.at(lo)/2);
+            ms = refill_ms.at(gpu_rank.at(lo));
             return ms > 0;
         };
         candidate best;
@@ -67,7 +70,7 @@ struct cycle_profile {
                 c.xp = coalesce ? llama_region_ring_coalesced_chunk_width(total, xp) : xp;
                 if (c.xg > samples.back().width || c.xp > samples.back().width) { continue; }
                 if (!evaluated.insert((uint32_t(c.xg) << 16) | uint32_t(c.xp)).second) { continue; }
-                c.cycles = int(layout.size()/2);
+                c.cycles = phone_count;
                 ++tried;
                 if (simulate(m, layout, c) && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
                     (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) {

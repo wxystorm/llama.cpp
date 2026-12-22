@@ -11,6 +11,7 @@ import time
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 HERE = Path(__file__).resolve().parent
 DEFAULT_HISTORY = HERE / "sharegpt50-historical.csv"
+RUNTIME_ABLATIONS = ("full", "wo-multi-cycle", "wo-async-prefetch", "wo-drain-first")
 EXPECTED = {f"prompt_{g}_{i:02}.txt" for g in (0, 128, 256, 512, 1024) for i in range(1, 11)}
 
 
@@ -97,7 +98,13 @@ def run_pc(a, rows):
     (out / ("jobs.json" if a.planner else "chunk-plan.json")).write_text(json.dumps(rows, indent=2), encoding="utf-8")
     env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
                LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
-               LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay))
+               LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay),
+               LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation)
+    if a.runtime_ablation != "full":
+        (out / "runtime-ablation.json").write_text(json.dumps(dict(
+            mode=a.runtime_ablation, layout=a.layout, history=str(a.history) if not a.planner else None,
+            planner=a.planner, banks=a.banks, resident=a.resident, mmap=a.mmap,
+            coalesce_tail=a.coalesce_tail, window=a.window), indent=2), encoding="utf-8")
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -111,6 +118,7 @@ def run_pc(a, rows):
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         writer = None
         selection = {}
+        mode_verified = a.runtime_ablation == "full"
         try:
             for line in proc.stdout:
                 log.write(line)
@@ -119,12 +127,19 @@ def run_pc(a, rows):
                 if "CYCLE_SAMPLE " in text or "CYCLE_CALIBRATION " in text:
                     with (out / "profile.jsonl").open("a", encoding="utf-8") as f:
                         f.write(json.dumps(dict(re.findall(r"(\w+)=([^\s]+)", text))) + "\n")
+                if "CYCLE_RUNTIME_ABLATION " in text:
+                    mode = dict(re.findall(r"(\w+)=([^\s]+)", text))["mode"]
+                    if mode != a.runtime_ablation:
+                        raise RuntimeError("Runtime ablation mode mismatch")
+                    mode_verified = True
                 if "CYCLE_SELECT " in text:
                     selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ")):
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
+                if not mode_verified:
+                    raise RuntimeError("Native binary did not report runtime ablation; rebuild llama-dual")
                 i = len(results)
                 if i >= len(rows):
                     raise RuntimeError("Too many completions")
@@ -137,6 +152,11 @@ def run_pc(a, rows):
                             metrics[key] = selection[key]
                     selection = {}
                 result = summarize(rows[i], metrics, i + 1)
+                if a.runtime_ablation != "full":
+                    result.update(runtime_ablation=a.runtime_ablation, runtime_layout=a.layout,
+                                  runtime_xg=int(metrics["xg"]), runtime_xp=int(metrics["xp"]))
+                    if not a.planner and not result["token_count_match"]:
+                        raise RuntimeError("Ablation prompt token count differs from Full Cycle")
                 results.append(result)
                 if writer is None:
                     writer = csv.DictWriter(table, fieldnames=list(result))
@@ -185,6 +205,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["plan", "pc", "phone"])
     p.add_argument("--history")
+    p.add_argument("--runtime-ablation", choices=RUNTIME_ABLATIONS, default="full",
+                   help="Opt-in PC runtime ablation; scheduling modes require Full Cycle history")
     p.add_argument("--layout", default=LAYOUT)
     p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
     p.add_argument("--coalesce-tail", action="store_true", help="Use legacy small-tail coalescing before DAG selection")
@@ -205,6 +227,16 @@ def main():
     p.add_argument("--limit", type=int, default=50, choices=range(1, 51))
     p.add_argument("--out")
     a = p.parse_args()
+    if a.runtime_ablation != "full":
+        if a.mode != "pc" or a.banks != 2:
+            p.error("runtime ablation requires PC mode and two banks")
+        if a.runtime_ablation == "wo-multi-cycle":
+            parts = a.layout.split(",")
+            if not a.planner or sum(x.startswith("P") for x in parts) != 1 or not any(
+                    x.startswith("G") and y.startswith("G") for x, y in zip(parts, parts[1:])):
+                p.error("wo-multi-cycle requires --planner and explicit single-cycle GPU windows")
+        elif a.planner or not a.history:
+            p.error("scheduling ablations must replay exact Full Cycle chunks via --history")
     if a.planner and (a.history or a.mode == "plan" or a.banks != 2):
         p.error("--planner requires a two-bank sweep without --history")
     if a.coalesce_tail and (not a.planner or a.mode != "pc"):

@@ -1,6 +1,7 @@
 // Included inside dual.cpp's anonymous namespace. One prefill, dense Qwen3.
 struct region {
     int lo, hi;
+    bool phone = false;
 
     int size() const { return hi - lo; }
 };
@@ -10,23 +11,50 @@ static std::vector<region> parse_layout(const std::string & spec) {
     size_t              i  = 0;
     int                 lo = 0;
     for (;;) {
-        require(i < spec.size() && spec[i++] == (regions.size() % 2 ? 'P' : 'G'), "expected G,P,...,G");
+        require(i < spec.size() && (spec[i] == 'G' || spec[i] == 'P'), "expected G or P region");
+        const bool phone = spec[i++] == 'P';
+        require(!phone || (!regions.empty() && !regions.back().phone), "phone region must follow GPU");
         const auto start = i;
         while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') {
             ++i;
         }
         const int n = number(spec.substr(start, i - start).c_str(), 1, 1024);
         require(lo + n <= 1024, "too many blocks");
-        regions.push_back({ lo, lo + n });
+        regions.push_back({ lo, lo + n, phone });
         lo += n;
         if (i == spec.size()) {
             break;
         }
         require(spec[i++] == ',', "expected comma");
     }
-    require(regions.size() >= 3 && regions.size() % 2, "layout must start and finish on PC");
+    require(regions.size() >= 3 && !regions.front().phone && !regions.back().phone &&
+            std::any_of(regions.begin(), regions.end(), [](const region & r) { return r.phone; }),
+            "layout must start and finish on PC and contain phone layers");
     return regions;
 }
+
+// GPU windows are independent of logical cross-device cycles.
+struct cycle_topology {
+    std::vector<int> gpu, phone, phone_after_gpu, gpu_after_phone;
+    bool local_edges = false;
+
+    explicit cycle_topology(const std::vector<region> & regions) {
+        for (size_t i = 0; i < regions.size(); ++i) {
+            if (regions[i].phone) {
+                phone_after_gpu.back() = int(phone.size());
+                phone.push_back(int(i));
+                gpu_after_phone.push_back(int(gpu.size()));
+            } else {
+                if (i && !regions[i-1].phone) { local_edges = true; }
+                gpu.push_back(int(i));
+                phone_after_gpu.push_back(-1);
+            }
+        }
+        require(!local_edges || phone.size() == 1, "adjacent GPU windows are only supported for single-cycle layout");
+    }
+};
+
+enum class cycle_runtime_mode { full, no_async_prefetch, no_drain_first, no_multi_cycle };
 
 #include "planner.inc"
 
@@ -161,10 +189,11 @@ struct cycle_link {
     int                             inflight = 0, peak_inflight = 0;
     std::deque<packet>              pending, awaiting;
     std::vector<std::deque<packet>> ready;
+    const std::vector<int> &        gpu_after_phone;
     cycle_workers                   io;
 
-    cycle_link(connection & link, size_t count, int window, int transactions) :
-        window(window), transactions(transactions), ready(count), io(link) {
+    cycle_link(connection & link, size_t count, int window, int transactions, const std::vector<int> & gpu_after_phone) :
+        window(window), transactions(transactions), ready(count), gpu_after_phone(gpu_after_phone), io(link) {
         io.start([this] { receive(); }, [this] { send(); });
     }
 
@@ -211,7 +240,8 @@ struct cycle_link {
                     job.region_id, job.pos, (end - job.sent_begin_us) / 1e3);
 
             lock.lock();
-            ready[job.region_id + 1].push_back(std::move(job));
+            job.received_us = end;
+            ready[gpu_after_phone.at(job.region_id)].push_back(std::move(job));
             --inflight;
             io.changed.notify_all();
         }
@@ -357,15 +387,19 @@ static void cycle_check(runner & ref, llama_token * ids, int pos, int n, const f
 }
 
 template<typename Load>
-static void cycle_execute(connection & link, const std::vector<region> & regions, cycle_bank * slots,
+static void cycle_execute(connection & link, const std::vector<region> & regions, const cycle_topology & topology, cycle_bank * slots,
                           Load load, int count, int stages, int threads, bool cuda, int window,
                           int dim, int vocab, int total, int xp, std::vector<llama_token> & tokens,
                           runner * ref, int64_t start, int64_t cold_start, int64_t preload_us,
                           int64_t & load_us, std::vector<double> * sample = nullptr,
-                          double plan_ms = 0, double predicted = 0, int tried = 0) {
+                          double plan_ms = 0, double predicted = 0, int tried = 0,
+                          cycle_runtime_mode mode = cycle_runtime_mode::full) {
     const int chunks = (total + xp - 1) / xp;
-    const int transactions = (stages - 1) * chunks;
+    const int transactions = int(topology.phone.size()) * chunks;
     std::vector<int> progress(stages);
+    const bool fifo = mode == cycle_runtime_mode::no_drain_first;
+    const bool sync_refill = mode == cycle_runtime_mode::no_async_prefetch;
+    std::vector<int64_t> kv_ready(fifo ? stages : 0, start);
     // One buffer per logical chunk, independent of the number of regions.
     // A full region may drain even with a single weight bank.
     std::vector<packet> free;
@@ -381,7 +415,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         if (!free.empty()) { job = std::move(free.back()); free.pop_back(); }
         return job;
     };
-    cycle_link io(link, stages, window, transactions);
+    cycle_link io(link, stages, window, transactions, topology.gpu_after_phone);
     llama_token next         = -1;
     int64_t     bank_wait_us = 0;
     int         owner[]      = { 0, 1 };
@@ -393,6 +427,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             for (;;) {
                 io.io.check();
                 int waiting = -1;
+                int64_t oldest = 0;
                 for (int i = 0; i < stages; ++i) {
                     if (progress[i] == total || owner[i % count] != i) {
                         continue;
@@ -410,10 +445,31 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
                         }
                         continue;
                     }
-                    g = i;
-                    break;
+                    if (!fifo) {
+                        g = i;
+                        break;
+                    }
+                    // Dependencies (including preceding KV commit), not Bank
+                    // ownership, determine a task's place in the FIFO.
+                    int64_t ready_us = kv_ready[i];
+                    if (i) {
+                        for (const auto & src : io.ready[i]) {
+                            if (src.pos + src.n >= uint32_t(end)) {
+                                ready_us = std::max(ready_us, src.received_us);
+                                break;
+                            }
+                        }
+                    }
+                    if (g < 0 || ready_us < oldest) {
+                        g = i;
+                        oldest = ready_us;
+                    }
                 }
                 if (g >= 0) {
+                    if (fifo) {
+                        fprintf(stderr, "CYCLE_FIFO_CLAIM g=%d pos=%d ready_us=%lld\n",
+                                g, progress[g], (long long) oldest);
+                    }
                     break;
                 }
                 if (waiting >= 0) {
@@ -450,12 +506,18 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             }
         }
         auto & slot = slots[g % count];
+        if (sync_refill && !slot.active) {
+            const auto before = ggml_time_us();
+            slot.active = load(g);
+            bank_wait_us += ggml_time_us() - before;
+            fprintf(stderr, "CYCLE_DEMAND_REFILL g=%d bank=%d\n", g, g % count);
+        }
         if (slot.loading.valid()) {
             slot.active = slot.loading.get();
         }
         auto &     local = *slot.active;
         const bool last  = g + 1 == stages;
-        const auto r     = regions[2 * g];
+        const auto r     = regions[topology.gpu[g]];
         const int  pos = progress[g], n = std::min(chunk, total - pos);
         require(!g || !equal_chunks || (job.pos == uint32_t(pos) && job.n == uint32_t(n)), "out-of-order hidden rows");
         if (!local.ctx) {
@@ -464,7 +526,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         const auto begin = ggml_time_us();
         float *    out   = local.run(pos, n, g ? nullptr : tokens.data() + pos, g ? (equal_chunks ? job.hidden.data() : input.data()) : nullptr, !last);
         if (sample && n == chunk) {
-            sample->at(2*g) += std::max<int64_t>(1, ggml_time_us() - begin) / 1e3;
+            sample->at(topology.gpu[g]) += std::max<int64_t>(1, ggml_time_us() - begin) / 1e3;
         }
         fprintf(stderr, "CYCLE_PC g=%d bank=%d pos=%d n=%d begin_us=%lld end_us=%lld\n", g, g % count, pos, n,
                 (long long) begin, (long long) ggml_time_us());
@@ -477,13 +539,31 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             }
             next = llama_token(std::max_element(out, out + vocab) - out);
             if (equal_chunks) { recycle(std::move(job)); }
+        } else if (topology.phone_after_gpu[g] < 0) {
+            // A physical GPU window boundary is a host-local activation
+            // handoff; it never creates a phone transaction.
+            if (!equal_chunks) { job = take(); }
+            else if (!g) {
+                require(!free.empty(), "missing local chunk buffer");
+                job = std::move(free.back());
+                free.pop_back();
+            }
+            job.pos = pos;
+            job.n = n;
+            job.hidden.resize(size_t(n) * dim);
+            std::copy_n(out, job.hidden.size(), job.hidden.data());
+            job.received_us = ggml_time_us();
+            std::lock_guard<std::mutex> lock(io.io.mutex);
+            io.io.check();
+            io.ready[g + 1].push_back(std::move(job));
+            io.io.changed.notify_all();
         } else if (equal_chunks) {
             if (!g) {
                 require(!free.empty(), "missing PC chunk buffer");
                 job = std::move(free.back());
                 free.pop_back();
             }
-            job.region_id = g;
+            job.region_id = topology.phone_after_gpu[g];
             job.pos       = pos;
             job.n         = n;
             job.hidden.resize(size_t(n) * dim);
@@ -499,7 +579,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             while (consumed < n) {
                 if (!dst.n) {
                     dst = take();
-                    dst.region_id = g;
+                    dst.region_id = topology.phone_after_gpu[g];
                     dst.pos = pos + consumed;
                     dst.n = std::min(xp, total - int(dst.pos));
                     dst.hidden.clear();
@@ -522,6 +602,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             }
         }
         progress[g] += n;
+        if (fifo) { kv_ready[g] = ggml_time_us(); }
         if (progress[g] == total) {
             // All outputs have been materialized. No decode KV survives this one-shot request.
             llama_synchronize(local.ctx.get());
@@ -529,7 +610,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             slot.active.reset();
             const int refill = g + count;
             owner[g % count] = refill;
-            if (refill < stages) {
+            if (refill < stages && !sync_refill) {
                 if (count == 1) {
                     const auto before = ggml_time_us();
                     slot.active       = load(refill);
@@ -602,6 +683,21 @@ static int cycle_run(int argc, char ** argv) {
     const char * window_env = std::getenv("LLAMA_DUAL_WINDOW");
     const int window = window_env ? number(window_env, 1, 16) : 4;
     const auto regions  = parse_layout(argv[3]);
+    const cycle_topology topology(regions);
+    const char * mode_env = std::getenv("LLAMA_DUAL_RUNTIME_ABLATION");
+    const std::string mode_name = pc && mode_env ? mode_env : "full";
+    cycle_runtime_mode mode = cycle_runtime_mode::full;
+    if (mode_name == "wo-async-prefetch") { mode = cycle_runtime_mode::no_async_prefetch; }
+    else if (mode_name == "wo-drain-first") { mode = cycle_runtime_mode::no_drain_first; }
+    else if (mode_name == "wo-multi-cycle") { mode = cycle_runtime_mode::no_multi_cycle; }
+    else { require(mode_name == "full", "invalid LLAMA_DUAL_RUNTIME_ABLATION"); }
+    if (pc) {
+        require(topology.local_edges == (mode == cycle_runtime_mode::no_multi_cycle),
+                "adjacent GPU windows require wo-multi-cycle and vice versa");
+        fprintf(stderr, "CYCLE_RUNTIME_ABLATION mode=%s async_prefetch=%d drain_first=%d cycles=%zu gpu_windows=%zu\n",
+                mode_name.c_str(), int(mode != cycle_runtime_mode::no_async_prefetch),
+                int(mode != cycle_runtime_mode::no_drain_first), topology.phone.size(), topology.gpu.size());
+    }
     const int  port     = number(argv[5], 1, 65535);
     const int  threads  = number(argv[6], 1, 256);
     const int  sessions = pc ? 0 : number(argv[7], 0, 16);
@@ -613,14 +709,18 @@ static int cycle_run(int argc, char ** argv) {
     const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
     const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
     require(!adaptive || count == 2, "dual DAG requires two banks");
+    require(!pc || mode == cycle_runtime_mode::full || (sweep && count == 2),
+            "runtime ablations require a two-bank sweep");
+    require(!adaptive || (mode != cycle_runtime_mode::no_async_prefetch && mode != cycle_runtime_mode::no_drain_first),
+            "replay Full Cycle chunks for scheduling ablations");
     cycle_profile profile;
     const auto                           cold_start = ggml_time_us();
     int64_t                              load_us    = 0;
-    const int                            stages     = int(regions.size() / 2) + 1;
+    const int                            stages     = int(topology.gpu.size());
     const int                            layers     = regions.back().hi;
     profile.refill_ms.resize(stages);
     bool calibrating = adaptive;
-    std::vector<std::unique_ptr<runner>> phone(stages - 1);
+    std::vector<std::unique_ptr<runner>> phone(topology.phone.size());
     std::mutex                           loader;
     // Sources outlive the leased GPU Banks and their asynchronous uploads.
     std::vector<std::unique_ptr<runner>> canonical(stages);
@@ -648,7 +748,7 @@ static int cycle_run(int argc, char ** argv) {
     if (resident) {
         const auto start = ggml_time_us();
         for (int g = 0; g < stages; ++g) {
-            const auto r = regions[2 * g];
+            const auto r = regions[topology.gpu[g]];
             const int split = g + 1 == stages ? -r.lo : r.hi;
             canonical[g] = std::make_unique<runner>(argv[2], split, threads, 0, 0, split > 0 ? r.lo : 0, 0, nullptr, true);
             require(llama_model_n_layer(canonical[g]->model.get()) == layers, "layout must cover all layers");
@@ -662,10 +762,10 @@ static int cycle_run(int argc, char ** argv) {
         for (int b = 0; b < count; ++b) { slots[b].prepared.resize(stages); }
         for (int g = 0; g < stages; ++g) {
             auto & slot = slots[g % count];
-            const auto r = regions[2 * g];
+            const auto r = regions[topology.gpu[g]];
             const int split = g + 1 == stages ? -r.lo : r.hi;
             auto m = std::make_shared<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
-                                             &slot.weights, true, canonical[g]->model.get(), false, false, 0, false, true);
+                                             &slot.weights, true, canonical[g]->model.get(), false, false, 0, false, false, false, true);
             require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
             auto * buft = llama_dual_model_bank_type(m->model.get());
             const size_t bytes = llama_dual_model_bank_size(m->model.get());
@@ -692,7 +792,7 @@ static int cycle_run(int argc, char ** argv) {
     }
     auto load = [&](int g) {
         auto &                      slot  = slots[g % count];
-        const auto                  r     = regions[2 * g];
+        const auto                  r     = regions[topology.gpu[g]];
         const int                   split = g + 1 == stages ? -r.lo : r.hi;
         std::lock_guard<std::mutex> lock(loader);
         const auto                  start = ggml_time_us();
@@ -729,8 +829,8 @@ static int cycle_run(int argc, char ** argv) {
             fprintf(stderr, "CYCLE_HTP_MAPPING mode=%s sessions=%d\n", rpc_mapping ? "rpc" : "legacy", sessions);
         }
         int offset = 0;
-        for (int i = 0; i < stages - 1; ++i) {
-            const auto r = regions[2 * i + 1];
+        for (int i = 0; i < int(topology.phone.size()); ++i) {
+            const auto r = regions[topology.phone[i]];
             // Short regions use a subset of the globally rotated HTP devices.
             const int local_sessions = std::min(sessions, r.size());
             const int rotate = sessions ? llama_dual_phone_region_rotation(i, offset, sessions, rpc_mapping) : 0;
@@ -765,7 +865,8 @@ static int cycle_run(int argc, char ** argv) {
     int one = 1;
     require(setsockopt(link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
             "cannot set TCP_NODELAY");
-    std::vector<uint32_t> hello = { sweep ? 0x43594333u : coalesce ? 0x43594334u : 0x43594332u,
+    std::vector<uint32_t> hello = { topology.local_edges ? (sweep ? 0x43594335u : 0x43594336u) :
+                                    sweep ? 0x43594333u : coalesce ? 0x43594334u : 0x43594332u,
                                     uint32_t(dim), uint32_t(vocab), uint32_t(size),
                                     uint32_t(size >> 32), sweep ? 0u : uint32_t(chunk),         capacity,        uint32_t(regions.size()),
                                     uint32_t(window), uint32_t(total) };
@@ -779,7 +880,7 @@ static int cycle_run(int argc, char ** argv) {
     }
     hello.clear();
     for (auto r : regions) {
-        hello.push_back(r.hi);
+        hello.push_back(uint32_t(r.hi) | (topology.local_edges && r.phone ? 0x80000000u : 0u));
     }
     peer = hello;
     link.transfer(hello.data(), hello.size() * 4, true);
@@ -791,8 +892,8 @@ static int cycle_run(int argc, char ** argv) {
         fprintf(stderr, "CYCLE_TAIL_COALESCE role=%s tokens=%d requested_xg=%d requested_xp=%d xg=%d xp=%d\n",
                 argv[1], total, requested, requested, chunk, chunk);
         if (!pc) {
-            for (int i = 0; i < stages - 1; ++i) {
-                const auto r = regions[2 * i + 1];
+            for (int i = 0; i < int(topology.phone.size()); ++i) {
+                const auto r = regions[topology.phone[i]];
                 phone[i]->initialize(threads, sessions ? r.size() : 0, r.hi);
             }
         } else if (check) {
@@ -828,8 +929,8 @@ static int cycle_run(int argc, char ** argv) {
             const auto setup = ggml_time_us();
             if (chunk != previous_xp) {
                 for (auto & runner : phone) { runner->ctx.reset(); }
-                for (int i = 0; i < stages - 1; ++i) {
-                    const auto r = regions[2 * i + 1];
+                for (int i = 0; i < int(topology.phone.size()); ++i) {
+                    const auto r = regions[topology.phone[i]];
                     phone[i]->initialize(threads, sessions ? r.size() : 0, r.hi);
                 }
             } else {
@@ -841,9 +942,9 @@ static int cycle_run(int argc, char ** argv) {
             fprintf(stderr, "CYCLE_REQUEST_SETUP role=phone index=%d setup_ms=%.3f context_reused=%d\n",
                     index, (ggml_time_us() - setup) / 1e3, int(previous_xp == chunk));
             previous_xp = chunk;
-            const int transactions = (stages - 1) * ((total + chunk - 1) / chunk);
-            cycle_phone_link transport(link, dim, total, stages - 1, window, transactions);
-            std::vector<double> sample(stages - 1);
+            const int transactions = int(topology.phone.size()) * ((total + chunk - 1) / chunk);
+            cycle_phone_link transport(link, dim, total, int(topology.phone.size()), window, transactions);
+            std::vector<double> sample(topology.phone.size());
             transport.run(phone, sampling ? &sample : nullptr);
             if (sampling) {
                 link.transfer(sample.data(), sample.size()*sizeof(double), true);
@@ -877,16 +978,17 @@ static int cycle_run(int argc, char ** argv) {
                 uint32_t header[] = {uint32_t(n), 0, uint32_t(width)};
                 link.transfer(header, sizeof(header), true);
                 const double net = probe_frame(link, width, dim, true);
-                std::vector<double> times(regions.size()), remote(stages - 1);
-                cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window,
+                std::vector<double> times(regions.size()), remote(topology.phone.size());
+                cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window,
                               dim, vocab, n, width, tokens, nullptr, ggml_time_us(), 0, 0, load_us, &times);
                 link.transfer(remote.data(), remote.size()*sizeof(double), false);
-                for (int j = 0; j < stages - 1; ++j) { times[2*j+1] = remote[j]; }
+                for (size_t j = 0; j < topology.phone.size(); ++j) { times[topology.phone[j]] = remote[j]; }
+                size_t gpu_rank = 0;
                 for (size_t j = 0; j < times.size(); ++j) {
                     times[j] /= n / width;
                     require(std::isfinite(times[j]) && times[j] > 0, "invalid calibration");
                     fprintf(stderr, "CYCLE_SAMPLE region=%zu width=%d chunks=%d compute_ms=%.6f link_ms=%.6f refill_ms=%.6f\n",
-                            j, width, n/width, times[j], net, j%2 ? 0.0 : profile.refill_ms[j/2]);
+                            j, width, n/width, times[j], net, regions[j].phone ? 0.0 : profile.refill_ms[gpu_rank++]);
                 }
                 for (int j = 0; j < stages; ++j) { refill_sum[j] += profile.refill_ms[j]; }
                 profile.samples.push_back({width, net, std::move(times)});
@@ -945,8 +1047,8 @@ static int cycle_run(int argc, char ** argv) {
             uint32_t header[] = { uint32_t(total), uint32_t(chunk), uint32_t(request.xp) };
             const auto start = ggml_time_us();
             link.transfer(header, sizeof(header), true);
-            cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
-                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried);
+            cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
+                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode);
             ref.reset();
             if (i + 1 < requests.size()) {
                 std::this_thread::sleep_for(std::chrono::seconds(delay));
@@ -958,14 +1060,14 @@ static int cycle_run(int argc, char ** argv) {
         return 0;
     }
     const int chunks = (total + chunk - 1) / chunk;
-    const int transactions = (stages - 1) * chunks;
+    const int transactions = int(topology.phone.size()) * chunks;
     if (!pc) {
-        cycle_phone_link transport(link, dim, total, stages - 1, window, transactions);
+        cycle_phone_link transport(link, dim, total, int(topology.phone.size()), window, transactions);
         transport.run(phone);
         fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         return 0;
     }
-    cycle_execute(link, regions, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
+    cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
                   chunk, tokens, ref.get(), ggml_time_us(), cold_start, preload_us, load_us);
     return 0;
 }

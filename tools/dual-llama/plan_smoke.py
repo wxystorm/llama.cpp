@@ -10,10 +10,12 @@ import tempfile
 import time
 
 
-def test(exe, root, arch, mmap=False, large=False):
+def test(exe, root, arch, mmap=False, large=False, single_cycle=False):
     model = root / (arch + ".gguf")
     subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "80" if large else "7", arch], check=True)
     layout = "G5,P1," * 13 + "G2" if large else "G2,P1,G1,P1,G2"
+    if single_cycle:
+        layout = "G2,G1,P2,G2"
     rows = []
     for n in ((64, 64) if large else (511, 64, 193, 64)):
         path = root / f"{n}.txt"
@@ -27,7 +29,8 @@ def test(exe, root, arch, mmap=False, large=False):
     args = [str(model), layout, "127.0.0.1", port, "2"]
     env = dict(os.environ, LLAMA_DUAL_PLANNER="1", LLAMA_DUAL_SWEEP_DELAY="0",
                LLAMA_DUAL_WINDOW="16", LLAMA_DUAL_RESIDENT_WEIGHTS=str(int(not mmap)),
-               LLAMA_DUAL_MMAP=str(int(mmap)))
+               LLAMA_DUAL_MMAP=str(int(mmap)),
+               LLAMA_DUAL_RUNTIME_ABLATION="wo-multi-cycle" if single_cycle else "full")
     log = root / "phone.log"
     with log.open("wb") as f:
         phone = subprocess.Popen([exe, "cycle-phone-sweep", *args, "0"], stderr=f, env=env)
@@ -68,8 +71,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe")
     parser.add_argument("--mmap", action="store_true")
+    parser.add_argument("--single-cycle", action="store_true")
     parser.add_argument("--70b-layout", dest="large", action="store_true", help="80-layer synthetic Llama, 13 cycles")
     a = parser.parse_args()
+    if a.single_cycle and a.large:
+        parser.error("--single-cycle uses the 7-layer model")
     with tempfile.TemporaryDirectory() as tmp:
         for arch in (("llama",) if a.large else ("qwen3", "llama")):
-            test(str(Path(a.exe).resolve()), Path(tmp), arch, a.mmap, a.large)
+            test(str(Path(a.exe).resolve()), Path(tmp), arch, a.mmap, a.large, a.single_cycle)

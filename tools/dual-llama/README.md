@@ -492,3 +492,83 @@ cycles. Synthetic CPU regression commands:
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --mmap
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --mmap --70b-layout
 ```
+
+## 32B Runtime ablations (dual-llama)
+
+Rebuild both endpoints from the same revision. The default `full` mode
+retains the previous scheduling, prefetch, bank reuse, layout and planner
+behavior. The modes are independent; all use two Banks, and keep the
+same resident weight source and reusable Bank loader as Full Cycle.
+
+| PC option | Physical layout | Chunk selection |
+|---|---|---|
+| `--runtime-ablation wo-async-prefetch` | Full Cycle | Replay Full Cycle actual XG/XP |
+| `--runtime-ablation wo-drain-first` | Full Cycle | Replay Full Cycle actual XG/XP |
+| `--runtime-ablation wo-multi-cycle` | `G8,G8,G8,G8,G8,P16,G8` | Fresh live DAG planning |
+
+For the first two, use the **latest complete 50-row Full Cycle
+requests.csv** for the same layout, not the bundled historical RPC
+results or a partial rerun. Use `--history` instead of `--planner`;
+the runner validates names, layout, status, actual chunk widths and
+token count. Do not reapply tail coalescing to already-executed widths.
+The modes do not change phone execution or the TCP protocol.
+
+- `wo-async-prefetch`: after a Bank drains, release its owner as usual,
+  but refill synchronously on the GPU worker only when a task in the
+  new owner has its input ready and is selected. Initial two Bank
+  loads, reuse, and Drain-First remain unchanged. Four
+  `CYCLE_DEMAND_REFILL` records per 32B request are expected.
+- `wo-drain-first`: choose the oldest dependency-ready GPU task whose
+  Bank is available, using input completion and preceding KV commit
+  as the readiness timestamp. Skip tasks blocked on Banks or data;
+  retain asynchronous refill. `CYCLE_FIFO_CLAIM` logs each claim.
+- `wo-multi-cycle`: logically G40/P16/G8, with the same six physical
+  8-layer GPU windows and same GPU/phone layer counts as the recent
+  32B Full Cycle. Adjacent GPU windows hand off FP32 activations
+  locally, without phone traffic. The phone runs a single 16-layer
+  Region. Two Banks, asynchronous refills and Drain-First stay on.
+  The planner samples every physical window and the single phone
+  Region, and uses the actual window topology. Its same-device
+  edges are local rather than network transfers. Local activation
+  materialization is still timed by the runtime.
+  Use the explicit physical layout on **both endpoints**; a separate
+  handshake variant verifies the device assignment of every window.
+
+Example (PowerShell, PC only, from repo root):
+
+```powershell
+$Exe = ".\build-dual-cuda\bin\Release\llama-dual.exe"
+$Model = "E:\llama\models\Qwen3-32B-Q4_K_M.gguf"
+$Phone = "10.28.19.233"
+$Full = "G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8"
+$History = "PATH_TO_LATEST_FULL_CYCLE\requests.csv"
+python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout $Full --runtime-ablation wo-async-prefetch --history $History --out out\dual-32b-wo-async-prefetch
+# Restart the phone with the same layout, then:
+python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout $Full --runtime-ablation wo-drain-first --history $History --out out\dual-32b-wo-drain-first
+# Restart the phone with the single-cycle physical layout, then:
+python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout G8,G8,G8,G8,G8,P16,G8 --runtime-ablation wo-multi-cycle --planner --out out\dual-32b-wo-multi-cycle
+```
+
+Use the usual HTP environment, legacy mapping and WINDOW=16 on the
+phone. For the first two modes the phone uses $Full's literal layout;
+for the third, use:
+
+```sh
+./llama-dual cycle-phone-sweep "$HOME/models/Qwen3-32B-Q4_K_M.gguf" G8,G8,G8,G8,G8,P16,G8 0.0.0.0 50052 6 4
+```
+
+Match the Full Cycle's tail-coalescing option when re-planning the
+single-cycle layout. Check `CYCLE_RUNTIME_ABLATION` and
+`runtime-ablation.json` to identify the mode, and ensure the original
+resident/Bank-reuse log markers remain enabled. A new output directory
+and freshly restarted phone are required for each run.
+Try `--limit 1` first; the 16-layer phone Region must actually fit
+on the device (including HTP session and context buffers). Do not
+interpret an OOM as a throughput value.
+
+CPU loopback correctness and selected policy regressions:
+
+```sh
+python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --quick --runtime-ablations
+python tools/dual-llama/plan_smoke.py build/bin/llama-dual --single-cycle
+```

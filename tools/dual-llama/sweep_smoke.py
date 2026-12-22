@@ -11,11 +11,15 @@ import time
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 
 
-def test(exe, model, directory, banks, window, reuse=True, quick=False):
+def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation="full"):
     # Smaller/larger/nondivisible chunks, same-XP reuse, 1-token tail and long prompt.
     shapes = [(24, 48, 65), (32, 75, 73), (48, 96, 167), (32, 96, 190),
               (96, 48, 243), (128, 128, 383), (265, 265, 1853), (32, 96, 190), (32, 96, 190)]
     layout = "G1,P1,G1,P1,G2,P1,G1,P1,G1,P1,G2" if quick else LAYOUT
+    phone_stages = 5
+    if ablation == "wo-multi-cycle":
+        layout = "G1,G1,G2,G1,G1,P5,G2" if quick else "G7,G7,G8,G7,G7,P21,G7"
+        phone_stages = 1
     if quick:
         shapes[6] = (265, 265, 273)
     manifest = directory / "sweep.tsv"
@@ -32,7 +36,8 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False):
         port = str(listener.getsockname()[1])
     env = dict(os.environ, LLAMA_DUAL_WINDOW=str(window), LLAMA_DUAL_SWEEP_DELAY="0",
                LLAMA_DUAL_RESIDENT_WEIGHTS="1", LLAMA_DUAL_TIMING="0",
-               LLAMA_DUAL_BANK_REUSE=str(int(reuse)), LLAMA_DUAL_PLANNER="0")
+               LLAMA_DUAL_BANK_REUSE=str(int(reuse)), LLAMA_DUAL_PLANNER="0",
+               LLAMA_DUAL_RUNTIME_ABLATION=ablation)
     phone_path = directory / "phone.log"
     with phone_path.open("wb") as log:
         phone = subprocess.Popen([exe, "cycle-phone-sweep", str(model), layout, "127.0.0.1", port, "2", "0"],
@@ -56,6 +61,7 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False):
             assert pc.stderr.count(b"CYCLE_HOST_CACHE ") == 1
             assert phone_log.count(b"context_reused=1") == 2
             assert f"CYCLE_BANK_REUSE enabled={int(reuse)}".encode() in pc.stderr
+            assert f"CYCLE_RUNTIME_ABLATION mode={ablation}".encode() in pc.stderr
             if reuse:
                 assert pc.stderr.count(b"DUAL_BANK_BIND ") == 6
                 assert pc.stderr.count(b"DUAL_WEIGHT_UPLOADER ") == 1
@@ -83,13 +89,15 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False):
                 for stage in range(6):
                     rows = re.findall(rb"CYCLE_PC g=" + str(stage).encode() + rb" bank=\d+ pos=(\d+) n=(\d+)", p)
                     assert [(int(a), int(b)) for a, b in rows] == [(j, min(xg, total-j)) for j in range(0, total, xg)]
-                for stage in range(5):
+                for stage in range(phone_stages):
                     rows = re.findall(rb"CYCLE_PHONE p=" + str(stage).encode() + rb" pos=(\d+) n=(\d+)", h)
                     assert [(int(a), int(b)) for a, b in rows] == [(j, min(xp, total-j)) for j in range(0, total, xp)]
                 assert p.count(b"CYCLE_PC ") == 6 * ng
-                assert h.count(b"CYCLE_PHONE ") == 5 * np
-                assert p.count(b"CYCLE_PC_SEND ") == p.count(b"CYCLE_PC_RECV ") == 5 * np
-                assert h.count(b"CYCLE_PHONE_RX ") == h.count(b"CYCLE_PHONE_TX ") == 5 * np
+                assert h.count(b"CYCLE_PHONE ") == phone_stages * np
+                assert p.count(b"CYCLE_PC_SEND ") == p.count(b"CYCLE_PC_RECV ") == phone_stages * np
+                assert h.count(b"CYCLE_PHONE_RX ") == h.count(b"CYCLE_PHONE_TX ") == phone_stages * np
+                assert p.count(b"CYCLE_DEMAND_REFILL ") == (4 if ablation == "wo-async-prefetch" else 0)
+                assert p.count(b"CYCLE_FIFO_CLAIM ") == (6 * ng if ablation == "wo-drain-first" else 0)
                 print(f"PASS banks={banks} window={window} request={i} tokens={total} XG={xg} XP={xp}", flush=True)
             assert fingerprints[3] == fingerprints[7] == fingerprints[8], "request state leakage"
             print(f"PASS repeated logits exactly match; max relative L2={max_rel:.8g}", flush=True)
@@ -107,6 +115,14 @@ if __name__ == "__main__":
         model = directory / "cycle.gguf"
         quick = "--quick" in sys.argv[2:]
         subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "13" if quick else "64"], check=True)
+        if "--runtime-ablations" in sys.argv[2:]:
+            baseline = test(exe, model, directory, 2, 16, quick=quick)
+            for mode in ("wo-async-prefetch", "wo-drain-first", "wo-multi-cycle"):
+                fingerprints = test(exe, model, directory, 2, 16, quick=quick, ablation=mode)
+                if mode != "wo-multi-cycle":
+                    assert fingerprints == baseline, "Runtime scheduling changed logits"
+                print("PASS", mode, flush=True)
+            sys.exit(0)
         for banks, window in ((1, 1), (2, 16)):
             reused = test(exe, model, directory, banks, window, quick=quick)
             if "--bank-reuse-ab" in sys.argv[2:]:
