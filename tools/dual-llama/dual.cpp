@@ -126,7 +126,7 @@ struct runner {
     bool cycle_pc = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
-           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0) {
+           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0, bool pc_mmap = false) {
         const int count = sessions ? sessions : int(ngl > 0);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % (session_pool ? session_pool : sessions)) : "CUDA0";
@@ -150,8 +150,10 @@ struct runner {
         mp.dual_pc_region = pc_region;
         mp.dual_htp_round_robin = sessions > 0 && htp_round_robin;
         mp.dual_weight_bank = bank;
-        // The non-mmap loader streams GGUF ranges through pinned upload buffers on CUDA.
-        mp.use_mmap = !pc_region;
+        // Use the normal GGUF mmap path when requested; no canonical host cache.
+        require(!pc_mmap || (pc_region && !weight_source && llama_supports_mmap()), "invalid or unsupported PC mmap");
+        mp.use_mmap = !pc_region || pc_mmap;
+        if (pc_mmap) { mp.use_direct_io = false; mp.use_mlock = false; }
         if (pc_region && !ngl) { mp.use_extra_bufts = false; }
         model.reset(weight_source ? llama_dual_model_load_from_resident(path, mp, weight_source) :
                      llama_model_load_from_file(path, mp));

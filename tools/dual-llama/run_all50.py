@@ -96,7 +96,8 @@ def run_pc(a, rows):
     manifest = prepare(out, rows, a.prompts)
     (out / ("jobs.json" if a.planner else "chunk-plan.json")).write_text(json.dumps(rows, indent=2), encoding="utf-8")
     env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
-               LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident), LLAMA_DUAL_SWEEP_DELAY=str(a.delay))
+               LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
+               LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay))
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -120,7 +121,7 @@ def run_pc(a, rows):
                         f.write(json.dumps(dict(re.findall(r"(\w+)=([^\s]+)", text))) + "\n")
                 if "CYCLE_SELECT " in text:
                     selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ")):
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
@@ -195,7 +196,8 @@ def main():
     p.add_argument("--port", type=int, default=50052)
     p.add_argument("--window", type=int, default=16, choices=range(1, 17))
     p.add_argument("--banks", type=int, default=2, choices=(1, 2))
-    p.add_argument("--resident", type=int, default=1, choices=(0, 1))
+    p.add_argument("--resident", type=int, choices=(0, 1), help="CPU-resident weights (default 1, or 0 with --mmap)")
+    p.add_argument("--mmap", action="store_true", help="Use normal PC GGUF mmap; disable CPU-resident weights")
     p.add_argument("--delay", type=int, default=5, choices=range(121))
     p.add_argument("--backend", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--sessions", type=int, default=4)
@@ -207,6 +209,10 @@ def main():
         p.error("--planner requires a two-bank sweep without --history")
     if a.coalesce_tail and (not a.planner or a.mode != "pc"):
         p.error("--coalesce-tail requires pc --planner")
+    if a.mmap and (a.mode != "pc" or a.resident == 1):
+        p.error("--mmap requires PC mode without --resident 1")
+    if a.resident is None:
+        a.resident = 0 if a.mmap else 1
     a.history = a.history or DEFAULT_HISTORY
     if a.mode == "plan":
         Path(a.plan).write_text(json.dumps(load_history(a.history, a.layout), indent=2), encoding="utf-8")

@@ -48,6 +48,9 @@ kv = {k.replace("qwen3.", arch + "."): v for k, v in kv.items()}
 kv["general.architecture"] = arch
 nv = len(kv["tokenizer.ggml.tokens"])
 shapes = {"token_embd": (64, nv), "output_norm": (64,), "output": (64, nv)}
+if arch == "llama" and layers == 80:
+    # 70B-style shared RoPE frequency factors, duplicated across regions.
+    shapes["rope_freqs"] = (16,)
 for i in range(layers):
     for name, shape in {
         "attn_norm": (64,), "attn_q": (64, 64), "attn_k": (64, 32), "attn_v": (64, 32),
@@ -65,6 +68,8 @@ for name, dims in shapes.items():
     header += string(name + ".weight") + pack("I", len(dims))
     header += pack("Q" * len(dims), *dims) + pack("IQ", 0, len(body))
     values = [1.] * dims[0] if len(dims) == 1 else [rng.uniform(-0.1, 0.1) for _ in range(dims[0] * dims[1])]
+    if name == "rope_freqs":
+        values = [1.0 + i/16 for i in range(dims[0])]
     body += pack("f" * len(values), *values)
 with open(sys.argv[1], "xb") as out:
     out.write(header + bytes(-len(header) % 32) + body)

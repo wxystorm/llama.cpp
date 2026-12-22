@@ -621,8 +621,16 @@ static int cycle_run(int argc, char ** argv) {
     std::mutex                           loader;
     // Sources outlive the leased GPU Banks and their asynchronous uploads.
     std::vector<std::unique_ptr<runner>> canonical(stages);
+    const char * mmap_env = std::getenv("LLAMA_DUAL_MMAP");
+    const bool pc_mmap = pc && mmap_env && !strcmp(mmap_env, "1");
     const char * resident_env = std::getenv("LLAMA_DUAL_RESIDENT_WEIGHTS");
-    const bool resident = pc && (resident_env ? !strcmp(resident_env, "1") : sweep);
+    const bool resident = pc && (resident_env ? !strcmp(resident_env, "1") : sweep && !pc_mmap);
+    require(!pc_mmap || llama_supports_mmap(), "PC mmap is not supported on this platform");
+    require(!pc_mmap || !resident, "PC mmap cannot be combined with resident weights");
+    if (pc) {
+        fprintf(stderr, "CYCLE_WEIGHT_SOURCE mode=%s resident=%d mmap=%d\n",
+                pc_mmap ? "MMAP" : resident ? "CPU_RESIDENT" : "FILE_READ", int(resident), int(pc_mmap));
+    }
     cycle_bank                           slots[2];
     if (resident) {
         const auto start = ggml_time_us();
@@ -641,7 +649,8 @@ static int cycle_run(int argc, char ** argv) {
         std::lock_guard<std::mutex> lock(loader);
         const auto                  start = ggml_time_us();
         auto m = std::make_unique<runner>(argv[2], split, threads, cuda ? r.size() : 0, 0, split > 0 ? r.lo : 0, 0,
-                                          &slot.weights, true, canonical[g] ? canonical[g]->model.get() : nullptr);
+                                          &slot.weights, true, canonical[g] ? canonical[g]->model.get() : nullptr,
+                                          false, false, 0, pc_mmap);
         require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
         require(slot.weights, "missing weight bank");
         const auto end = ggml_time_us();

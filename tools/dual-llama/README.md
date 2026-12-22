@@ -405,8 +405,8 @@ prefill_ms, keeping in mind that per-region samples average over observed KV
 positions and interpolate by width, with the smallest sample used for shorter
 tails. The link model uses half the median RTT per direction and does not model
 window backpressure or duplex contention. Context setup is not separately
-modeled. There is no automatic placement, device memory prediction or 70B
-mmap support in this mode. Check the GGUF architecture (llama or qwen3,
+modeled. There is no automatic placement or device memory prediction in
+this mode. Check the GGUF architecture (llama or qwen3,
 dense text only) and real device memory before scaling up.
 
 Run `python tools/dual-llama/plan_smoke.py build/bin/llama-dual` for local
@@ -438,3 +438,40 @@ The existing Region Ring rule merges a tail of at most one quarter of
 the requested width by redistributing tokens over the full chunks:
 771 at 256 becomes 257+257+257, and 1855 at 256 becomes seven chunks
 of 265. Larger tails are unchanged.
+
+### Ordinary mmap (PC, large dense models)
+
+Add `--mmap` to `run_all50.py pc --planner`. The wrapper defaults to
+`--resident 0` in this mode and rejects `--resident 1`. For the native
+cycle commands set `LLAMA_DUAL_MMAP=1` and
+`LLAMA_DUAL_RESIDENT_WEIGHTS=0` on the PC only. The phone keeps its
+existing command and wire protocol.
+
+Every GPU Region uses the ordinary llama.cpp GGUF mmap loader
+(`use_direct_io=false`, `use_mlock=false`). The initial mapping
+does not request whole-file prefetch for a split Region. Weights
+are copied into the existing two GPU Banks when the Region is
+loaded, with normal OS page caching; no dedicated disk-layer cache
+or full CPU-resident copy is created. The live calibration measures
+the same Region load, compute and link path used by subsequent
+requests. The first two Bank loads remain outside the timed prefill;
+in-flight reloads remain inside.
+
+Check `CYCLE_WEIGHT_SOURCE mode=MMAP resident=0 mmap=1` and
+`loading model tensors ... (mmap = true, direct_io = false)`
+in the PC log. Do not expect `CYCLE_HOST_CACHE`. Without
+`--mmap` the existing resident/default and file-read paths are unchanged.
+
+For Llama 3.3 70B, both endpoints need the identical 80-layer GGUF,
+a memory-fitting fixed G/P layout, and matching HTP support.
+Use `--limit 1` first; restart the phone and choose a fresh output
+directory for the full 50-prompt run. For example, the 80-block
+layout `G5,P1` repeated 13 times followed by `G2` has 67 GPU and
+13 phone layers; physical memory fit is not guaranteed. The fixed
+layout DAG is not limited to the automatic placement search's five
+cycles. Synthetic CPU regression commands:
+
+```sh
+python tools/dual-llama/plan_smoke.py build/bin/llama-dual --mmap
+python tools/dual-llama/plan_smoke.py build/bin/llama-dual --mmap --70b-layout
+```
