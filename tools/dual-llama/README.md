@@ -506,7 +506,7 @@ GPG is a separate no-Bank baseline.
 | `--runtime-ablation wo-async-prefetch` | Full Cycle | Replay Full Cycle actual XG/XP |
 | `--runtime-ablation wo-drain-first` | Full Cycle | Replay Full Cycle actual XG/XP |
 | `--runtime-ablation wo-multi-cycle` | `G8,G8,G8,G8,G8,P16,G8` | Fresh live DAG planning |
-| `--runtime-ablation wo-gpu-weight-streaming` | `G40,P16,G8` (C39/G1/P16/G8 with prefix NGL=1) | Replay Full Cycle actual XG/XP |
+| `--runtime-ablation wo-gpu-weight-streaming` | `G40,P16,G8` (C39/G1/P16/G8 with prefix NGL=1) | Fresh native planning (or explicit replay) |
 
 For the first two, use the **latest complete 50-row Full Cycle
 requests.csv** for the same layout, not the bundled historical RPC
@@ -571,12 +571,20 @@ Native operator offload can still transfer CPU-resident operands as
 part of normal llama execution. This is a native GPG baseline, not an
 isolated toggle of streaming within the multi-cycle layout.
 
-Use explicit Full Cycle history layout for replay validation, and
-`--banks 0` without `--planner` or `--mmap`. From the repo root:
+Use `--planner --banks 0` for independent calibration and chunk
+selection. Native GPG samples the exact three Regions and FP32 link;
+the PC prefix and suffix share one worker. Its fixed-layout DAG scores
+prefix drain, phone compute, both TCP directions, transaction credits,
+and suffix dependencies without Bank loads. The first 50-prompt anchor
+supplies calibration, and all samples reuse the same two PC models.
+The native search permits a single chunk for short prompts. Calibration
+is excluded from formal Prefill. If needed, replay is still supported
+by replacing `--planner` with `--history $History --history-layout $Full`.
+From the repo root:
 
 ```powershell
 $History = "tools\dual-llama\results\20261221\qwen3-32b\requests.csv"
-python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout G40,P16,G8 --runtime-ablation wo-gpu-weight-streaming --native-prefix-ngl 1 --banks 0 --history $History --history-layout $Full --out out\dual-32b-wo-gpu-weight-streaming
+python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout G40,P16,G8 --runtime-ablation wo-gpu-weight-streaming --native-prefix-ngl 1 --banks 0 --planner --out out\dual-32b-wo-gpu-weight-streaming-plan
 ```
 
 Phone layout for this baseline (keep the usual HTP environment and
@@ -607,4 +615,5 @@ CPU loopback correctness and selected policy regressions:
 ```sh
 python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --quick --runtime-ablations
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --single-cycle
+python tools/dual-llama/plan_smoke.py build/bin/llama-dual --native-gpg
 ```

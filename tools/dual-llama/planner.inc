@@ -22,9 +22,56 @@ struct cycle_profile {
         throw std::runtime_error("unprofiled chunk width");
     }
 
+    // Native GPG drains the PC prefix before running the suffix. Both
+    // share the same PC worker; the phone and two TCP directions overlap.
+    // All weights are resident. Compute samples include native op offload.
+    bool score_native(int total, int window, llama_ring_planner::candidate & c) const {
+        using llama_ring_planner::device;
+        const auto compute = [&](int region, int n) {
+            return estimate(n, [&](const point & p) { return p.compute_ms.at(region); });
+        };
+        const auto transfer = [&](int n) {
+            return estimate(n, [](const point & p) { return p.link_ms; });
+        };
+        const int ng = (total + c.xg - 1) / c.xg, np = (total + c.xp - 1) / c.xp;
+        std::vector<double> prefix_end(ng), return_end(np);
+        double prefix = 0, sent = 0, phone = 0, returned = 0;
+        for (int i = 0; i < ng; ++i) {
+            prefix += compute(0, std::min(c.xg, total - i*c.xg));
+            prefix_end[i] = prefix;
+        }
+        for (int i = 0; i < np; ++i) {
+            const int n = std::min(c.xp, total - i*c.xp);
+            const int end = i*c.xp + n;
+            const double t = transfer(n);
+            const double credit = i >= window ? return_end[i-window] : 0.0;
+            sent = std::max({sent, prefix_end[(end-1)/c.xg], credit}) + t;
+            const double p = compute(1, n);
+            phone = std::max(phone, sent) + p;
+            returned = std::max(returned, phone) + t;
+            return_end[i] = returned;
+            c.busy_ms[(size_t) device::PHONE] += p;
+            c.transfer_service_ms[1] += t;
+            c.transfer_service_ms[2] += t;
+        }
+        double suffix = prefix;
+        c.busy_ms[(size_t) device::GPU] = prefix;
+        for (int i = 0; i < ng; ++i) {
+            const int n = std::min(c.xg, total - i*c.xg);
+            const int end = i*c.xg + n;
+            const double t = compute(2, n);
+            suffix = std::max(suffix, return_end[(end-1)/c.xp]) + t;
+            c.busy_ms[(size_t) device::GPU] += t;
+        }
+        c.transfer_event_count[1] = c.transfer_event_count[2] = np;
+        c.wall_ms = suffix;
+        return std::isfinite(suffix) && suffix > 0;
+    }
+
     llama_ring_planner::candidate choose(const std::vector<region> & regions, int total, int dim,
                                          int & tried, bool coalesce = false,
-                                         std::array<int, 2> * requested = nullptr) const {
+                                         std::array<int, 2> * requested = nullptr,
+                                         bool native = false, int window = 16) const {
         using namespace llama_ring_planner;
         model m;
         m.layers = regions.back().hi;
@@ -32,7 +79,7 @@ struct cycle_profile {
         m.hidden = dim;
         m.phone_full_return_stream = true;
         m.shared_phone_link = false;
-        m.gpu_weight_streaming = true;
+        m.gpu_weight_streaming = !native;
         std::vector<llama_region_ring_region> layout;
         std::vector<int> index(m.layers, -1), gpu_rank(m.layers, -1);
         int gpu_count = 0, phone_count = 0;
@@ -62,17 +109,17 @@ struct cycle_profile {
         widths.insert(widths.end(), first_cycle_chunk_candidates.begin(), first_cycle_chunk_candidates.end());
         std::unordered_set<uint32_t> evaluated;
         for (int xg : widths) {
-            if (2*xg > total || xg > samples.back().width) { continue; }
+            if ((!native && 2*xg > total) || xg > samples.back().width) { continue; }
             for (int xp : widths) {
-                if (xp > total || xp > samples.back().width) { continue; }
+                if ((!native && xp > total) || xp > samples.back().width) { continue; }
                 candidate c;
-                c.xg = coalesce ? llama_region_ring_coalesced_chunk_width(total, xg) : xg;
-                c.xp = coalesce ? llama_region_ring_coalesced_chunk_width(total, xp) : xp;
+                c.xg = native ? std::min(total, xg) : coalesce ? llama_region_ring_coalesced_chunk_width(total, xg) : xg;
+                c.xp = native ? std::min(total, xp) : coalesce ? llama_region_ring_coalesced_chunk_width(total, xp) : xp;
                 if (c.xg > samples.back().width || c.xp > samples.back().width) { continue; }
                 if (!evaluated.insert((uint32_t(c.xg) << 16) | uint32_t(c.xp)).second) { continue; }
                 c.cycles = phone_count;
                 ++tried;
-                if (simulate(m, layout, c) && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
+                if ((native ? score_native(total, window, c) : simulate(m, layout, c)) && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
                     (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) {
                     best = std::move(c);
                     if (requested) { *requested = {xg, xp}; }

@@ -718,10 +718,10 @@ static int cycle_run(int argc, char ** argv) {
     const bool adaptive = sweep && pc && plan_env && !strcmp(plan_env, "1");
     const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
     const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
-    require(!adaptive || (!native && count == 2), "dual DAG requires two streaming banks");
+    require(!adaptive || native || count == 2, "streaming DAG requires two banks");
     require(!pc || mode == cycle_runtime_mode::full || (sweep && (native || banks == 2)),
             "streaming runtime ablations require a two-bank sweep");
-    require(!native || (!coalesce && !adaptive), "native GPG requires replay of actual chunk widths");
+    require(!native || !coalesce, "native GPG does not use streaming tail coalescing");
     require(!adaptive || (mode != cycle_runtime_mode::no_async_prefetch && mode != cycle_runtime_mode::no_drain_first),
             "replay Full Cycle chunks for scheduling ablations");
     cycle_profile profile;
@@ -828,7 +828,7 @@ static int cycle_run(int argc, char ** argv) {
         require(native || slot.weights, "missing weight bank");
         const auto end = ggml_time_us();
         load_us += end - start;
-        if (calibrating) { profile.refill_ms[g] = std::max<int64_t>(1, end - start) / 1e3; }
+        if (calibrating && !native) { profile.refill_ms[g] = std::max<int64_t>(1, end - start) / 1e3; }
         if (native) {
             fprintf(stderr, "CYCLE_NATIVE_LOAD g=%d layers=%d..%d load_ms=%.3f\n",
                     g, r.lo, r.hi - 1, (end - start) / 1e3);
@@ -1008,7 +1008,8 @@ static int cycle_run(int argc, char ** argv) {
                 const double net = probe_frame(link, width, dim, true);
                 std::vector<double> times(regions.size()), remote(topology.phone.size());
                 cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window,
-                              dim, vocab, n, width, tokens, nullptr, ggml_time_us(), 0, 0, load_us, &times);
+                              dim, vocab, n, width, tokens, nullptr, ggml_time_us(), 0, 0, load_us, &times,
+                              0, 0, 0, native ? mode : cycle_runtime_mode::full, native_prefix_ngl);
                 link.transfer(remote.data(), remote.size()*sizeof(double), false);
                 for (size_t j = 0; j < topology.phone.size(); ++j) { times[topology.phone[j]] = remote[j]; }
                 size_t gpu_rank = 0;
@@ -1020,9 +1021,16 @@ static int cycle_run(int argc, char ** argv) {
                 }
                 for (int j = 0; j < stages; ++j) { refill_sum[j] += profile.refill_ms[j]; }
                 profile.samples.push_back({width, net, std::move(times)});
-                load_us = 0;
-                for (int b = 0; b < count; ++b) { slots[b].active = load(b); }
-                last_preload = load_us;
+                if (native) {
+                    for (int b = 0; b < count; ++b) {
+                        require(slots[b].active && !slots[b].active->ctx && !slots[b].weights &&
+                                !slots[b].loading.valid(), "native GPG calibration must retain weights");
+                    }
+                } else {
+                    load_us = 0;
+                    for (int b = 0; b < count; ++b) { slots[b].active = load(b); }
+                    last_preload = load_us;
+                }
             }
             calibrating = false;
             for (int j = 0; j < stages; ++j) {
@@ -1030,13 +1038,13 @@ static int cycle_run(int argc, char ** argv) {
             }
             fprintf(stderr, "CYCLE_CALIBRATION samples=%zu elapsed_ms=%.3f\n",
                     profile.samples.size(), (ggml_time_us() - calibration)/1e3);
-            load_us = last_preload;
+            if (!native) { load_us = last_preload; }
         }
         for (size_t i = 0; i < requests.size(); ++i) {
             auto & request = requests[i];
             chunk = request.xg;
             const auto request_start = (i || adaptive) ? ggml_time_us() : cold_start;
-            auto request_preload = adaptive ? load_us : preload_us;
+            auto request_preload = adaptive && !native ? load_us : preload_us;
             if (i) {
                 load_us = 0;
                 const auto begin = ggml_time_us();
@@ -1059,7 +1067,7 @@ static int cycle_run(int argc, char ** argv) {
             std::array<int, 2> requested = {request.xg, request.xp};
             if (adaptive) {
                 const auto begin = ggml_time_us();
-                const auto best = profile.choose(regions, total, dim, tried, coalesce, &requested);
+                const auto best = profile.choose(regions, total, dim, tried, coalesce, &requested, native, window);
                 plan_ms = (ggml_time_us() - begin)/1e3;
                 chunk = request.xg = best.xg;
                 request.xp = best.xp;

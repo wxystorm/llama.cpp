@@ -127,6 +127,7 @@ def run_pc(a, rows):
         native_verified = not native
         native_loads = 0
         native_contexts = 0
+        calibration_samples = 0
         try:
             for line in proc.stdout:
                 log.write(line)
@@ -135,6 +136,8 @@ def run_pc(a, rows):
                 if "CYCLE_SAMPLE " in text or "CYCLE_CALIBRATION " in text:
                     with (out / "profile.jsonl").open("a", encoding="utf-8") as f:
                         f.write(json.dumps(dict(re.findall(r"(\w+)=([^\s]+)", text))) + "\n")
+                if "CYCLE_CALIBRATION " in text:
+                    calibration_samples = int(dict(re.findall(r"(\w+)=([^\s]+)", text))["samples"])
                 if "CYCLE_RUNTIME_ABLATION " in text:
                     mode = dict(re.findall(r"(\w+)=([^\s]+)", text))["mode"]
                     if mode != a.runtime_ablation:
@@ -185,7 +188,8 @@ def run_pc(a, rows):
                         raise RuntimeError("Ablation prompt token count differs from Full Cycle")
                 if native:
                     if (int(metrics["banks"]) != 0 or float(metrics["bank_wait_ms"]) != 0 or
-                            native_loads != 2 or native_contexts != 2 * (i + 1)):
+                            native_loads != 2 or native_contexts != 2 * (i + 1 + calibration_samples) or
+                            (a.planner and calibration_samples <= 0)):
                         raise RuntimeError("Unexpected Native GPG load/context activity")
                     result.update(native_cpu_layers=int(placement["cpu_layers"]),
                                   native_gpu_layers=int(placement["gpu_layers"]),
@@ -265,18 +269,23 @@ def main():
     a = p.parse_args()
     native = a.runtime_ablation == "wo-gpu-weight-streaming"
     if native:
-        if (a.mode != "pc" or a.banks != 0 or a.planner or not a.history or
-                not a.history_layout or a.mmap or a.resident == 1):
-            p.error("Native GPG requires pc --banks 0 --history --history-layout, no planner/mmap/resident cache")
+        if a.mode != "pc" or a.banks != 0 or a.mmap or a.resident == 1 or a.coalesce_tail:
+            p.error("Native GPG requires pc --banks 0, no mmap/resident cache/tail coalescing")
+        if a.planner:
+            if a.history or a.history_layout:
+                p.error("Native GPG live planning cannot replay history")
+        elif not a.history or not a.history_layout:
+            p.error("Native GPG requires --planner or --history and --history-layout")
         if not re.fullmatch(r"G[1-9][0-9]*,P[1-9][0-9]*,G[1-9][0-9]*", a.layout):
             p.error("Native GPG requires layout G<pc_prefix>,P<phone>,G<pc_suffix>")
-        if not re.fullmatch(r"G[1-9][0-9]*(?:,P[1-9][0-9]*,G[1-9][0-9]*)+", a.history_layout):
-            p.error("Invalid Full Cycle history layout")
         prefix, phone, tail = (int(x[1:]) for x in a.layout.split(","))
-        history_parts = a.history_layout.split(",")
-        if (sum(int(x[1:]) for x in history_parts if x[0] == "G"),
-                sum(int(x[1:]) for x in history_parts if x[0] == "P")) != (prefix + tail, phone):
-            p.error("Native GPG must retain Full Cycle's total PC/phone layer counts")
+        if not a.planner:
+            if not re.fullmatch(r"G[1-9][0-9]*(?:,P[1-9][0-9]*,G[1-9][0-9]*)+", a.history_layout):
+                p.error("Invalid Full Cycle history layout")
+            history_parts = a.history_layout.split(",")
+            if (sum(int(x[1:]) for x in history_parts if x[0] == "G"),
+                    sum(int(x[1:]) for x in history_parts if x[0] == "P")) != (prefix + tail, phone):
+                p.error("Native GPG must retain Full Cycle's total PC/phone layer counts")
         if a.native_prefix_ngl is None:
             a.native_prefix_ngl = int(a.backend == "cuda")
         if not 0 <= a.native_prefix_ngl < prefix or (a.backend == "cpu" and a.native_prefix_ngl):
@@ -293,7 +302,7 @@ def main():
                 p.error("wo-multi-cycle requires --planner and explicit single-cycle GPU windows")
         elif a.planner or not a.history:
             p.error("scheduling ablations must replay exact Full Cycle chunks via --history")
-    if a.planner and (a.history or a.mode == "plan" or a.banks != 2):
+    if a.planner and (a.history or a.mode == "plan" or (not native and a.banks != 2)):
         p.error("--planner requires a two-bank sweep without --history")
     if a.coalesce_tail and (not a.planner or a.mode != "pc"):
         p.error("--coalesce-tail requires pc --planner")
