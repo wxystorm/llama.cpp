@@ -716,6 +716,15 @@ static int cycle_run(int argc, char ** argv) {
     require(!native || cuda || !native_ngl_env || !strcmp(native_ngl_env, "0"), "CPU native GPG requires native prefix NGL=0");
     const char * plan_env = std::getenv("LLAMA_DUAL_PLANNER");
     const bool adaptive = sweep && pc && plan_env && !strcmp(plan_env, "1");
+    const char * planner_mode_env = std::getenv("LLAMA_DUAL_PLANNER_ABLATION");
+    const std::string planner_mode = pc && planner_mode_env ? planner_mode_env : "full";
+    require(planner_mode == "full" || planner_mode == "wo-dag", "invalid LLAMA_DUAL_PLANNER_ABLATION");
+    const bool linear_no_dag = planner_mode == "wo-dag";
+    require(!linear_no_dag || (adaptive && mode == cycle_runtime_mode::full && banks == 2),
+            "wo-dag requires adaptive planning with the full two-bank runtime");
+    if (linear_no_dag) {
+        fprintf(stderr, "CYCLE_PLANNER_ABLATION mode=wo-dag scoring=LINEAR_SUM_NO_QUEUE event_simulation=0\n");
+    }
     const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
     const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
     require(!adaptive || native || count == 2, "streaming DAG requires two banks");
@@ -1067,7 +1076,7 @@ static int cycle_run(int argc, char ** argv) {
             std::array<int, 2> requested = {request.xg, request.xp};
             if (adaptive) {
                 const auto begin = ggml_time_us();
-                const auto best = profile.choose(regions, total, dim, tried, coalesce, &requested, native, window);
+                const auto best = profile.choose(regions, total, dim, tried, coalesce, &requested, native, window, linear_no_dag);
                 plan_ms = (ggml_time_us() - begin)/1e3;
                 chunk = request.xg = best.xg;
                 request.xp = best.xp;

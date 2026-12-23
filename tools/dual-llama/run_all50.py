@@ -1,4 +1,4 @@
-"""Run ShareGPT50 with calibrated fixed-layout DAG planning or historical replay."""
+"""Run ShareGPT50 with calibrated fixed-layout planning or historical replay."""
 import argparse
 import csv
 import json
@@ -99,7 +99,7 @@ def run_pc(a, rows):
     env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
                LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
                LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay),
-               LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation)
+               LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation, LLAMA_DUAL_PLANNER_ABLATION=a.planner_ablation)
     native = a.runtime_ablation == "wo-gpu-weight-streaming"
     if native:
         env["LLAMA_DUAL_NATIVE_PREFIX_NGL"] = str(a.native_prefix_ngl)
@@ -110,6 +110,12 @@ def run_pc(a, rows):
             coalesce_tail=a.coalesce_tail, window=a.window,
             **(dict(history_layout=a.history_layout, native_prefix_ngl=a.native_prefix_ngl,
                     weight_streaming=False, operator_offload=True) if native else {})), indent=2), encoding="utf-8")
+    if a.planner_ablation != "full":
+        (out / "planner-ablation.json").write_text(json.dumps(dict(
+            mode=a.planner_ablation, scoring="LINEAR_SUM_NO_QUEUE", event_simulation=False,
+            runtime_ablation=a.runtime_ablation, layout=a.layout, banks=a.banks,
+            window=a.window, resident=a.resident, mmap=a.mmap, coalesce_tail=a.coalesce_tail,
+            profile="live", candidates="full"), indent=2), encoding="utf-8")
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -124,6 +130,7 @@ def run_pc(a, rows):
         writer = None
         selection = {}
         mode_verified = a.runtime_ablation == "full"
+        planner_verified = a.planner_ablation == "full"
         native_verified = not native
         native_loads = 0
         native_contexts = 0
@@ -143,6 +150,12 @@ def run_pc(a, rows):
                     if mode != a.runtime_ablation:
                         raise RuntimeError("Runtime ablation mode mismatch")
                     mode_verified = True
+                if "CYCLE_PLANNER_ABLATION " in text:
+                    pm = dict(re.findall(r"(\w+)=([^\s]+)", text))
+                    if (pm.get("mode") != a.planner_ablation or
+                            pm.get("scoring") != "LINEAR_SUM_NO_QUEUE" or pm.get("event_simulation") != "0"):
+                        raise RuntimeError("Planner ablation mode mismatch")
+                    planner_verified = True
                 if "CYCLE_NATIVE_GPG " in text:
                     placement = dict(re.findall(r"(\w+)=([^\s]+)", text))
                     if native:
@@ -163,12 +176,14 @@ def run_pc(a, rows):
                         raise RuntimeError("Unexpected Native GPG streaming weights")
                 if "CYCLE_SELECT " in text:
                     selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ")):
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ", "CYCLE_PLANNER_ABLATION ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
                 if not mode_verified or not native_verified:
                     raise RuntimeError("Native binary did not report runtime ablation; rebuild llama-dual")
+                if not planner_verified:
+                    raise RuntimeError("Native binary did not report planner ablation; rebuild llama-dual")
                 i = len(results)
                 if i >= len(rows):
                     raise RuntimeError("Too many completions")
@@ -195,6 +210,8 @@ def run_pc(a, rows):
                                   native_gpu_layers=int(placement["gpu_layers"]),
                                   native_phone_layers=int(placement["phone_layers"]),
                                   native_prefix_ngl=a.native_prefix_ngl)
+                if a.planner_ablation != "full":
+                    result.update(planner_ablation=a.planner_ablation, planner_scoring="LINEAR_SUM_NO_QUEUE")
                 results.append(result)
                 if writer is None:
                     writer = csv.DictWriter(table, fieldnames=list(result))
@@ -247,6 +264,8 @@ def main():
     p.add_argument("--native-prefix-ngl", type=int, help="Number of GPU blocks at the end of the native PC prefix")
     p.add_argument("--runtime-ablation", choices=RUNTIME_ABLATIONS, default="full",
                    help="Opt-in PC runtime ablation; scheduling modes require Full Cycle history")
+    p.add_argument("--planner-ablation", choices=("full", "wo-dag"), default="full",
+                   help="Opt-in linear summed cost instead of DAG event simulation; keeps Full Cycle runtime")
     p.add_argument("--layout", default=LAYOUT)
     p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
     p.add_argument("--coalesce-tail", action="store_true", help="Use legacy small-tail coalescing before DAG selection")
@@ -304,6 +323,9 @@ def main():
             p.error("scheduling ablations must replay exact Full Cycle chunks via --history")
     if a.planner and (a.history or a.mode == "plan" or (not native and a.banks != 2)):
         p.error("--planner requires a two-bank sweep without --history")
+    if a.planner_ablation != "full" and (a.mode != "pc" or not a.planner or
+                                         a.runtime_ablation != "full" or a.banks != 2):
+        p.error("wo-dag requires pc --planner with the full two-bank runtime")
     if a.coalesce_tail and (not a.planner or a.mode != "pc"):
         p.error("--coalesce-tail requires pc --planner")
     if a.mmap and (a.mode != "pc" or a.resident == 1):

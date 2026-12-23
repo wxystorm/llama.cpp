@@ -68,10 +68,58 @@ struct cycle_profile {
         return std::isfinite(suffix) && suffix > 0;
     }
 
+    // w/o DAG: adapt the historical score_linear_no_dag to the dual
+    // runtime's measured Region service and XP-sized TCP frames in both
+    // directions. Fractional chunk counts deliberately ignore tail events;
+    // all rolling refills are exposed. No queues, dependencies or overlap.
+    bool score_linear_no_dag(const std::vector<region> & regions, int total,
+                             llama_ring_planner::candidate & c) const {
+        using llama_ring_planner::device;
+        if (total <= 0 || c.xg <= 0 || c.xp <= 0) { return false; }
+        size_t gpu_rank = 0;
+        for (size_t i = 0; i < regions.size(); ++i) {
+            const bool phone = regions[i].phone;
+            const int x = phone ? c.xp : c.xg;
+            const double work = estimate(x, [&](const point & p) { return p.compute_ms.at(i); });
+            if (!std::isfinite(work) || work < 0) { return false; }
+            c.busy_ms[(size_t) (phone ? device::PHONE : device::GPU)] += work * (double(total) / x);
+            if (!phone) {
+                // The first two banks are preloaded outside Prefill.
+                if (gpu_rank >= 2) {
+                    const double refill = refill_ms.at(gpu_rank);
+                    if (!std::isfinite(refill) || refill < 0) { return false; }
+                    c.weight_h2d_busy_ms += refill;
+                }
+                ++gpu_rank;
+            }
+            if (i + 1 < regions.size() && phone != regions[i + 1].phone) {
+                const size_t lane = phone ? 2 : 1;
+                const double transfer = estimate(c.xp, [](const point & p) { return p.link_ms; });
+                if (!std::isfinite(transfer) || transfer < 0) { return false; }
+                const double service = transfer * (double(total) / c.xp);
+                c.transfer_busy_ms[lane] += service;
+                c.transfer_service_ms[lane] += service;
+                c.transfer_event_count[lane] += (total + c.xp - 1) / c.xp;
+            }
+        }
+        c.weight_h2d_exposed_ms = c.weight_h2d_busy_ms;
+        c.wall_ms = c.weight_h2d_busy_ms;
+        for (size_t i = 0; i < c.busy_ms.size(); ++i) {
+            c.wall_ms += c.busy_ms[i];
+            c.service_ms_per_token[i] = c.busy_ms[i] / total;
+        }
+        for (double t : c.transfer_busy_ms) { c.wall_ms += t; }
+        c.pc_compute_bound_ms = c.busy_ms[(size_t) device::GPU];
+        c.phone_link_ms_per_token = (c.transfer_busy_ms[1] + c.transfer_busy_ms[2]) / total;
+        c.coarse_ms = c.wall_ms;
+        return std::isfinite(c.wall_ms) && c.wall_ms > 0;
+    }
+
     llama_ring_planner::candidate choose(const std::vector<region> & regions, int total, int dim,
                                          int & tried, bool coalesce = false,
                                          std::array<int, 2> * requested = nullptr,
-                                         bool native = false, int window = 16) const {
+                                         bool native = false, int window = 16,
+                                         bool linear_no_dag = false) const {
         using namespace llama_ring_planner;
         model m;
         m.layers = regions.back().hi;
@@ -119,14 +167,16 @@ struct cycle_profile {
                 if (!evaluated.insert((uint32_t(c.xg) << 16) | uint32_t(c.xp)).second) { continue; }
                 c.cycles = phone_count;
                 ++tried;
-                if ((native ? score_native(total, window, c) : simulate(m, layout, c)) && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
+                const bool valid = native ? score_native(total, window, c) :
+                    linear_no_dag ? score_linear_no_dag(regions, total, c) : simulate(m, layout, c);
+                if (valid && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
                     (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) {
                     best = std::move(c);
                     if (requested) { *requested = {xg, xp}; }
                 }
             }
         }
-        require(best.wall_ms > 0, "no dual DAG plan: need >=32 tokens and a valid calibration");
+        require(best.wall_ms > 0, "no dual plan: need >=32 tokens and a valid calibration");
         return best;
     }
 };

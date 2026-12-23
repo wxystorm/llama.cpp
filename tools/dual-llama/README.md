@@ -610,10 +610,39 @@ Try `--limit 1` first; the 16-layer phone Region must actually fit
 on the device (including HTP session and context buffers). Do not
 interpret an OOM as a throughput value.
 
+### Planner ablation: w/o DAG
+
+Use `--planner --planner-ablation wo-dag` on the PC. This is a
+planner-only ablation, based on the historical linear no-DAG score.
+It retains the Full Cycle placement, live calibration, candidate grid,
+ranking, tail-coalescing setting and runtime (including asynchronous
+refill, Bank reuse and Drain-First). It replaces the DAG makespan with
+the sum of per-Region compute service, link service and rolling weight
+refills. For a chunk width X and N tokens, service is scaled by N/X;
+both TCP directions use XP-sized frames. The first two preloaded Banks
+are excluded, and the remaining refills are counted without overlap.
+No queueing, overlap or per-tail event simulation is performed in the
+score. Actual execution still uses the normal Full Cycle scheduler.
+
+Run the phone exactly as for Full Cycle with the same layout and port.
+Only the PC binary needs rebuilding; the wire protocol is unchanged.
+
+```powershell
+python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout $Full --planner --planner-ablation wo-dag --out out\dual-32b-wo-dag
+```
+
+The output must report `CYCLE_RUNTIME_ABLATION mode=full` and
+`CYCLE_PLANNER_ABLATION mode=wo-dag scoring=LINEAR_SUM_NO_QUEUE event_simulation=0`.
+The live samples, per-request prediction, chosen widths and planning
+time are saved as usual, along with `planner-ablation.json`. Omit
+`--planner-ablation` to retain the original DAG mode. Match the
+Full Cycle's tail-coalescing option and other runtime settings.
+
 CPU loopback correctness and selected policy regressions:
 
 ```sh
 python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --quick --runtime-ablations
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --single-cycle
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --native-gpg
+python tools/dual-llama/plan_smoke.py build/bin/llama-dual --wo-dag
 ```
