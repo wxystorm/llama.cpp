@@ -124,10 +124,14 @@ struct runner {
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
     int dim, vocab;
     bool cycle_pc = false;
+    bool native_pc = false;
     runner(const char * path, int split, int threads, int ngl, int sessions = 0,
            int begin = 0, int rotate = 0, ggml_backend_buffer_t * bank = nullptr, bool pc_region = false,
-           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0, bool pc_mmap = false, bool prepare_only = false) {
-        const int count = sessions ? sessions : int(ngl > 0);
+           const llama_model * weight_source = nullptr, bool defer_context = false, bool htp_round_robin = false, int session_pool = 0, bool pc_mmap = false, bool prepare_only = false,
+           bool native_region = false, bool native_cuda = false) {
+        native_pc = native_region;
+        require(!native_pc || (pc_region && !bank && !weight_source && !prepare_only), "native PC must use ordinary model buffers");
+        const int count = sessions ? sessions : int(ngl > 0 || native_cuda);
         for (int i = 0; i < count; ++i) {
             const std::string name = sessions ? "HTP" + std::to_string((i + rotate) % (session_pool ? session_pool : sessions)) : "CUDA0";
             auto * dev = ggml_backend_dev_by_name(name.c_str());
@@ -142,7 +146,7 @@ struct runner {
         auto mp = llama_model_default_params();
         mp.devices = devices.data();
         mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
-        mp.no_host = true;
+        if (!native_pc) { mp.no_host = true; }
         mp.n_gpu_layers = ngl;
         mp.dual_qwen3_split = split;
         mp.dual_region_begin = begin;
@@ -154,7 +158,11 @@ struct runner {
         require(!pc_mmap || (pc_region && !weight_source && llama_supports_mmap()), "invalid or unsupported PC mmap");
         mp.use_mmap = !pc_region || pc_mmap;
         if (pc_mmap) { mp.use_direct_io = false; mp.use_mlock = false; }
-        if (pc_region && !ngl) { mp.use_extra_bufts = false; }
+        if (pc_region && !ngl && !native_pc) { mp.use_extra_bufts = false; }
+        if (native_pc) {
+            fprintf(stderr, "CYCLE_NATIVE_PC_MODEL begin=%d split=%d ngl=%d cuda=%d no_host=%d extra_bufts=%d\n",
+                    begin, split, ngl, int(native_cuda), int(mp.no_host), int(mp.use_extra_bufts));
+        }
         model.reset(prepare_only ? llama_dual_model_prepare_from_resident(path, mp, weight_source) :
                     weight_source ? llama_dual_model_load_from_resident(path, mp, weight_source) :
                      llama_model_load_from_file(path, mp));
@@ -171,8 +179,13 @@ struct runner {
         cp.n_threads = cp.n_threads_batch = threads;
         cp.embeddings = split > 0;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        cp.offload_kqv = ngl > 0;
-        if (cycle_pc) { cp.op_offload = false; }
+        if (native_pc) {
+            fprintf(stderr, "CYCLE_NATIVE_PC_CONTEXT split=%d ngl=%d op_offload=%d offload_kqv=%d\n",
+                    split, ngl, int(cp.op_offload), int(cp.offload_kqv));
+        } else {
+            cp.offload_kqv = ngl > 0;
+            if (cycle_pc) { cp.op_offload = false; }
+        }
         ctx.reset(llama_init_from_model(model.get(), cp));
         require(ctx != nullptr, "cannot initialize context");
     }

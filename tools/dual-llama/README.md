@@ -497,14 +497,16 @@ python tools/dual-llama/plan_smoke.py build/bin/llama-dual --mmap --70b-layout
 
 Rebuild both endpoints from the same revision. The default `full` mode
 retains the previous scheduling, prefetch, bank reuse, layout and planner
-behavior. The modes are independent; all use two Banks, and keep the
-same resident weight source and reusable Bank loader as Full Cycle.
+behavior. The first three modes use two Banks and keep the same
+resident weight source and reusable Bank loader as Full Cycle. Native
+GPG is a separate no-Bank baseline.
 
 | PC option | Physical layout | Chunk selection |
 |---|---|---|
 | `--runtime-ablation wo-async-prefetch` | Full Cycle | Replay Full Cycle actual XG/XP |
 | `--runtime-ablation wo-drain-first` | Full Cycle | Replay Full Cycle actual XG/XP |
 | `--runtime-ablation wo-multi-cycle` | `G8,G8,G8,G8,G8,P16,G8` | Fresh live DAG planning |
+| `--runtime-ablation wo-gpu-weight-streaming` | `G40,P16,G8` (C39/G1/P16/G8 with prefix NGL=1) | Replay Full Cycle actual XG/XP |
 
 For the first two, use the **latest complete 50-row Full Cycle
 requests.csv** for the same layout, not the bundled historical RPC
@@ -557,9 +559,43 @@ for the third, use:
 ./llama-dual cycle-phone-sweep "$HOME/models/Qwen3-32B-Q4_K_M.gguf" G8,G8,G8,G8,G8,P16,G8 0.0.0.0 50052 6 4
 ```
 
+Native GPG (w/o GPU Weight Streaming) uses the normal llama model
+allocation and native CPU/GPU scheduler, including operator offload.
+The two PC models remain loaded across requests; each request recreates
+its contexts without reloading weights. With CUDA, prefix NGL=1 and
+an 8-layer GPU suffix, the 32B placement is C39/G1/P16/G8 (9 resident
+GPU transformer blocks, 39 CPU blocks and 16 phone blocks). The output
+head follows the existing dual-llama placement. No canonical host copy,
+reusable weight Bank, weight uploader, or Bank refill is created.
+Native operator offload can still transfer CPU-resident operands as
+part of normal llama execution. This is a native GPG baseline, not an
+isolated toggle of streaming within the multi-cycle layout.
+
+Use explicit Full Cycle history layout for replay validation, and
+`--banks 0` without `--planner` or `--mmap`. From the repo root:
+
+```powershell
+$History = "tools\dual-llama\results\20261221\qwen3-32b\requests.csv"
+python tools/dual-llama/run_all50.py pc --exe $Exe --model $Model --ip $Phone --layout G40,P16,G8 --runtime-ablation wo-gpu-weight-streaming --native-prefix-ngl 1 --banks 0 --history $History --history-layout $Full --out out\dual-32b-wo-gpu-weight-streaming
+```
+
+Phone layout for this baseline (keep the usual HTP environment and
+legacy mapping):
+
+```sh
+export LLAMA_DUAL_WINDOW=16
+./llama-dual cycle-phone-sweep "$HOME/models/Qwen3-32B-Q4_K_M.gguf" G40,P16,G8 0.0.0.0 50052 6 4
+```
+
+Check `CYCLE_NATIVE_GPG` (cpu_layers=39 gpu_layers=9 phone_layers=16
+banks=0), `CYCLE_NATIVE_PC_CONTEXT` (op_offload=1) and the two initial
+`CYCLE_NATIVE_LOAD` records. No streaming `CYCLE_LOAD`, Bank allocation,
+or Bank wait is expected. Start with `--limit 1` to verify the fixed
+placement and memory budget on the real device.
+
 Match the Full Cycle's tail-coalescing option when re-planning the
 single-cycle layout. Check `CYCLE_RUNTIME_ABLATION` and
-`runtime-ablation.json` to identify the mode, and ensure the original
+`runtime-ablation.json` to identify the mode, and for the streaming ablations ensure the original
 resident/Bank-reuse log markers remain enabled. A new output directory
 and freshly restarted phone are required for each run.
 Try `--limit 1` first; the 16-layer phone Region must actually fit

@@ -54,7 +54,7 @@ struct cycle_topology {
     }
 };
 
-enum class cycle_runtime_mode { full, no_async_prefetch, no_drain_first, no_multi_cycle };
+enum class cycle_runtime_mode { full, no_async_prefetch, no_drain_first, no_multi_cycle, no_gpu_weight_streaming };
 
 #include "planner.inc"
 
@@ -393,10 +393,11 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
                           runner * ref, int64_t start, int64_t cold_start, int64_t preload_us,
                           int64_t & load_us, std::vector<double> * sample = nullptr,
                           double plan_ms = 0, double predicted = 0, int tried = 0,
-                          cycle_runtime_mode mode = cycle_runtime_mode::full) {
+                          cycle_runtime_mode mode = cycle_runtime_mode::full, int native_prefix_ngl = 0) {
     const int chunks = (total + xp - 1) / xp;
     const int transactions = int(topology.phone.size()) * chunks;
     std::vector<int> progress(stages);
+    const bool native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
     const bool fifo = mode == cycle_runtime_mode::no_drain_first;
     const bool sync_refill = mode == cycle_runtime_mode::no_async_prefetch;
     std::vector<int64_t> kv_ready(fifo ? stages : 0, start);
@@ -521,7 +522,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         const int  pos = progress[g], n = std::min(chunk, total - pos);
         require(!g || !equal_chunks || (job.pos == uint32_t(pos) && job.n == uint32_t(n)), "out-of-order hidden rows");
         if (!local.ctx) {
-            local.initialize(threads, cuda ? r.size() : 0, last ? -r.lo : r.hi);
+            local.initialize(threads, cuda ? (native && !g ? native_prefix_ngl : r.size()) : 0, last ? -r.lo : r.hi);
         }
         const auto begin = ggml_time_us();
         float *    out   = local.run(pos, n, g ? nullptr : tokens.data() + pos, g ? (equal_chunks ? job.hidden.data() : input.data()) : nullptr, !last);
@@ -607,6 +608,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             // All outputs have been materialized. No decode KV survives this one-shot request.
             llama_synchronize(local.ctx.get());
             local.ctx.reset();
+            if (native) { continue; } // Retain ordinary model buffers across requests.
             slot.active.reset();
             const int refill = g + count;
             owner[g % count] = refill;
@@ -634,7 +636,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             "CYCLE_DONE pc tokens=%d first_id=%d banks=%d prefill_ms=%.3f tps=%.3f "
             "preload_plus_prefill_ms=%.3f pc_cold_ms=%.3f load_sum_ms=%.3f bank_wait_ms=%.3f xg=%d xp=%d "
             "planner_ms=%.3f predicted_ms=%.3f tried=%d\n",
-            total, next, count, elapsed / 1e3, total * 1e6 / elapsed, (preload_us + elapsed) / 1e3,
+            total, next, native ? 0 : count, elapsed / 1e3, total * 1e6 / elapsed, (preload_us + elapsed) / 1e3,
             (start - cold_start + elapsed) / 1e3, load_us / 1e3, bank_wait_us / 1e3, chunk, xp, plan_ms, predicted, tried);
 }
 
@@ -690,27 +692,36 @@ static int cycle_run(int argc, char ** argv) {
     if (mode_name == "wo-async-prefetch") { mode = cycle_runtime_mode::no_async_prefetch; }
     else if (mode_name == "wo-drain-first") { mode = cycle_runtime_mode::no_drain_first; }
     else if (mode_name == "wo-multi-cycle") { mode = cycle_runtime_mode::no_multi_cycle; }
+    else if (mode_name == "wo-gpu-weight-streaming") { mode = cycle_runtime_mode::no_gpu_weight_streaming; }
     else { require(mode_name == "full", "invalid LLAMA_DUAL_RUNTIME_ABLATION"); }
+    const bool native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
     if (pc) {
         require(topology.local_edges == (mode == cycle_runtime_mode::no_multi_cycle),
                 "adjacent GPU windows require wo-multi-cycle and vice versa");
-        fprintf(stderr, "CYCLE_RUNTIME_ABLATION mode=%s async_prefetch=%d drain_first=%d cycles=%zu gpu_windows=%zu\n",
-                mode_name.c_str(), int(mode != cycle_runtime_mode::no_async_prefetch),
-                int(mode != cycle_runtime_mode::no_drain_first), topology.phone.size(), topology.gpu.size());
+        fprintf(stderr, "CYCLE_RUNTIME_ABLATION mode=%s async_prefetch=%d drain_first=%d cycles=%zu gpu_windows=%zu weight_streaming=%d\n",
+                mode_name.c_str(), int(!native && mode != cycle_runtime_mode::no_async_prefetch),
+                int(mode != cycle_runtime_mode::no_drain_first), topology.phone.size(), topology.gpu.size(), int(!native));
     }
     const int  port     = number(argv[5], 1, 65535);
     const int  threads  = number(argv[6], 1, 256);
     const int  sessions = pc ? 0 : number(argv[7], 0, 16);
     const bool cuda     = pc && !strcmp(argv[7], "cuda");
     require(!pc || cuda || !strcmp(argv[7], "cpu"), "expected cpu or cuda");
-    const int                            count      = pc ? number(argv[8], 1, 2) : 0;
+    const int banks = pc ? number(argv[8], native ? 0 : 1, native ? 0 : 2) : 0;
+    const int count = native ? 2 : banks; // Native slots own two independent, permanent models.
+    const char * native_ngl_env = std::getenv("LLAMA_DUAL_NATIVE_PREFIX_NGL");
+    const int native_prefix_ngl = native && cuda ? (native_ngl_env ? number(native_ngl_env, 0, regions.front().size() - 1) : 1) : 0;
+    require(!native || (sweep && topology.gpu.size() == 2 && topology.phone.size() == 1 &&
+                        native_prefix_ngl < regions.front().size()), "native GPG requires one PC prefix, one phone region and one PC suffix");
+    require(!native || cuda || !native_ngl_env || !strcmp(native_ngl_env, "0"), "CPU native GPG requires native prefix NGL=0");
     const char * plan_env = std::getenv("LLAMA_DUAL_PLANNER");
     const bool adaptive = sweep && pc && plan_env && !strcmp(plan_env, "1");
     const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
     const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
-    require(!adaptive || count == 2, "dual DAG requires two banks");
-    require(!pc || mode == cycle_runtime_mode::full || (sweep && count == 2),
-            "runtime ablations require a two-bank sweep");
+    require(!adaptive || (!native && count == 2), "dual DAG requires two streaming banks");
+    require(!pc || mode == cycle_runtime_mode::full || (sweep && (native || banks == 2)),
+            "streaming runtime ablations require a two-bank sweep");
+    require(!native || (!coalesce && !adaptive), "native GPG requires replay of actual chunk widths");
     require(!adaptive || (mode != cycle_runtime_mode::no_async_prefetch && mode != cycle_runtime_mode::no_drain_first),
             "replay Full Cycle chunks for scheduling ablations");
     cycle_profile profile;
@@ -727,12 +738,14 @@ static int cycle_run(int argc, char ** argv) {
     const char * mmap_env = std::getenv("LLAMA_DUAL_MMAP");
     const bool pc_mmap = pc && mmap_env && !strcmp(mmap_env, "1");
     const char * resident_env = std::getenv("LLAMA_DUAL_RESIDENT_WEIGHTS");
-    const bool resident = pc && (resident_env ? !strcmp(resident_env, "1") : sweep && !pc_mmap);
+    const bool resident = pc && !native && (resident_env ? !strcmp(resident_env, "1") : sweep && !pc_mmap);
+    require(!native || (!pc_mmap && (!resident_env || !strcmp(resident_env, "0"))),
+            "native GPG requires ordinary no-mmap weights, without a canonical cache");
     require(!pc_mmap || llama_supports_mmap(), "PC mmap is not supported on this platform");
     require(!pc_mmap || !resident, "PC mmap cannot be combined with resident weights");
     if (pc) {
         fprintf(stderr, "CYCLE_WEIGHT_SOURCE mode=%s resident=%d mmap=%d\n",
-                pc_mmap ? "MMAP" : resident ? "CPU_RESIDENT" : "FILE_READ", int(resident), int(pc_mmap));
+                native ? "NATIVE_RESIDENT" : pc_mmap ? "MMAP" : resident ? "CPU_RESIDENT" : "FILE_READ", int(resident), int(pc_mmap));
     }
     const char * reuse_env = std::getenv("LLAMA_DUAL_BANK_REUSE");
     require(!reuse_env || !strcmp(reuse_env, "0") || !strcmp(reuse_env, "1"),
@@ -797,7 +810,12 @@ static int cycle_run(int argc, char ** argv) {
         std::lock_guard<std::mutex> lock(loader);
         const auto                  start = ggml_time_us();
         std::shared_ptr<runner> m;
-        if (reuse) {
+        if (native) {
+            require(!slot.active && !slot.weights, "native GPG must not reload weights");
+            const int ngl = cuda ? (g ? r.size() : native_prefix_ngl) : 0;
+            m = std::make_shared<runner>(argv[2], split, threads, ngl, 0, split > 0 ? r.lo : 0, 0,
+                                         nullptr, true, nullptr, true, false, 0, false, false, true, cuda);
+        } else if (reuse) {
             m = slot.prepared[g];
             require(m && !m->ctx, "prepared Region is still in use");
             require(llama_dual_model_refill_bank(m->model.get(), uploader.get()), "prepared Bank refill failed");
@@ -807,16 +825,26 @@ static int cycle_run(int argc, char ** argv) {
                                          false, false, 0, pc_mmap);
         }
         require(llama_model_n_layer(m->model.get()) == layers, "layout does not cover model");
-        require(slot.weights, "missing weight bank");
+        require(native || slot.weights, "missing weight bank");
         const auto end = ggml_time_us();
         load_us += end - start;
         if (calibrating) { profile.refill_ms[g] = std::max<int64_t>(1, end - start) / 1e3; }
+        if (native) {
+            fprintf(stderr, "CYCLE_NATIVE_LOAD g=%d layers=%d..%d load_ms=%.3f\n",
+                    g, r.lo, r.hi - 1, (end - start) / 1e3);
+            return m;
+        }
         fprintf(stderr, "CYCLE_LOAD g=%d bank=%d layers=%d..%d begin_us=%lld end_us=%lld load_ms=%.3f bytes=%zu\n", g,
                 g % count, r.lo, r.hi - 1, (long long) start, (long long) end, (end - start) / 1e3,
                 ggml_backend_buffer_get_size(slot.weights));
         return m;
     };
     if (pc) {
+        if (native) {
+            fprintf(stderr, "CYCLE_NATIVE_GPG cpu_layers=%d gpu_layers=%d phone_layers=%d prefix_ngl=%d banks=0\n",
+                    regions.front().size() - native_prefix_ngl + (cuda ? 0 : regions.back().size()),
+                    native_prefix_ngl + (cuda ? regions.back().size() : 0), regions[1].size(), native_prefix_ngl);
+        }
         for (int i = 0; i < count; ++i) {
             slots[i].active = load(i);
         }
@@ -844,7 +872,7 @@ static int cycle_run(int argc, char ** argv) {
         }
     }
     const auto preload_us = ggml_time_us() - cold_start;
-    fprintf(stderr, "CYCLE_PLAN role=%s layout=%s banks=%d sessions=%d preload_ms=%.3f window=%d\n", argv[1], argv[3], count,
+    fprintf(stderr, "CYCLE_PLAN role=%s layout=%s banks=%d sessions=%d preload_ms=%.3f window=%d\n", argv[1], argv[3], banks,
             sessions, preload_us / 1e3, window);
     runner &                 first = pc ? *slots[0].active : *phone[0];
     const int                dim = first.dim, vocab = first.vocab;
@@ -1013,8 +1041,13 @@ static int cycle_run(int argc, char ** argv) {
                 load_us = 0;
                 const auto begin = ggml_time_us();
                 for (int b = 0; b < count; ++b) {
-                    require(!slots[b].active && !slots[b].loading.valid(), "previous bank not drained");
-                    slots[b].active = load(b);
+                    if (native) {
+                        require(slots[b].active && !slots[b].active->ctx && !slots[b].weights && !slots[b].loading.valid(),
+                                "native GPG model not retained");
+                    } else {
+                        require(!slots[b].active && !slots[b].loading.valid(), "previous bank not drained");
+                        slots[b].active = load(b);
+                    }
                 }
                 request_preload = ggml_time_us() - begin;
             }
@@ -1048,7 +1081,7 @@ static int cycle_run(int argc, char ** argv) {
             const auto start = ggml_time_us();
             link.transfer(header, sizeof(header), true);
             cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
-                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode);
+                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode, native_prefix_ngl);
             ref.reset();
             if (i + 1 < requests.size()) {
                 std::this_thread::sleep_for(std::chrono::seconds(delay));

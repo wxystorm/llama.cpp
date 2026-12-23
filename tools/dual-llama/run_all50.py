@@ -11,7 +11,7 @@ import time
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 HERE = Path(__file__).resolve().parent
 DEFAULT_HISTORY = HERE / "sharegpt50-historical.csv"
-RUNTIME_ABLATIONS = ("full", "wo-multi-cycle", "wo-async-prefetch", "wo-drain-first")
+RUNTIME_ABLATIONS = ("full", "wo-multi-cycle", "wo-async-prefetch", "wo-drain-first", "wo-gpu-weight-streaming")
 EXPECTED = {f"prompt_{g}_{i:02}.txt" for g in (0, 128, 256, 512, 1024) for i in range(1, 11)}
 
 
@@ -100,11 +100,16 @@ def run_pc(a, rows):
                LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
                LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay),
                LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation)
+    native = a.runtime_ablation == "wo-gpu-weight-streaming"
+    if native:
+        env["LLAMA_DUAL_NATIVE_PREFIX_NGL"] = str(a.native_prefix_ngl)
     if a.runtime_ablation != "full":
         (out / "runtime-ablation.json").write_text(json.dumps(dict(
             mode=a.runtime_ablation, layout=a.layout, history=str(a.history) if not a.planner else None,
             planner=a.planner, banks=a.banks, resident=a.resident, mmap=a.mmap,
-            coalesce_tail=a.coalesce_tail, window=a.window), indent=2), encoding="utf-8")
+            coalesce_tail=a.coalesce_tail, window=a.window,
+            **(dict(history_layout=a.history_layout, native_prefix_ngl=a.native_prefix_ngl,
+                    weight_streaming=False, operator_offload=True) if native else {})), indent=2), encoding="utf-8")
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -119,6 +124,9 @@ def run_pc(a, rows):
         writer = None
         selection = {}
         mode_verified = a.runtime_ablation == "full"
+        native_verified = not native
+        native_loads = 0
+        native_contexts = 0
         try:
             for line in proc.stdout:
                 log.write(line)
@@ -132,13 +140,31 @@ def run_pc(a, rows):
                     if mode != a.runtime_ablation:
                         raise RuntimeError("Runtime ablation mode mismatch")
                     mode_verified = True
+                if "CYCLE_NATIVE_GPG " in text:
+                    placement = dict(re.findall(r"(\w+)=([^\s]+)", text))
+                    if native:
+                        prefix, phone, tail = (int(x[1:]) for x in a.layout.split(","))
+                        gpu = a.native_prefix_ngl + (tail if a.backend == "cuda" else 0)
+                        if (int(placement["cpu_layers"]), int(placement["gpu_layers"]),
+                                int(placement["phone_layers"]), int(placement["banks"])) != (prefix + tail - gpu, gpu, phone, 0):
+                            raise RuntimeError("Native GPG placement mismatch")
+                        native_verified = True
+                if native:
+                    if "CYCLE_NATIVE_LOAD " in text:
+                        native_loads += 1
+                    if "CYCLE_NATIVE_PC_CONTEXT " in text:
+                        if "op_offload=1" not in text:
+                            raise RuntimeError("Native GPG operator offload is disabled")
+                        native_contexts += 1
+                    if any(m in text for m in ("CYCLE_LOAD ", "CYCLE_BANK_CAPACITY ", "DUAL_WEIGHT_COPY ")):
+                        raise RuntimeError("Unexpected Native GPG streaming weights")
                 if "CYCLE_SELECT " in text:
                     selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ")):
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
-                if not mode_verified:
+                if not mode_verified or not native_verified:
                     raise RuntimeError("Native binary did not report runtime ablation; rebuild llama-dual")
                 i = len(results)
                 if i >= len(rows):
@@ -157,6 +183,14 @@ def run_pc(a, rows):
                                   runtime_xg=int(metrics["xg"]), runtime_xp=int(metrics["xp"]))
                     if not a.planner and not result["token_count_match"]:
                         raise RuntimeError("Ablation prompt token count differs from Full Cycle")
+                if native:
+                    if (int(metrics["banks"]) != 0 or float(metrics["bank_wait_ms"]) != 0 or
+                            native_loads != 2 or native_contexts != 2 * (i + 1)):
+                        raise RuntimeError("Unexpected Native GPG load/context activity")
+                    result.update(native_cpu_layers=int(placement["cpu_layers"]),
+                                  native_gpu_layers=int(placement["gpu_layers"]),
+                                  native_phone_layers=int(placement["phone_layers"]),
+                                  native_prefix_ngl=a.native_prefix_ngl)
                 results.append(result)
                 if writer is None:
                     writer = csv.DictWriter(table, fieldnames=list(result))
@@ -205,6 +239,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["plan", "pc", "phone"])
     p.add_argument("--history")
+    p.add_argument("--history-layout", help="Full Cycle layout for Native GPG chunk replay")
+    p.add_argument("--native-prefix-ngl", type=int, help="Number of GPU blocks at the end of the native PC prefix")
     p.add_argument("--runtime-ablation", choices=RUNTIME_ABLATIONS, default="full",
                    help="Opt-in PC runtime ablation; scheduling modes require Full Cycle history")
     p.add_argument("--layout", default=LAYOUT)
@@ -217,7 +253,7 @@ def main():
     p.add_argument("--ip", default="10.169.55.47")
     p.add_argument("--port", type=int, default=50052)
     p.add_argument("--window", type=int, default=16, choices=range(1, 17))
-    p.add_argument("--banks", type=int, default=2, choices=(1, 2))
+    p.add_argument("--banks", type=int, default=2, choices=(0, 1, 2))
     p.add_argument("--resident", type=int, choices=(0, 1), help="CPU-resident weights (default 1, or 0 with --mmap)")
     p.add_argument("--mmap", action="store_true", help="Use normal PC GGUF mmap; disable CPU-resident weights")
     p.add_argument("--delay", type=int, default=5, choices=range(121))
@@ -227,7 +263,27 @@ def main():
     p.add_argument("--limit", type=int, default=50, choices=range(1, 51))
     p.add_argument("--out")
     a = p.parse_args()
-    if a.runtime_ablation != "full":
+    native = a.runtime_ablation == "wo-gpu-weight-streaming"
+    if native:
+        if (a.mode != "pc" or a.banks != 0 or a.planner or not a.history or
+                not a.history_layout or a.mmap or a.resident == 1):
+            p.error("Native GPG requires pc --banks 0 --history --history-layout, no planner/mmap/resident cache")
+        if not re.fullmatch(r"G[1-9][0-9]*,P[1-9][0-9]*,G[1-9][0-9]*", a.layout):
+            p.error("Native GPG requires layout G<pc_prefix>,P<phone>,G<pc_suffix>")
+        if not re.fullmatch(r"G[1-9][0-9]*(?:,P[1-9][0-9]*,G[1-9][0-9]*)+", a.history_layout):
+            p.error("Invalid Full Cycle history layout")
+        prefix, phone, tail = (int(x[1:]) for x in a.layout.split(","))
+        history_parts = a.history_layout.split(",")
+        if (sum(int(x[1:]) for x in history_parts if x[0] == "G"),
+                sum(int(x[1:]) for x in history_parts if x[0] == "P")) != (prefix + tail, phone):
+            p.error("Native GPG must retain Full Cycle's total PC/phone layer counts")
+        if a.native_prefix_ngl is None:
+            a.native_prefix_ngl = int(a.backend == "cuda")
+        if not 0 <= a.native_prefix_ngl < prefix or (a.backend == "cpu" and a.native_prefix_ngl):
+            p.error("Invalid --native-prefix-ngl for prefix/backend")
+    elif a.banks == 0 or a.history_layout is not None or a.native_prefix_ngl is not None:
+        p.error("Zero banks, history-layout and native-prefix-ngl are reserved for Native GPG")
+    if a.runtime_ablation != "full" and not native:
         if a.mode != "pc" or a.banks != 2:
             p.error("runtime ablation requires PC mode and two banks")
         if a.runtime_ablation == "wo-multi-cycle":
@@ -244,7 +300,7 @@ def main():
     if a.mmap and (a.mode != "pc" or a.resident == 1):
         p.error("--mmap requires PC mode without --resident 1")
     if a.resident is None:
-        a.resident = 0 if a.mmap else 1
+        a.resident = 0 if a.mmap or native else 1
     a.history = a.history or DEFAULT_HISTORY
     if a.mode == "plan":
         Path(a.plan).write_text(json.dumps(load_history(a.history, a.layout), indent=2), encoding="utf-8")
@@ -261,7 +317,7 @@ def main():
             # Manifest widths are ignored when the native planner is enabled.
             rows = [dict(prompt=name, adaptive=True, layout=a.layout, xg=128, xp=128) for name in names]
         else:
-            rows = load_history(a.history, a.layout)
+            rows = load_history(a.history, a.history_layout if native else a.layout)
         run_pc(a, rows[:a.limit])
 
 

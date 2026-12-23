@@ -20,6 +20,12 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation
     if ablation == "wo-multi-cycle":
         layout = "G1,G1,G2,G1,G1,P5,G2" if quick else "G7,G7,G8,G7,G7,P21,G7"
         phone_stages = 1
+    native = ablation == "wo-gpu-weight-streaming"
+    gpu_stages = 6
+    if native:
+        layout = "G6,P5,G2" if quick else "G36,P21,G7"
+        phone_stages = 1
+        gpu_stages = 2
     if quick:
         shapes[6] = (265, 265, 273)
     manifest = directory / "sweep.tsv"
@@ -35,9 +41,9 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation
         listener.bind(("127.0.0.1", 0))
         port = str(listener.getsockname()[1])
     env = dict(os.environ, LLAMA_DUAL_WINDOW=str(window), LLAMA_DUAL_SWEEP_DELAY="0",
-               LLAMA_DUAL_RESIDENT_WEIGHTS="1", LLAMA_DUAL_TIMING="0",
+               LLAMA_DUAL_RESIDENT_WEIGHTS=str(int(not native)), LLAMA_DUAL_TIMING="0",
                LLAMA_DUAL_BANK_REUSE=str(int(reuse)), LLAMA_DUAL_PLANNER="0",
-               LLAMA_DUAL_RUNTIME_ABLATION=ablation)
+               LLAMA_DUAL_RUNTIME_ABLATION=ablation, LLAMA_DUAL_NATIVE_PREFIX_NGL="0")
     phone_path = directory / "phone.log"
     with phone_path.open("wb") as log:
         phone = subprocess.Popen([exe, "cycle-phone-sweep", str(model), layout, "127.0.0.1", port, "2", "0"],
@@ -58,11 +64,19 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation
             phone_log = phone_path.read_bytes()
             assert b"CYCLE_SWEEP_DONE role=phone requests=9" in phone_log
             assert b"CYCLE_SWEEP_DONE role=pc requests=9" in pc.stderr
-            assert pc.stderr.count(b"CYCLE_HOST_CACHE ") == 1
+            assert pc.stderr.count(b"CYCLE_HOST_CACHE ") == int(not native)
             assert phone_log.count(b"context_reused=1") == 2
-            assert f"CYCLE_BANK_REUSE enabled={int(reuse)}".encode() in pc.stderr
+            assert f"CYCLE_BANK_REUSE enabled={int(reuse and not native)}".encode() in pc.stderr
             assert f"CYCLE_RUNTIME_ABLATION mode={ablation}".encode() in pc.stderr
-            if reuse:
+            if native:
+                assert pc.stderr.count(b"CYCLE_NATIVE_LOAD ") == 2
+                assert pc.stderr.count(b"CYCLE_NATIVE_PC_CONTEXT ") == 2 * len(shapes)
+                assert b"op_offload=1" in pc.stderr
+                assert b"CYCLE_LOAD " not in pc.stderr
+                assert b"DUAL_WEIGHT_COPY " not in pc.stderr
+                assert b"DUAL_BANK_BIND " not in pc.stderr
+                assert b"CYCLE_BANK_CAPACITY " not in pc.stderr
+            elif reuse:
                 assert pc.stderr.count(b"DUAL_BANK_BIND ") == 6
                 assert pc.stderr.count(b"DUAL_WEIGHT_UPLOADER ") == 1
                 assert pc.stderr.count(b"CYCLE_BANK_PREPARE ") == 1
@@ -86,13 +100,13 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation
                 assert len(checks) == ng
                 fingerprints.append([v[3] for v in checks])
                 max_rel = max(max_rel, *(float(v[2]) for v in checks))
-                for stage in range(6):
+                for stage in range(gpu_stages):
                     rows = re.findall(rb"CYCLE_PC g=" + str(stage).encode() + rb" bank=\d+ pos=(\d+) n=(\d+)", p)
                     assert [(int(a), int(b)) for a, b in rows] == [(j, min(xg, total-j)) for j in range(0, total, xg)]
                 for stage in range(phone_stages):
                     rows = re.findall(rb"CYCLE_PHONE p=" + str(stage).encode() + rb" pos=(\d+) n=(\d+)", h)
                     assert [(int(a), int(b)) for a, b in rows] == [(j, min(xp, total-j)) for j in range(0, total, xp)]
-                assert p.count(b"CYCLE_PC ") == 6 * ng
+                assert p.count(b"CYCLE_PC ") == gpu_stages * ng
                 assert h.count(b"CYCLE_PHONE ") == phone_stages * np
                 assert p.count(b"CYCLE_PC_SEND ") == p.count(b"CYCLE_PC_RECV ") == phone_stages * np
                 assert h.count(b"CYCLE_PHONE_RX ") == h.count(b"CYCLE_PHONE_TX ") == phone_stages * np
@@ -122,6 +136,8 @@ if __name__ == "__main__":
                 if mode != "wo-multi-cycle":
                     assert fingerprints == baseline, "Runtime scheduling changed logits"
                 print("PASS", mode, flush=True)
+            test(exe, model, directory, 0, 16, quick=quick, ablation="wo-gpu-weight-streaming")
+            print("PASS wo-gpu-weight-streaming", flush=True)
             sys.exit(0)
         for banks, window in ((1, 1), (2, 16)):
             reused = test(exe, model, directory, banks, window, quick=quick)
