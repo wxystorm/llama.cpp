@@ -1,8 +1,8 @@
 # 32B dual-llama Runtime ablations (2026-12-22)
 
 Qwen3-32B-Q4_K_M, ShareGPT50_short (50 prompts, 27,417 tokens).
-PC and phone both run llama.cpp. CPU-resident weights, two GPU Banks,
-Bank reuse enabled, legacy HTP mapping, and tail coalescing disabled.
+PC and phone both run llama.cpp, using legacy HTP mapping and no tail coalescing.
+Streaming modes use CPU-resident weights and two reusable GPU Banks.
 Full Cycle reference: [requests.csv](../../20261221/qwen3-32b/requests.csv)
 and [summary.csv](../../20261221/qwen3-32b/summary.csv).
 
@@ -15,16 +15,20 @@ and [summary.csv](../../20261221/qwen3-32b/summary.csv).
   and Drain-First retained. All 50 request completions were supplied;
   final sweep footer was not included in the supplied console excerpt.
 
+- w/o GPU Weight Streaming (2026-12-23): Native GPG + Operator Offload,
+  G40/P16/G8 (C39/G1/P16/G8), zero Banks, no mmap. Independent native
+  calibration (8 samples, 53.748 s) and Chunk selection; 50/50 PASS.
+
 ## Weighted Prefill throughput (tok/s)
 
-| Group | Full Cycle | w/o Multi-Cycle | w/o Async Prefetch |
-|---|---:|---:|---:|
-| all | 206.281 | 158.720 | 159.181 |
-| 0 | 65.769 | 50.585 | 48.655 |
-| 128 | 120.184 | 97.370 | 91.797 |
-| 256 | 179.729 | 132.761 | 114.836 |
-| 512 | 244.840 | 181.318 | 196.918 |
-| 1024 | 257.791 | 203.101 | 212.407 |
+| Group | Full Cycle | w/o Multi-Cycle | w/o Async Prefetch | w/o GPU Weight Streaming |
+|---|---:|---:|---:|---:|
+| all | 206.281 | 158.720 | 159.181 | 118.502 |
+| 0 | 65.769 | 50.585 | 48.655 | 41.991 |
+| 128 | 120.184 | 97.370 | 91.797 | 73.683 |
+| 256 | 179.729 | 132.761 | 114.836 | 100.312 |
+| 512 | 244.840 | 181.318 | 196.918 | 138.086 |
+| 1024 | 257.791 | 203.101 | 212.407 | 144.377 |
 
 Results are transcribed from the supplied per-request console output;
 prefill times are reconstructed from the token counts and throughput
