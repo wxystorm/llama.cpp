@@ -2,6 +2,8 @@
 import argparse
 import csv
 import json
+import hashlib
+import math
 import os
 from pathlib import Path
 import re
@@ -91,6 +93,60 @@ def summarize(row, metrics, index):
                 throughput_ratio=tps / row["old_tps"])
 
 
+def prepare_profile_replay(a, rows, out):
+    """Validate recorded CYCLE_SAMPLE rows and preserve their source copies."""
+    sources = [Path(a.profile_jsonl)]
+    if a.profile_short_jsonl:
+        sources.append(Path(a.profile_short_jsonl))
+    regions = a.layout.split(",")
+    gpu = [i for i, r in enumerate(regions) if r.startswith("G")]
+    widths = [16, 24, 32, 64, 96, 128, 192, 256]
+    if a.coalesce_tail:
+        widths.append(320)
+    lines = [f"{a.layout} {len(sources)} {len(rows)}"]
+    provenance = []
+    for source_i, source in enumerate(sources):
+        raw = source.read_bytes()
+        samples = {}
+        calibrations = []
+        for line in raw.decode("utf-8-sig").splitlines():
+            item = json.loads(line)
+            if "region" not in item:
+                calibrations.append(int(item["samples"]))
+                continue
+            w, r = int(item["width"]), int(item["region"])
+            if w not in widths or not 0 <= r < len(regions) or (w, r) in samples:
+                raise ValueError(f"Invalid/duplicate profile sample {source}: width={w}, region={r}")
+            c, link, refill = (float(item[k]) for k in ("compute_ms", "link_ms", "refill_ms"))
+            if not all(math.isfinite(v) for v in (c, link, refill)) or c <= 0 or link <= 0 or refill < 0:
+                raise ValueError(f"Invalid profile timing in {source}")
+            samples[w, r] = (c, link, refill)
+        if len(samples) != len(widths)*len(regions) or calibrations != [len(widths)]:
+            raise ValueError(f"Incomplete or incompatible calibration: {source}")
+        lines.append(str(len(widths)))
+        for w in widths:
+            v = [samples[w, r] for r in range(len(regions))]
+            if any(t[1] != v[0][1] for t in v):
+                raise ValueError(f"Inconsistent link sample: {source}, width={w}")
+            lines.append(" ".join(map(str, [w, v[0][1]] + [t[0] for t in v])))
+        refills = [sum(samples[w, r][2] for w in widths)/len(widths) for r in gpu]
+        if any(v <= 0 for v in refills):
+            raise ValueError(f"Invalid GPU refill samples: {source}")
+        lines.append(" ".join(map(str, refills)))
+        name = f"planning-profile-{source_i}.jsonl"
+        (out / name).write_bytes(raw)
+        provenance.append(dict(id=source_i, source=str(source.resolve()), file=name,
+                               sha256=hashlib.sha256(raw).hexdigest()))
+    ids = [int(len(sources) == 2 and row["prompt"].split("_")[1] in ("0", "128")) for row in rows]
+    lines.append(" ".join(map(str, ids)))
+    replay = out / "profile-replay.tsv"
+    replay.write_text("\n".join(lines) + "\n", encoding="ascii")
+    (out / "profile-replay.json").write_text(json.dumps(dict(profiles=provenance,
+        layout=a.layout, requests=[dict(prompt=r["prompt"], profile_id=i) for r, i in zip(rows, ids)],
+        note="Live calibration is warmup only; selection uses the recorded profile."), indent=2), encoding="utf-8")
+    return replay, ids
+
+
 def run_pc(a, rows):
     out = Path(a.out or ("dual-all50-" + time.strftime("%Y%m%d-%H%M%S"))).resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -100,6 +156,11 @@ def run_pc(a, rows):
                LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
                LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay),
                LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation, LLAMA_DUAL_PLANNER_ABLATION=a.planner_ablation)
+    env.pop("LLAMA_DUAL_PROFILE_REPLAY", None)
+    replay_ids = None
+    if a.profile_jsonl:
+        replay, replay_ids = prepare_profile_replay(a, rows, out)
+        env["LLAMA_DUAL_PROFILE_REPLAY"] = str(replay)
     native = a.runtime_ablation == "wo-gpu-weight-streaming"
     if native:
         env["LLAMA_DUAL_NATIVE_PREFIX_NGL"] = str(a.native_prefix_ngl)
@@ -115,7 +176,7 @@ def run_pc(a, rows):
             mode=a.planner_ablation, scoring="LINEAR_SUM_NO_QUEUE", event_simulation=False,
             runtime_ablation=a.runtime_ablation, layout=a.layout, banks=a.banks,
             window=a.window, resident=a.resident, mmap=a.mmap, coalesce_tail=a.coalesce_tail,
-            profile="live", candidates="full"), indent=2), encoding="utf-8")
+            profile="recorded" if a.profile_jsonl else "live", candidates="full"), indent=2), encoding="utf-8")
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -135,6 +196,7 @@ def run_pc(a, rows):
         native_loads = 0
         native_contexts = 0
         calibration_samples = 0
+        replay_seen = set()
         try:
             for line in proc.stdout:
                 log.write(line)
@@ -174,9 +236,15 @@ def run_pc(a, rows):
                         native_contexts += 1
                     if any(m in text for m in ("CYCLE_LOAD ", "CYCLE_BANK_CAPACITY ", "DUAL_WEIGHT_COPY ")):
                         raise RuntimeError("Unexpected Native GPG streaming weights")
+                if "CYCLE_PROFILE_REPLAY " in text:
+                    m = dict(re.findall(r"(\w+)=([^\s]+)", text))
+                    idx = int(m["index"]) - 1
+                    if replay_ids is None or idx != len(results) or idx in replay_seen or int(m["profile"]) != replay_ids[idx]:
+                        raise RuntimeError("Recorded profile selection mismatch")
+                    replay_seen.add(idx)
                 if "CYCLE_SELECT " in text:
                     selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ", "CYCLE_PLANNER_ABLATION ")):
+                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_PROFILE_REPLAY ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ", "CYCLE_PLANNER_ABLATION ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
@@ -196,6 +264,10 @@ def run_pc(a, rows):
                             metrics[key] = selection[key]
                     selection = {}
                 result = summarize(rows[i], metrics, i + 1)
+                if replay_ids is not None:
+                    if i not in replay_seen:
+                        raise RuntimeError("Recorded profile not used; rebuild llama-dual")
+                    result["planning_profile_id"] = replay_ids[i]
                 if a.runtime_ablation != "full":
                     result.update(runtime_ablation=a.runtime_ablation, runtime_layout=a.layout,
                                   runtime_xg=int(metrics["xg"]), runtime_xp=int(metrics["xp"]))
@@ -268,6 +340,8 @@ def main():
                    help="Opt-in linear summed cost instead of DAG event simulation; keeps Full Cycle runtime")
     p.add_argument("--layout", default=LAYOUT)
     p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
+    p.add_argument("--profile-jsonl", help="Recorded Full Cycle calibration, used instead of live samples for planning")
+    p.add_argument("--profile-short-jsonl", help="Optional separate recorded calibration for prompt groups 0 and 128")
     p.add_argument("--coalesce-tail", action="store_true", help="Use legacy small-tail coalescing before DAG selection")
     p.add_argument("--plan", default="chunk-plan.json")
     p.add_argument("--prompts", default=r"E:\llama\datasets\sharegpt\sharegpt50_short")
@@ -326,6 +400,10 @@ def main():
     if a.planner_ablation != "full" and (a.mode != "pc" or not a.planner or
                                          a.runtime_ablation != "full" or a.banks != 2):
         p.error("wo-dag requires pc --planner with the full two-bank runtime")
+    if a.profile_short_jsonl and not a.profile_jsonl:
+        p.error("--profile-short-jsonl requires --profile-jsonl")
+    if a.profile_jsonl and (a.mode != "pc" or not a.planner or a.runtime_ablation != "full" or a.banks != 2):
+        p.error("recorded profiles require pc --planner with full two-bank runtime")
     if a.coalesce_tail and (not a.planner or a.mode != "pc"):
         p.error("--coalesce-tail requires pc --planner")
     if a.mmap and (a.mode != "pc" or a.resident == 1):

@@ -671,6 +671,54 @@ static std::vector<sweep_request> read_sweep(const char * path) {
     return requests;
 }
 
+// Recorded calibration is for scoring only. Keep the live warmup and
+// all runtime state transitions unchanged, including the initial Banks.
+struct cycle_profile_replay {
+    std::vector<cycle_profile> profiles;
+    std::vector<size_t> ids;
+};
+
+static cycle_profile_replay read_profile_replay(const char * path, const std::string & layout,
+                                                size_t regions, size_t stages, size_t jobs,
+                                                bool coalesce) {
+    std::ifstream in(path);
+    std::string actual_layout;
+    size_t count = 0, n_jobs = 0;
+    require(bool(in >> actual_layout >> count >> n_jobs) && actual_layout == layout &&
+            count >= 1 && count <= 2 && n_jobs == jobs, "invalid recorded profile header/layout");
+    cycle_profile_replay result;
+    const std::vector<int> widths = coalesce ? std::vector<int>{16,24,32,64,96,128,192,256,320}
+                                            : std::vector<int>{16,24,32,64,96,128,192,256};
+    for (size_t k = 0; k < count; ++k) {
+        size_t n = 0;
+        require(bool(in >> n) && n == widths.size(), "invalid recorded profile width count");
+        cycle_profile p;
+        for (int w : widths) {
+            cycle_profile::point pt{};
+            require(bool(in >> pt.width >> pt.link_ms) && pt.width == w &&
+                    std::isfinite(pt.link_ms) && pt.link_ms > 0, "invalid recorded link sample");
+            pt.compute_ms.resize(regions);
+            for (double & t : pt.compute_ms) {
+                require(bool(in >> t) && std::isfinite(t) && t > 0, "invalid recorded compute sample");
+            }
+            p.samples.push_back(std::move(pt));
+        }
+        p.refill_ms.resize(stages);
+        for (double & t : p.refill_ms) {
+            require(bool(in >> t) && std::isfinite(t) && t > 0, "invalid recorded refill sample");
+        }
+        result.profiles.push_back(std::move(p));
+    }
+    for (size_t i = 0; i < jobs; ++i) {
+        size_t id = 0;
+        require(bool(in >> id) && id < count, "invalid recorded profile request id");
+        result.ids.push_back(id);
+    }
+    std::string trailing;
+    require(!(in >> trailing), "unexpected recorded profile data");
+    return result;
+}
+
 static int cycle_run(int argc, char ** argv) {
     const bool sweep = !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep");
     const bool pc    = !strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-pc-sweep");
@@ -740,6 +788,13 @@ static int cycle_run(int argc, char ** argv) {
     const int                            layers     = regions.back().hi;
     profile.refill_ms.resize(stages);
     bool calibrating = adaptive;
+    cycle_profile_replay replay;
+    const char * replay_path = pc ? std::getenv("LLAMA_DUAL_PROFILE_REPLAY") : nullptr;
+    if (replay_path) {
+        require(adaptive && mode == cycle_runtime_mode::full && banks == 2,
+                "recorded profiles require full adaptive two-bank runtime");
+        replay = read_profile_replay(replay_path, argv[3], regions.size(), stages, requests.size(), coalesce);
+    }
     std::vector<std::unique_ptr<runner>> phone(topology.phone.size());
     std::mutex                           loader;
     // Sources outlive the leased GPU Banks and their asynchronous uploads.
@@ -1076,8 +1131,12 @@ static int cycle_run(int argc, char ** argv) {
             std::array<int, 2> requested = {request.xg, request.xp};
             if (adaptive) {
                 const auto begin = ggml_time_us();
-                const auto best = profile.choose(regions, total, dim, tried, coalesce, &requested, native, window, linear_no_dag);
+                const auto & scoring_profile = replay_path ? replay.profiles.at(replay.ids.at(i)) : profile;
+                const auto best = scoring_profile.choose(regions, total, dim, tried, coalesce, &requested, native, window, linear_no_dag);
                 plan_ms = (ggml_time_us() - begin)/1e3;
+                if (replay_path) {
+                    fprintf(stderr, "CYCLE_PROFILE_REPLAY index=%zu profile=%zu\n", i+1, replay.ids.at(i));
+                }
                 chunk = request.xg = best.xg;
                 request.xp = best.xp;
                 predicted = best.wall_ms;
