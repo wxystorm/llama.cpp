@@ -14,8 +14,9 @@ CPU-resident weights, two Banks and no tail coalescing are retained.
 All 50 selected XG/XP pairs match the previous reference. See the
 [matched w/o DAG result](../20261223/32b-planner-ablations/README.md).
 
-Prefill times are reconstructed from throughput rounded to three decimal
-places; unreported detailed timing counters are blank. The calibration
+The original requests.csv and summary.csv supplied after the initial
+console transcription provide exact recorded Prefill times, per-request
+Bank wait, cumulative load, preload-plus-Prefill time and first token IDs. The calibration
 summary retains the two historical recorded-profile source runs; the
 new sweep's live warmup calibration timing was not supplied. Previous
 data remain in Git history.

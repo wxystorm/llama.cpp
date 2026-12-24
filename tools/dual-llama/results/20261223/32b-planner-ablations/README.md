@@ -13,10 +13,9 @@ XG=XP=min(prompt tokens, fixed width); no calibration or dynamic search.
 w/o DAG (2026-12-24): identical Full Cycle Runtime and independent XG/XP
 search, using linear sum scoring with no event simulation. Both new Full
 DAG and w/o DAG sweeps replay the Long/Short profiles with tail coalescing
-disabled and completed all 50 requests. The 49 shared profile IDs match.
-The first w/o DAG selection header is absent, so its profile ID, predicted
-time, requested widths and candidate count are blank. Executed widths and
-planner times are available. Fixed-width results remain from earlier batches.
+disabled and completed all 50 requests. All 50 recorded profile IDs match. Original request and summary CSV files
+provide exact Prefill timings, candidate counts, requested/executed
+widths, predicted times, Bank waits, cumulative load and first token IDs. Fixed-width results remain from earlier batches.
 
 ## Weighted Prefill throughput (tok/s)
 
@@ -29,8 +28,9 @@ planner times are available. Fixed-width results remain from earlier batches.
 | 512 | 266.712 | 181.768 | 237.024 | 249.402 |
 | 1024 | 285.205 | 205.746 | 229.924 | 282.430 |
 
-Transcribed from console output. Prefill times are reconstructed from
-reported throughput rounded to three decimals; unavailable counters are blank.
+Fixed-width results were transcribed from console output; their Prefill
+times are reconstructed from throughput rounded to three decimals.
+Full DAG and w/o DAG use their original CSV timing records.
 
 Matched Full vs w/o DAG: 219.937 vs 201.846 tok/s (+8.96%). Mean Planner time: 2.211 vs 0.050 ms.
-Both console excerpts contain 50 request completions; final sweep footers and detailed PC/phone traces were not supplied. Actual network comparability has not been independently verified.
+Both original CSV files contain 50 PASS records; final sweep footers and detailed PC/phone traces were not supplied. Actual network comparability has not been independently verified.
