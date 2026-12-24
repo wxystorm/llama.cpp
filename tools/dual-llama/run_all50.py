@@ -1,5 +1,6 @@
 """Run ShareGPT50 with calibrated fixed-layout planning or historical replay."""
 import argparse
+from contextlib import contextmanager
 import csv
 import json
 import hashlib
@@ -7,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 
@@ -40,18 +42,25 @@ def load_history(path, expected_layout=LAYOUT):
     return rows
 
 
-def prepare(out, rows, prompts):
+def prompt_inputs(rows, prompts):
     files = list(Path(prompts).rglob("prompt_*.txt"))
-    jobs = out / "prompts"
-    jobs.mkdir()
-    lines = []
-    for i, row in enumerate(rows, 1):
+    inputs = {}
+    for row in rows:
         matches = [f for f in files if f.name == row["prompt"]]
         if len(matches) != 1:
             raise ValueError("Missing or ambiguous prompt: " + row["prompt"])
         # Same newline/BOM normalization as the historical Python HTTP client.
+        inputs[row["prompt"]] = matches[0].read_text(encoding="utf-8-sig").encode("utf-8")
+    return inputs
+
+
+def prepare(out, rows, inputs):
+    jobs = out / "prompts"
+    jobs.mkdir()
+    lines = []
+    for i, row in enumerate(rows, 1):
         file = jobs / f"{i:03d}.txt"
-        file.write_bytes(matches[0].read_text(encoding="utf-8-sig").encode("utf-8"))
+        file.write_bytes(inputs[row["prompt"]])
         lines.append(f"{row['xg']}\t{row['xp']}\t{file.resolve()}\n")
     manifest = out / "manifest.tsv"
     manifest.write_text("".join(lines), encoding="utf-8")
@@ -93,11 +102,12 @@ def summarize(row, metrics, index):
                 throughput_ratio=tps / row["old_tps"])
 
 
-def prepare_profile_replay(a, rows, out):
+def prepare_profile_replay(a, rows, out, sources=None):
     """Validate recorded CYCLE_SAMPLE rows and preserve their source copies."""
-    sources = [Path(a.profile_jsonl)]
-    if a.profile_short_jsonl:
-        sources.append(Path(a.profile_short_jsonl))
+    if sources is None:
+        sources = [Path(a.profile_jsonl)]
+        if a.profile_short_jsonl:
+            sources.append(Path(a.profile_short_jsonl))
     regions = a.layout.split(",")
     gpu = [i for i, r in enumerate(regions) if r.startswith("G")]
     widths = [16, 24, 32, 64, 96, 128, 192, 256]
@@ -147,20 +157,220 @@ def prepare_profile_replay(a, rows, out):
     return replay, ids
 
 
+def atomic_write(path, data):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+@contextmanager
+def run_lock(out):
+    # OS releases the lock even if the PC process is killed.
+    with (out / "run.lock").open("a+b") as f:
+        if f.tell() == 0:
+            f.write(b"0")
+            f.flush()
+        f.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise RuntimeError("Output directory is already in use; stop the previous PC run") from e
+        yield
+
+
+def file_identity(path):
+    p = Path(shutil.which(str(path)) or path).resolve()
+    if not p.is_file():
+        return dict(path=str(p))
+    st = p.stat()
+    return dict(path=str(p), size=st.st_size, mtime_ns=st.st_mtime_ns)
+
+
+def run_config(a, inputs):
+    options = ("layout", "planner", "runtime_ablation", "planner_ablation", "banks", "resident",
+               "mmap", "coalesce_tail", "window", "backend", "delay", "ip", "port", "native_prefix_ngl")
+    config = {k: getattr(a, k) for k in options}
+    config.update(threads=a.threads or 8, model=file_identity(a.model), exe=file_identity(a.exe),
+                  bank_reuse=os.getenv("LLAMA_DUAL_BANK_REUSE", "1"),
+                  profiles=[hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                            for path in (a.profile_jsonl, a.profile_short_jsonl) if path])
+    return dict(config=config, prompts={name: hashlib.sha256(data).hexdigest()
+                                       for name, data in inputs.items()})
+
+
+def read_completed(out, rows, a):
+    # JSONL is the authoritative checkpoint. A missing final newline means
+    # that record was interrupted; rerun it rather than trusting partial data.
+    path = out / "requests.jsonl"
+    if not path.exists():
+        if (out / "requests.csv").exists() and (out / "requests.csv").stat().st_size:
+            raise ValueError("Missing requests.jsonl; cannot safely resume from CSV alone")
+        return []
+    results = []
+    lines = path.read_bytes().splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if not line.endswith(b"\n") and i == len(lines) - 1:
+            print("Ignoring incomplete last JSONL record", flush=True)
+            break
+        r = json.loads(line)
+        if (i >= len(rows) or r.get("index") != i + 1 or r.get("prompt") != rows[i]["prompt"] or
+                r.get("status") != "PASS" or r.get("runtime_layout", a.layout) != a.layout):
+            raise ValueError("Invalid completed request at index " + str(i + 1))
+        if any(not math.isfinite(float(r[k])) or float(r[k]) <= 0
+               for k in ("prompt_n", "prefill_ms", "prefill_tps", "xg", "xp")):
+            raise ValueError("Invalid completed request metrics at index " + str(i + 1))
+        if (r.get("runtime_ablation", "full") != a.runtime_ablation or
+                r.get("planner_ablation", "full") != a.planner_ablation):
+            raise ValueError("Completed request ablation mismatch")
+        if not a.planner and (r["xg"], r["xp"]) != (rows[i]["xg"], rows[i]["xp"]):
+            raise ValueError("Historical chunk checkpoint mismatch")
+        if results and set(r) != set(results[0]):
+            raise ValueError("Inconsistent completed request fields")
+        results.append(r)
+    return results
+
+
+def rebuild_checkpoints(out, results):
+    # Recover the CSV if interrupted between JSONL and CSV writes.
+    atomic_write(out / "requests.jsonl", "".join(json.dumps(r) + "\n" for r in results).encode("utf-8"))
+    path = out / "requests.csv"
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        if results:
+            writer = csv.DictWriter(f, fieldnames=list(results[0]))
+            writer.writeheader()
+            writer.writerows(results)
+    os.replace(tmp, path)
+
+
+def validate_resume(out, rows, inputs, a, config, plan_path, completed):
+    if not plan_path.exists():
+        raise ValueError("Missing original job plan; use a new output directory")
+    saved = json.loads(plan_path.read_text(encoding="utf-8"))
+    if saved != rows[:len(saved)]:
+        raise ValueError("Resume requires the same job plan and a limit no smaller than the original")
+    config_path = out / "run-config.json"
+    if config_path.exists():
+        old = json.loads(config_path.read_text(encoding="utf-8"))
+        if old["config"] != config["config"] or any(config["prompts"].get(k) != v for k, v in old["prompts"].items()):
+            raise ValueError("Resume configuration or prompt contents changed")
+    else:
+        # Legacy runs lack a complete configuration snapshot. Verify the
+        # immutable prompt copies and the options recorded in their logs.
+        for i, row in enumerate(saved, 1):
+            if (out / "prompts" / f"{i:03d}.txt").read_bytes() != inputs[row["prompt"]]:
+                raise ValueError("Original prompt contents changed")
+        markers = {}
+        names = ("CYCLE_RUNTIME_ABLATION ", "CYCLE_PLAN role=cycle-pc", "CYCLE_WEIGHT_SOURCE ",
+                 "CYCLE_TAIL_COALESCE ", "CYCLE_PLANNER_ABLATION ")
+        if (out / "pc.log").exists():
+            with (out / "pc.log").open(encoding="utf-8", errors="replace") as log:
+                for line in log:
+                    for name in names:
+                        if name in line:
+                            markers[name] = dict(re.findall(r"(\w+)=([^\s]+)", line))
+        def marker(name):
+            return [markers[name]] if name in markers else []
+        for name, fields in (
+            ("CYCLE_RUNTIME_ABLATION ", dict(mode=a.runtime_ablation)),
+            ("CYCLE_PLAN role=cycle-pc", dict(layout=a.layout, banks=str(a.banks), window=str(a.window))),
+            ("CYCLE_WEIGHT_SOURCE ", dict(resident=str(a.resident), mmap=str(int(a.mmap)))),
+        ):
+            for record in marker(name):
+                if any(record.get(k) != v for k, v in fields.items()):
+                    raise ValueError("Legacy resume configuration mismatch: " + name)
+        if completed and bool(marker("CYCLE_TAIL_COALESCE ")) != a.coalesce_tail:
+            raise ValueError("Legacy resume tail coalescing mismatch")
+        if completed and bool(marker("CYCLE_PLANNER_ABLATION ")) != (a.planner_ablation != "full"):
+            raise ValueError("Legacy resume planner ablation mismatch")
+        if completed and (out / "profile-replay.json").exists() != bool(a.profile_jsonl):
+            raise ValueError("Resume requires the original recorded-profile arguments")
+        print("WARNING: legacy run has no config snapshot; confirm model, binary, device and network are unchanged", flush=True)
+    if a.profile_jsonl:
+        paths = [Path(x) for x in (a.profile_jsonl, a.profile_short_jsonl) if x]
+        metadata = out / "profile-replay.json"
+        if metadata.exists():
+            recorded = json.loads(metadata.read_text(encoding="utf-8"))["profiles"]
+            if [r["sha256"] for r in recorded] != config["config"]["profiles"]:
+                raise ValueError("Recorded planner profile list changed")
+        for i, path in enumerate(paths):
+            original = out / f"planning-profile-{i}.jsonl"
+            if original.exists() and original.read_bytes() != path.read_bytes():
+                raise ValueError("Recorded planner profile changed")
+
+
+def choose_attempt(out):
+    for i in range(1, 10000):
+        attempt = out / f"resume-{i:03d}"
+        if not attempt.exists():
+            attempt.mkdir()
+            return attempt
+    raise RuntimeError("Too many resume attempts")
+
+
 def run_pc(a, rows):
-    out = Path(a.out or ("dual-all50-" + time.strftime("%Y%m%d-%H%M%S"))).resolve()
-    out.mkdir(parents=True, exist_ok=False)
-    manifest = prepare(out, rows, a.prompts)
-    (out / ("jobs.json" if a.planner else "chunk-plan.json")).write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    root = Path(a.out or ("dual-all50-" + time.strftime("%Y%m%d-%H%M%S"))).resolve()
+    if a.resume:
+        if not root.is_dir():
+            raise ValueError("--resume requires an existing output directory")
+    else:
+        root.mkdir(parents=True, exist_ok=False)
+    with run_lock(root):
+        run_pc_locked(a, rows, root)
+
+
+def run_pc_locked(a, all_rows, root):
+    inputs = prompt_inputs(all_rows, a.prompts)
+    config = run_config(a, inputs)
+    plan_name = "jobs.json" if a.planner else "chunk-plan.json"
+    plan_path = root / plan_name
+    original_count = len(all_rows)
+    previous = []
+    if a.resume:
+        previous = read_completed(root, all_rows, a)
+        validate_resume(root, all_rows, inputs, a, config, plan_path, previous)
+        if len(previous) == original_count:
+            rebuild_checkpoints(root, previous)
+            write_summary(a, previous, root)
+            return
+        if previous and a.planner and a.runtime_ablation != "full":
+            raise ValueError("Resuming live planning currently requires the Full runtime (recorded calibration replay)")
+        out = choose_attempt(root)
+        rebuild_checkpoints(root, previous)
+        (root / "summary.csv").unlink(missing_ok=True)
+    else:
+        out = root
+    offset = len(previous)
+    rows = all_rows[offset:]
+    print(f"Starting at prompt {offset + 1}/{original_count}; {offset} already complete", flush=True)
+    manifest = prepare(out, rows, inputs)
+    atomic_write(plan_path, json.dumps(all_rows, indent=2).encode("utf-8"))
+    atomic_write(root / "run-config.json", json.dumps(config, indent=2).encode("utf-8"))
+    if out != root:
+        (out / plan_name).write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        (out / "resume.json").write_text(json.dumps(dict(offset=offset, target=original_count), indent=2), encoding="utf-8")
+    # Preserve the original calibration for subsequent Full live-planner
+    # attempts. It is replayed for selection; the runtime still warms up.
+    locked_profile = root / "resume-calibration.jsonl"
+    replay_sources = None
+    if previous and a.planner and not a.profile_jsonl:
+        replay_sources = [locked_profile if locked_profile.exists() else root / "profile.jsonl"]
     env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
                LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
                LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay),
                LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation, LLAMA_DUAL_PLANNER_ABLATION=a.planner_ablation)
     env.pop("LLAMA_DUAL_PROFILE_REPLAY", None)
     replay_ids = None
-    if a.profile_jsonl:
-        replay, replay_ids = prepare_profile_replay(a, rows, out)
+    if a.profile_jsonl or replay_sources:
+        replay, replay_ids = prepare_profile_replay(a, rows, out, replay_sources)
         env["LLAMA_DUAL_PROFILE_REPLAY"] = str(replay)
+        if replay_sources and not locked_profile.exists():
+            atomic_write(locked_profile, replay_sources[0].read_bytes())
     native = a.runtime_ablation == "wo-gpu-weight-streaming"
     if native:
         env["LLAMA_DUAL_NATIVE_PREFIX_NGL"] = str(a.native_prefix_ngl)
@@ -176,7 +386,8 @@ def run_pc(a, rows):
             mode=a.planner_ablation, scoring="LINEAR_SUM_NO_QUEUE", event_simulation=False,
             runtime_ablation=a.runtime_ablation, layout=a.layout, banks=a.banks,
             window=a.window, resident=a.resident, mmap=a.mmap, coalesce_tail=a.coalesce_tail,
-            profile="recorded" if a.profile_jsonl else "live", candidates="full"), indent=2), encoding="utf-8")
+            profile="recorded" if a.profile_jsonl else "resume-calibration" if replay_sources else "live",
+            candidates="full"), indent=2), encoding="utf-8")
     # Remove stale debug instrumentation and the single-request chunk override.
     for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
         env.pop(key, None)
@@ -185,8 +396,8 @@ def run_pc(a, rows):
     print("Output:", out, flush=True)
     print("Command:", subprocess.list2cmdline(cmd), flush=True)
     results = []
-    with (out / "pc.log").open("wb") as log, (out / "requests.csv").open("w", newline="", encoding="utf-8") as table, \
-            (out / "requests.jsonl").open("w", encoding="utf-8") as records:
+    with (out / "pc.log").open("wb") as log, (root / "requests.csv").open("a", newline="", encoding="utf-8") as table, \
+            (root / "requests.jsonl").open("a", encoding="utf-8") as records:
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         writer = None
         selection = {}
@@ -263,11 +474,12 @@ def run_pc(a, rows):
                         if key in selection:
                             metrics[key] = selection[key]
                     selection = {}
-                result = summarize(rows[i], metrics, i + 1)
+                result = summarize(rows[i], metrics, offset + i + 1)
                 if replay_ids is not None:
                     if i not in replay_seen:
                         raise RuntimeError("Recorded profile not used; rebuild llama-dual")
-                    result["planning_profile_id"] = replay_ids[i]
+                    if a.profile_jsonl:
+                        result["planning_profile_id"] = replay_ids[i]
                 if a.runtime_ablation != "full":
                     result.update(runtime_ablation=a.runtime_ablation, runtime_layout=a.layout,
                                   runtime_xg=int(metrics["xg"]), runtime_xp=int(metrics["xp"]))
@@ -284,25 +496,34 @@ def run_pc(a, rows):
                                   native_prefix_ngl=a.native_prefix_ngl)
                 if a.planner_ablation != "full":
                     result.update(planner_ablation=a.planner_ablation, planner_scoring="LINEAR_SUM_NO_QUEUE")
-                results.append(result)
+                if previous and set(result) != set(previous[0]):
+                    raise RuntimeError("Resume request schema mismatch")
+                if a.planner and a.runtime_ablation == "full" and not a.profile_jsonl and offset == 0 and i == 0:
+                    atomic_write(locked_profile, (out / "profile.jsonl").read_bytes())
                 if writer is None:
-                    writer = csv.DictWriter(table, fieldnames=list(result))
-                    writer.writeheader()
-                writer.writerow(result)
-                table.flush()
+                    writer = csv.DictWriter(table, fieldnames=list(previous[0] if previous else result))
+                    if not previous:
+                        writer.writeheader()
                 records.write(json.dumps(result) + "\n")
                 records.flush()
-                print(f"[{i+1:02d}/{len(rows)}] {result['prompt']} "
+                writer.writerow(result)
+                table.flush()
+                results.append(result)
+                print(f"[{offset+i+1:02d}/{original_count}] {result['prompt']} "
                       f"n={result['prompt_n']} XG={result['xg']} XP={result['xp']} "
                       f"{result['prefill_tps']:.3f} tok/s "
                       f"planner_ms={result.get('planner_ms', 'replay')}", flush=True)
             rc = proc.wait()
             if rc or len(results) != len(rows):
-                raise RuntimeError(f"Failed/incomplete sweep: {len(results)}/{len(rows)}, rc={rc}; see {out/'pc.log'}")
+                raise RuntimeError(f"Failed/incomplete sweep: {offset+len(results)}/{original_count}, rc={rc}; see {out/'pc.log'}")
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+    write_summary(a, previous + results, root)
+
+
+def write_summary(a, results, out):
     groups = sorted({r["prompt"].split("_")[1] for r in results}, key=int)
     stats = []
     for group in ["all"] + groups:
@@ -325,7 +546,7 @@ def run_pc(a, rows):
         writer = csv.DictWriter(f, fieldnames=list(stats[0]))
         writer.writeheader()
         writer.writerows(stats)
-    print(f"PASS {len(results)}/{len(rows)}; {out/'summary.csv'}", flush=True)
+    print(f"PASS {len(results)}/{len(results)}; {out/'summary.csv'}", flush=True)
 
 
 def main():
@@ -359,7 +580,10 @@ def main():
     p.add_argument("--threads", type=int, choices=range(1, 257))
     p.add_argument("--limit", type=int, default=50, choices=range(1, 51))
     p.add_argument("--out")
+    p.add_argument("--resume", action="store_true", help="Resume completed prompts in the same PC output directory")
     a = p.parse_args()
+    if a.resume and (a.mode != "pc" or not a.out):
+        p.error("--resume requires pc mode and the original --out directory")
     native = a.runtime_ablation == "wo-gpu-weight-streaming"
     if native:
         if a.mode != "pc" or a.banks != 0 or a.mmap or a.resident == 1 or a.coalesce_tail:

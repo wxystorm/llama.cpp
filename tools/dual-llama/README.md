@@ -637,6 +637,41 @@ connectivity, then `--limit 50` with a fresh output directory. Check
 `CYCLE_RUNTIME_ABLATION` for the expected Cycle and GPU window counts.
 The layouts are candidates, not hardware-validated memory guarantees.
 
+### Resume an interrupted ShareGPT sweep
+
+Restart the phone process with the same layout/settings. On the PC, repeat
+the original `run_all50.py pc` command with the same `--out` directory and
+add `--resume`. No C++ rebuild is necessary.
+
+- The wrapper checks the job order and reads complete PASS records in
+  `requests.jsonl`. It skips those requests, repairs the CSV if it was
+  interrupted mid-write, and continues with the original global indices.
+  An incomplete final JSONL line is deliberately rerun.
+- The original `pc.log`, profile and manifest are preserved. Each restart
+  stores its own logs, samples and manifest under `resume-001`,
+  `resume-002`, etc. The root `requests.csv` and `requests.jsonl` contain
+  the combined results, and `summary.csv` is regenerated on completion.
+- Full adaptive planning replays the original complete calibration for
+  selection after a restart; the C++ runtime still performs live warmup.
+  Explicit recorded profile arguments must be kept unchanged. Historical
+  chunk replay can also resume. Live native-GPG and live `wo-multi-cycle`
+  continuation after a completed request is not supported because the
+  binary does not accept recorded calibration replay in those modes.
+- Keep the model, executable, prompt contents, placement, settings and
+  network/device conditions the same. New runs save a config snapshot;
+  older runs without it receive a warning and are checked against their
+  saved job plan, prompt copies and available log markers. The wrapper
+  cannot establish that the phone hardware or network stayed unchanged.
+- `--limit` is the final total, not the count of additional prompts.
+  It may be increased, but not reduced below the original requested limit.
+  If all requested records already exist, no PC process is started.
+
+Run the Python-only mocked subprocess regression:
+
+```sh
+python tools/dual-llama/test_run_all50_resume.py
+```
+
 ### Planner ablation: w/o DAG
 
 Use `--planner --planner-ablation wo-dag` on the PC. This is a
