@@ -10,16 +10,27 @@ two reusable Banks, asynchronous prefetch, Drain-First, CPU-resident
 weights, legacy HTP mapping, and no tail coalescing. Each request uses
 XG=XP=min(prompt tokens, fixed width); no calibration or dynamic search.
 
+w/o DAG (2026-12-24): identical Full Cycle Runtime and independent XG/XP
+search, using linear sum scoring with no event simulation. Both new Full
+DAG and w/o DAG sweeps replay the Long/Short profiles with tail coalescing
+disabled and completed all 50 requests. The 49 shared profile IDs match.
+The first w/o DAG selection header is absent, so its profile ID, predicted
+time, requested widths and candidate count are blank. Executed widths and
+planner times are available. Fixed-width results remain from earlier batches.
+
 ## Weighted Prefill throughput (tok/s)
 
-| Group | Full Cycle | Fixed-64 | Fixed-128 |
-|---|---:|---:|---:|
-| all | 206.281 | 170.831 | 185.997 |
-| 0 | 65.769 | 64.604 | 63.664 |
-| 128 | 120.184 | 119.598 | 91.392 |
-| 256 | 179.729 | 154.662 | 166.730 |
-| 512 | 244.840 | 181.768 | 237.024 |
-| 1024 | 257.791 | 205.746 | 229.924 |
+| Group | Full Cycle | Fixed-64 | Fixed-128 | w/o DAG |
+| --- | ---: | ---: | ---: | ---: |
+| all | 219.937 | 170.831 | 185.997 | 201.846 |
+| 0 | 63.581 | 64.604 | 63.664 | 55.689 |
+| 128 | 128.578 | 119.598 | 91.392 | 107.287 |
+| 256 | 180.001 | 154.662 | 166.730 | 151.367 |
+| 512 | 266.712 | 181.768 | 237.024 | 249.402 |
+| 1024 | 285.205 | 205.746 | 229.924 | 282.430 |
 
 Transcribed from console output. Prefill times are reconstructed from
 reported throughput rounded to three decimals; unavailable counters are blank.
+
+Matched Full vs w/o DAG: 219.937 vs 201.846 tok/s (+8.96%). Mean Planner time: 2.211 vs 0.050 ms.
+Both console excerpts contain 50 request completions; final sweep footers and detailed PC/phone traces were not supplied. Actual network comparability has not been independently verified.
