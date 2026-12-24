@@ -50,7 +50,6 @@ struct cycle_topology {
                 phone_after_gpu.push_back(-1);
             }
         }
-        require(!local_edges || phone.size() == 1, "adjacent GPU windows are only supported for single-cycle layout");
     }
 };
 
@@ -744,8 +743,8 @@ static int cycle_run(int argc, char ** argv) {
     else { require(mode_name == "full", "invalid LLAMA_DUAL_RUNTIME_ABLATION"); }
     const bool native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
     if (pc) {
-        require(topology.local_edges == (mode == cycle_runtime_mode::no_multi_cycle),
-                "adjacent GPU windows require wo-multi-cycle and vice versa");
+        require(mode != cycle_runtime_mode::no_multi_cycle || (topology.local_edges && topology.phone.size() == 1),
+                "wo-multi-cycle requires a single phone region and adjacent GPU windows");
         fprintf(stderr, "CYCLE_RUNTIME_ABLATION mode=%s async_prefetch=%d drain_first=%d cycles=%zu gpu_windows=%zu weight_streaming=%d\n",
                 mode_name.c_str(), int(!native && mode != cycle_runtime_mode::no_async_prefetch),
                 int(mode != cycle_runtime_mode::no_drain_first), topology.phone.size(), topology.gpu.size(), int(!native));

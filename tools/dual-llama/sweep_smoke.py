@@ -11,12 +11,15 @@ import time
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 
 
-def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation="full"):
+def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation="full", mixed_cycle=False):
     # Smaller/larger/nondivisible chunks, same-XP reuse, 1-token tail and long prompt.
     shapes = [(24, 48, 65), (32, 75, 73), (48, 96, 167), (32, 96, 190),
               (96, 48, 243), (128, 128, 383), (265, 265, 1853), (32, 96, 190), (32, 96, 190)]
     layout = "G1,P1,G1,P1,G2,P1,G1,P1,G1,P1,G2" if quick else LAYOUT
     phone_stages = 5
+    if mixed_cycle:
+        layout = "G1,G1,P2,G2,P3,G1,G1,G2" if quick else "G7,G7,P10,G8,P11,G7,G7,G7"
+        phone_stages = 2
     if ablation == "wo-multi-cycle":
         layout = "G1,G1,G2,G1,G1,P5,G2" if quick else "G7,G7,G8,G7,G7,P21,G7"
         phone_stages = 1
@@ -68,6 +71,8 @@ def test(exe, model, directory, banks, window, reuse=True, quick=False, ablation
             assert phone_log.count(b"context_reused=1") == 2
             assert f"CYCLE_BANK_REUSE enabled={int(reuse and not native)}".encode() in pc.stderr
             assert f"CYCLE_RUNTIME_ABLATION mode={ablation}".encode() in pc.stderr
+            if mixed_cycle:
+                assert b"CYCLE_RUNTIME_ABLATION mode=full async_prefetch=1 drain_first=1 cycles=2 gpu_windows=6 weight_streaming=1" in pc.stderr
             if native:
                 assert pc.stderr.count(b"CYCLE_NATIVE_LOAD ") == 2
                 assert pc.stderr.count(b"CYCLE_NATIVE_PC_CONTEXT ") == 2 * len(shapes)
@@ -128,6 +133,9 @@ if __name__ == "__main__":
         directory = Path(tmp)
         model = directory / "cycle.gguf"
         quick = "--quick" in sys.argv[2:]
+        mixed_cycle = "--mixed-cycle" in sys.argv[2:]
+        if mixed_cycle and "--runtime-ablations" in sys.argv[2:]:
+            raise SystemExit("--mixed-cycle uses the full runtime")
         subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "13" if quick else "64"], check=True)
         if "--runtime-ablations" in sys.argv[2:]:
             baseline = test(exe, model, directory, 2, 16, quick=quick)
@@ -140,8 +148,8 @@ if __name__ == "__main__":
             print("PASS wo-gpu-weight-streaming", flush=True)
             sys.exit(0)
         for banks, window in ((1, 1), (2, 16)):
-            reused = test(exe, model, directory, banks, window, quick=quick)
+            reused = test(exe, model, directory, banks, window, quick=quick, mixed_cycle=mixed_cycle)
             if "--bank-reuse-ab" in sys.argv[2:]:
-                legacy = test(exe, model, directory, banks, window, reuse=False, quick=quick)
+                legacy = test(exe, model, directory, banks, window, reuse=False, quick=quick, mixed_cycle=mixed_cycle)
                 assert reused == legacy, "Bank reuse changed logits"
                 print(f"PASS exact legacy/reuse fingerprint parity banks={banks}", flush=True)

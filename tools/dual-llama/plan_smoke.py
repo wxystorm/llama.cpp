@@ -47,7 +47,7 @@ def check_linear_score(stderr):
         assert abs(expected - min(score(n, g, p) for g, p in pairs)) < .01
 
 
-def test(exe, root, arch, mmap=False, large=False, single_cycle=False, native=False, no_dag=False):
+def test(exe, root, arch, mmap=False, large=False, single_cycle=False, native=False, no_dag=False, mixed_cycle=False):
     model = root / (arch + ".gguf")
     subprocess.run([sys.executable, str(Path(__file__).with_name("tiny.py")), str(model), "80" if large else "7", arch], check=True)
     layout = "G5,P1," * 13 + "G2" if large else "G2,P1,G1,P1,G2"
@@ -55,6 +55,8 @@ def test(exe, root, arch, mmap=False, large=False, single_cycle=False, native=Fa
         layout = "G2,G1,P2,G2"
     if native:
         layout = "G3,P2,G2"
+    if mixed_cycle:
+        layout = "G1,G1,P1,G1,P1,G1,G1"
     rows = []
     for n in ((64, 64) if large else (511, 64, 193, 64)):
         path = root / f"{n}.txt"
@@ -92,6 +94,9 @@ def test(exe, root, arch, mmap=False, large=False, single_cycle=False, native=Fa
             assert pc.stderr.count(b"CYCLE_SELECT ") == count
             assert pc.stderr.count(b"CYCLE_DONE pc ") == count
             assert f"CYCLE_SWEEP_DONE role=phone requests={count}".encode() in log.read_bytes()
+            if mixed_cycle:
+                assert b"CYCLE_RUNTIME_ABLATION mode=full async_prefetch=1 drain_first=1 cycles=2 gpu_windows=5 weight_streaming=1" in pc.stderr
+                assert all(float(v) > 0 for v in re.findall(rb"CYCLE_SELECT [^\n]*predicted_ms=([^\s]+)", pc.stderr))
             if no_dag:
                 assert b"CYCLE_RUNTIME_ABLATION mode=full async_prefetch=1 drain_first=1 cycles=2 gpu_windows=3 weight_streaming=1" in pc.stderr
                 assert pc.stderr.count(b"CYCLE_PLANNER_ABLATION mode=wo-dag scoring=LINEAR_SUM_NO_QUEUE event_simulation=0") == 1
@@ -127,10 +132,13 @@ if __name__ == "__main__":
     parser.add_argument("exe")
     parser.add_argument("--mmap", action="store_true")
     parser.add_argument("--single-cycle", action="store_true")
+    parser.add_argument("--mixed-cycle", action="store_true", help="Full runtime with adjacent GPU windows and two Phone regions")
     parser.add_argument("--native-gpg", action="store_true")
     parser.add_argument("--wo-dag", action="store_true")
     parser.add_argument("--70b-layout", dest="large", action="store_true", help="80-layer synthetic Llama, 13 cycles")
     a = parser.parse_args()
+    if a.mixed_cycle and (a.single_cycle or a.native_gpg or a.wo_dag or a.large):
+        parser.error("--mixed-cycle uses the 7-layer Full Cycle planner")
     if a.wo_dag and (a.native_gpg or a.single_cycle or a.large or a.mmap):
         parser.error("--wo-dag uses the ordinary resident 7-layer Full Cycle model")
     if a.native_gpg and (a.single_cycle or a.large or a.mmap):
@@ -139,4 +147,4 @@ if __name__ == "__main__":
         parser.error("--single-cycle uses the 7-layer model")
     with tempfile.TemporaryDirectory() as tmp:
         for arch in (("llama",) if a.large else ("qwen3", "llama")):
-            test(str(Path(a.exe).resolve()), Path(tmp), arch, a.mmap, a.large, a.single_cycle, a.native_gpg, a.wo_dag)
+            test(str(Path(a.exe).resolve()), Path(tmp), arch, a.mmap, a.large, a.single_cycle, a.native_gpg, a.wo_dag, a.mixed_cycle)

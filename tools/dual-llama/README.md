@@ -610,6 +610,33 @@ Try `--limit 1` first; the 16-layer phone Region must actually fit
 on the device (including HTP session and context buffers). Do not
 interpret an OOM as a throughput value.
 
+### Fixed Cycle-count sweep
+
+Use the Full runtime and live DAG planning, not the `wo-multi-cycle`
+ablation. Each `P` region is one logical Cycle; adjacent `G` regions
+are separate physical weight windows on PC. The existing local FP32
+handoff, rank+2 rolling Bank refill and Drain-First policy are unchanged.
+The DAG includes these local dependencies without charging TCP frames.
+
+Candidate layouts (fixed GPU/Phone layer totals within each model):
+
+| Cycles | 32B (48 G / 16 P) | 24B (30 G / 10 P) |
+|---:|---|---|
+| 2 | `G8,G8,P8,G8,G8,P8,G8,G8` | `G6,G6,P5,G6,P5,G6,G6` |
+| 3 | `G8,G8,P5,G8,P6,G8,P5,G8,G8` | `G6,P3,G6,G6,P4,G6,P3,G6` |
+| 4 | `G8,P4,G8,P4,G8,G8,P4,G8,P4,G8` | `G6,P2,G6,P3,G6,P3,G6,P2,G6` |
+| 5 | `G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8` | `G5,P2,G5,P2,G5,P2,G5,P2,G5,P2,G5` |
+| 6 | `G7,P3,G7,P2,G7,P3,G7,P3,G7,P2,G7,P3,G6` | `G5,P2,G4,P1,G4,P2,G4,P2,G4,P1,G4,P2,G5` |
+
+For each layout, restart the phone with the identical layout and
+recalibrate on the PC (`--runtime-ablation full --planner`). Do not
+reuse a different layout's recorded profile. Keep the two Banks, weight
+source, tail setting, HTP configuration, prompt set and network
+conditions consistent. First use `--limit 1` to check memory and
+connectivity, then `--limit 50` with a fresh output directory. Check
+`CYCLE_RUNTIME_ABLATION` for the expected Cycle and GPU window counts.
+The layouts are candidates, not hardware-validated memory guarantees.
+
 ### Planner ablation: w/o DAG
 
 Use `--planner --planner-ablation wo-dag` on the PC. This is a
@@ -641,8 +668,11 @@ Full Cycle's tail-coalescing option and other runtime settings.
 CPU loopback correctness and selected policy regressions:
 
 ```sh
+build/bin/test-region-ring-planner --dual-fixed-cycle-counts
 python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --quick --runtime-ablations
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --single-cycle
+python tools/dual-llama/plan_smoke.py build/bin/llama-dual --mixed-cycle
+python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --quick --mixed-cycle
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --native-gpg
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --wo-dag
 ```

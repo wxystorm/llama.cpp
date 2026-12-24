@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <sstream>
 #include <unordered_set>
 #include <vector>
 using namespace llama_ring_planner;
@@ -150,6 +151,92 @@ static void test_gpg_sequential_gpu_banks_simulate() {
     REQUIRE(std::isfinite(c.wall_ms) && c.wall_ms > 0.0);
 }
 
+static void test_dual_fixed_cycle_counts() {
+    // Dual-llama: physical GPU windows can outnumber Phone regions.
+    // Keep 48G/16P (32B) or 30G/10P (24B) for every Cycle count.
+    const char * layouts[] = {
+        "G8,G8,P8,G8,G8,P8,G8,G8",
+        "G8,G8,P5,G8,P6,G8,P5,G8,G8",
+        "G8,P4,G8,P4,G8,G8,P4,G8,P4,G8",
+        "G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8",
+        "G7,P3,G7,P2,G7,P3,G7,P3,G7,P2,G7,P3,G6",
+        "G6,G6,P5,G6,P5,G6,G6",
+        "G6,P3,G6,G6,P4,G6,P3,G6",
+        "G6,P2,G6,P3,G6,P3,G6,P2,G6",
+        "G5,P2,G5,P2,G5,P2,G5,P2,G5,P2,G5",
+        "G5,P2,G4,P1,G4,P2,G4,P2,G4,P1,G4,P2,G5",
+    };
+    model m = mock_profile();
+    m.layers = 64;
+    m.tokens = 193;
+    m.hidden = 5120;
+    m.slot_pool = 0;
+    m.shared_phone_link = false;
+    m.phone_full_return_stream = true;
+    m.gpu_weight_streaming = true;
+    m.region_refill_ms = [](int lo, int hi, double & ms) {
+        ms = (hi - lo) * 2.0;
+        return true;
+    };
+    m.transfer_ms = [](device a, device b, size_t bytes, double & ms) {
+        REQUIRE((a == device::PHONE) != (b == device::PHONE));
+        ms = 0.1 + bytes / 100000.0;
+        return true;
+    };
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+        const bool small = i >= 5;
+        const int cycles = 2 + i % 5;
+        m.layers = small ? 40 : 64;
+        std::vector<llama_region_ring_region> regions;
+        std::istringstream spec(layouts[i]);
+        std::string part;
+        int lo = 0;
+        while (std::getline(spec, part, ',')) {
+            const int hi = lo + std::stoi(part.substr(1));
+            regions.emplace_back(part[0] == 'G' ? device::GPU : device::PHONE, lo, hi);
+            lo = hi;
+        }
+        REQUIRE(lo == m.layers);
+        int gpu = 0, phone = 0, windows = 0, phone_regions = 0;
+        double refill = 0.0;
+        for (const auto & r : regions) {
+            const int n = r.layer_end - r.layer_begin;
+            if (r.device == device::GPU) {
+                gpu += n;
+                if (windows++ >= 2) { refill += n * 2.0; }
+            } else {
+                REQUIRE(r.device == device::PHONE);
+                phone += n;
+                ++phone_regions;
+            }
+        }
+        REQUIRE(gpu == (small ? 30 : 48) && phone == (small ? 10 : 16) && phone_regions == cycles);
+        REQUIRE(windows == (cycles == 6 ? 7 : (small && cycles < 5 ? 5 : 6)));
+        for (const auto & widths : {std::pair<int, int>{32, 32}, {32, 64}, {64, 32}, {48, 75}}) {
+            candidate c;
+            c.cycles = cycles;
+            c.xg = widths.first;
+            c.xp = widths.second;
+            std::string reason;
+            if (!simulate(m, regions, c, &reason)) {
+                std::fprintf(stderr, "DUAL_FIXED_CYCLES_FAIL cycles=%d xg=%d xp=%d reason=%s\n",
+                             cycles, c.xg, c.xp, reason.c_str());
+                std::exit(EXIT_FAILURE);
+            }
+            const int ng = (m.tokens + c.xg - 1) / c.xg;
+            const int np = (m.tokens + c.xp - 1) / c.xp;
+            const uint64_t bytes = uint64_t(cycles) * m.tokens * m.hidden * sizeof(float);
+            REQUIRE(std::isfinite(c.wall_ms) && c.wall_ms > 0.0);
+            REQUIRE(c.tasks == windows * ng + cycles * np);
+            REQUIRE(c.transfer_event_count[0] == 0);
+            REQUIRE(c.transfer_event_count[1] == cycles * np);
+            REQUIRE(c.transfer_event_count[2] == cycles * np);
+            REQUIRE(c.transfer_payload_bytes[1] == bytes && c.transfer_payload_bytes[2] == bytes);
+            REQUIRE(std::fabs(c.weight_h2d_busy_ms - refill) < 1e-6);
+        }
+    }
+}
+
 static void test_no_dag_serial_profile_scoring() {
     model m = mock_profile();
     m.layers = 12;
@@ -214,7 +301,13 @@ static void test_no_dag_serial_profile_scoring() {
             short_prompt.wall_ms > 0.0);
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--dual-fixed-cycle-counts") {
+        test_dual_fixed_cycle_counts();
+        std::puts("DUAL_FIXED_CYCLE_COUNTS status=PASS");
+        return 0;
+    }
+    test_dual_fixed_cycle_counts();
     test_no_dag_serial_profile_scoring();
     test_gpg_phone_serial_profile_composition();
     test_gpg_sequential_gpu_banks_simulate();
