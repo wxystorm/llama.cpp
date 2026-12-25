@@ -1,33 +1,19 @@
 # Qwen3-14B Q4_K_M - Jupiter Dual-llama baseline (2026-12-25)
 
-ShareGPT50_short, all 50 formal requests completed. All 50 prompt names and
-token counts match the historical Ours Qwen3-14B run. Intended configuration
-from the experiment command: contiguous C16/G16/P8, four HTP sessions,
-CUDA, max chunk 256, Jupiter offline DP, non-mmap. The supplied formal
-console does not independently report placement, policy or hardware settings.
+ShareGPT50_short, 50/50 PASS, 27,417 tokens. Contiguous layer placement:
+C16/G16/P8 (16 PC CPU, 16 PC GPU, 8 phone layers).
+Policy: `jupiter-offline-dp`.
 
-The supplied console output is archived in [console.txt](console.txt).
-[console-requests.csv](console-requests.csv) transcribes only the recorded
-prompt names, token counts, cuts and printed throughput values.
-[summary-derived.csv](summary-derived.csv) is calculated from the printed
-throughput values (3 decimal places). The weighted throughput is approximate,
-using sum(tokens) / sum(tokens / printed_tps). No native requests.csv,
-summary.csv, absolute per-request timestamps, or calibration files were supplied;
-none are reconstructed as original measurements.
-
-| Group | Requests | Tokens | Mean Prefill (tok/s) | Weighted Prefill (tok/s, approx.) |
+| Group | PASS | Tokens | Mean Prefill (tok/s) | Weighted Prefill (tok/s) |
 |---|---:|---:|---:|---:|
-| all | 50 | 27417 | 384.497 | 453.606 |
-| 0 | 10 | 911 | 221.682 | 223.719 |
-| 128 | 10 | 2040 | 316.988 | 318.339 |
-| 256 | 10 | 3283 | 367.129 | 369.252 |
-| 512 | 10 | 8032 | 489.128 | 492.002 |
-| 1024 | 10 | 13151 | 527.558 | 531.442 |
+| all | 50 | 27417 | 312.087 | 363.320 |
+| 0 | 10 | 911 | 176.053 | 177.511 |
+| 128 | 10 | 2040 | 288.423 | 290.138 |
+| 256 | 10 | 3283 | 294.876 | 296.438 |
+| 512 | 10 | 8032 | 388.762 | 391.821 |
+| 1024 | 10 | 13151 | 412.318 | 414.528 |
 
-Each reported cut list sums to its prompt token count, uses at most eight
-chunks, and has no chunk larger than 256 tokens. The reported suite elapsed
-time is 217.577 s, not the sum of formal Prefill latencies. The approximate
-sum of formal Prefill times is 60.442 s.
-
-Original runner CSVs and calibration logs can be added later to retain
-exact timings, actual placement, and profile provenance.
+Total formal Prefill time: 75.46238 s.
+The original runner [requests.csv](requests.csv) and [summary.csv](summary.csv)
+are retained verbatim. All 50 prompt names and token counts match the Ours
+14B reference, and each cut list sums to its prompt token count.
