@@ -86,3 +86,23 @@ Phone compute idle times are request wall time minus local compute time
 (including setup/wait/communication, not necessarily device power idle).
 Communication/compute overlap is the observed socket-service interval overlap
 with the union of device compute, not precise physical wire utilization.
+
+
+## Uneven resident layouts
+
+The runtime already supports unequal G/P regions. The driver accepts both
+`--layout` and `--ngl` on the PC and phone-command modes. G denotes all
+local PC layers; each NGL entry is the resident CUDA count for that G region.
+The remainder is CPU. The zero-layer CPU LM head is appended automatically.
+
+For example, shorten the first of four cycles while keeping GPU=16, CPU=24,
+Phone=24, and the same fixed chunks:
+
+```powershell
+python tools/dual-llama/run_resident_cycle.py phone --phone-layers 24 --cycles 4 --layout G8,P4,G10,P6,G10,P6,G12,P8 --ngl 3 4 4 5
+python tools/dual-llama/run_resident_cycle.py pc --phone-layers 24 --cycles 4 --layout G8,P4,G10,P6,G10,P6,G12,P8 --ngl 3 4 4 5 --phase formal --out out/resident-p24-c4-uneven
+```
+
+Use the same layout on both endpoints and a fresh output directory. The
+analyzer checks actual GPU/HTP layer indices from the explicit regions.
+No runtime rebuild is needed for this driver-only change.

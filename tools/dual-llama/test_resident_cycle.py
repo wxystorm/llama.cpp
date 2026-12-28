@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import run_resident_cycle as r
 
 
-def fixture(root, phone_layers, cycles):
-    m = r.config(phone_layers, cycles)
+def fixture(root, phone_layers, cycles, layout=None, ngl=None):
+    m = r.config(phone_layers, cycles, layout, ngl)
     m.update(htp_mapping="balanced", jobs=[dict(index=1, chunk=128, prompt="test.txt", warmup=False)])
     (root/"experiment.json").write_text(json.dumps(m))
     pc = [f"CYCLE_PLAN role=cycle-pc-sweep layout={m['layout']}",
@@ -17,10 +17,8 @@ def fixture(root, phone_layers, cycles):
     phone = [f"CYCLE_PLAN role=cycle-phone-sweep layout={m['layout']}",
              "CYCLE_HTP_MAPPING mode=balanced sessions=4"]
     pos = offset = 0
-    n_pc = (m["gpu_layers"] + m["cpu_layers"]) // cycles
-    n_phone = phone_layers // cycles
-    for _ in range(cycles):
-        for il in range(pos+n_pc-m["ngl"][0],pos+n_pc):
+    for (n_pc, n_phone), n_gpu in zip(r.region_pairs(m["layout"], cycles), m["ngl"]):
+        for il in range(pos+n_pc-n_gpu,pos+n_pc):
             pc.append(f"DUAL_LAYER layer={il} device=CUDA0 resident_wo_ffn=4/4")
         pos += n_pc
         for il in range(pos,pos+n_phone):
@@ -79,6 +77,38 @@ class TestResidentCycle(unittest.TestCase):
                         self.assertAlmostEqual(row["pc_phone_overlap_ratio"],0)
                         self.assertEqual(row["full_chunks"],1)
                         self.assertEqual(len(timeline),(cycles*6+1)*3)
+    def test_uneven_configs(self):
+        for layout, ngl, cycles in (
+            ("G16,P8,G24,P16", [6, 10], 2),
+            ("G8,P4,G10,P6,G10,P6,G12,P8", [3, 4, 4, 5], 4),
+        ):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                m = fixture(root, 24, cycles, layout, ngl)
+                self.assertEqual(m["ngl"], ngl + [0])
+                pc = r.read_log(root/"pc.log", "pc", m)
+                phone = r.read_log(root/"phone.log", "phone", m)
+                row, timeline = r.analyze_request(m["jobs"][0], pc[1], phone[1], cycles)
+                self.assertEqual(row["pc_chunk_ms"], 10*cycles)
+                self.assertEqual(row["phone_chunk_ms"], 20*cycles)
+                wrong = dict(m, ngl=[ngl[0]+1, ngl[1]-1] + ngl[2:] + [0])
+                with self.assertRaises(ValueError):
+                    r.read_log(root/"pc.log", "pc", wrong)
+
+    def test_invalid_custom_configs(self):
+        for layout, ngl in (
+            (None, [6, 10]),
+            ("G16,P8,G24,P16", None),
+            ("G16,P8,G24,P16", [6, 9]),
+            ("G16,P8,G24,P16", [17, -1]),
+            ("G16,P8,G24,P16", [6, 10, 0]),
+            ("G16,P8,G24,P15", [6, 10]),
+            ("G16,P8,G24,P16,G1", [6, 10]),
+            ("G16,P8,P16,G24", [6, 10]),
+        ):
+            with self.subTest(layout=layout, ngl=ngl), self.assertRaises(ValueError):
+                r.config(24, 2, layout, ngl)
+
     def test_reject_missing_compute(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

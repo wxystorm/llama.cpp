@@ -25,16 +25,32 @@ PROMPTS = r"E:\llama\datasets\sharegpt\sharegpt50_short"
 EXE = r".\build-dual-cuda\bin\Release\llama-dual.exe"
 
 
-def config(phone_layers, cycles):
+def region_pairs(layout, cycles):
+    pattern = r"G([1-9][0-9]*),P([1-9][0-9]*)"
+    if not re.fullmatch(pattern + ("," + pattern) * (cycles - 1), layout):
+        raise ValueError("layout must contain exactly cycles alternating positive G/P regions")
+    return [(int(g), int(p)) for g, p in re.findall(pattern, layout)]
+
+
+def config(phone_layers, cycles, layout=None, ngl=None):
     if phone_layers not in PHONE_LAYERS or cycles not in (1, 2, 4):
         raise ValueError("expected phone layers 16/20/24 and cycles 1/2/4")
     cpu = N_LAYERS - N_GPU - phone_layers
-    if any(n % cycles for n in (N_GPU, cpu, phone_layers)):
-        raise ValueError("each resource must split evenly across cycles")
-    pc = (N_GPU + cpu) // cycles
-    phone = phone_layers // cycles
-    return dict(layout=",".join([f"G{pc},P{phone}"] * cycles),
-                ngl=[N_GPU // cycles] * cycles + [0], cycles=cycles,
+    if (layout is None) != (ngl is None):
+        raise ValueError("specify --layout and --ngl together")
+    if layout is None:
+        if any(n % cycles for n in (N_GPU, cpu, phone_layers)):
+            raise ValueError("each resource must split evenly across cycles")
+        layout = ",".join([f"G{(N_GPU + cpu)//cycles},P{phone_layers//cycles}"] * cycles)
+        ngl = [N_GPU // cycles] * cycles
+    pairs = region_pairs(layout, cycles)
+    if sum(p for _, p in pairs) != phone_layers or sum(g + p for g, p in pairs) != N_LAYERS:
+        raise ValueError("layout must cover all 64 layers and match --phone-layers")
+    if len(ngl) != cycles or any(not 0 <= n <= g for n, (g, _) in zip(ngl, pairs)):
+        raise ValueError("--ngl needs one valid GPU layer count per PC region (no head entry)")
+    if sum(ngl) != N_GPU:
+        raise ValueError("GPU layer counts must sum to 16")
+    return dict(layout=layout, ngl=list(ngl) + [0], cycles=cycles,
                 gpu_layers=N_GPU, cpu_layers=cpu, phone_layers=phone_layers)
 
 
@@ -63,7 +79,7 @@ def make_jobs(a):
 
 
 def phone_command(a):
-    c = config(a.phone_layers, a.cycles)
+    c = config(a.phone_layers, a.cycles, a.layout, a.ngl)
     # Retain existing Termux library path; do not force a different DSP installation.
     model = a.model or "$HOME/models/Qwen3-32B-Q4_K_M.gguf"
     model_arg = '"' + model + '"' if model.startswith("$HOME/") else shlex.quote(model)
@@ -71,11 +87,14 @@ def phone_command(a):
                "LLAMA_DUAL_HTP_MAPPING=balanced GGML_HEXAGON_NDEV=4 "
                f"{shlex.quote(a.exe)} cycle-phone-sweep {model_arg} {c['layout']} "
                f"0.0.0.0 {a.port} {a.threads} 4")
-    print(command + f" 2>&1 | tee phone-p{a.phone_layers}-c{a.cycles}.log")
+    suffix = ""
+    if a.layout is not None:
+        suffix = "-" + c["layout"].replace(",", "-") + "-ngl" + "-".join(map(str, c["ngl"][:-1]))
+    print(command + f" 2>&1 | tee phone-p{a.phone_layers}-c{a.cycles}{suffix}.log")
 
 
 def run_pc(a):
-    c = config(a.phone_layers, a.cycles)
+    c = config(a.phone_layers, a.cycles, a.layout, a.ngl)
     if a.phase == "profile" and a.cycles != 1:
         raise ValueError("profile the single contiguous PC/Phone split before the formal sweep")
     jobs, inputs = make_jobs(a)
@@ -119,6 +138,10 @@ def run_pc(a):
 
 
 def read_log(path, role, metadata):
+    c = config(metadata["phone_layers"], metadata["cycles"], metadata["layout"], metadata["ngl"][:-1])
+    if any(c[key] != metadata[key] for key in c):
+        raise ValueError("inconsistent resident layout metadata")
+    pairs = region_pairs(c["layout"], c["cycles"])
     raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
     plans = [records(x) for x in raw.splitlines()
              if x.startswith("CYCLE_PLAN role=cycle-" + role + "-sweep ")]
@@ -142,11 +165,9 @@ def read_log(path, role, metadata):
                     gpu_layers.add(int(r["layer"]))
         expected = set()
         lo = 0
-        for g in range(metadata["cycles"]):
-            n = (metadata["gpu_layers"] + metadata["cpu_layers"]) // metadata["cycles"]
-            ngl = metadata["ngl"][g]
+        for (n, phone_n), ngl in zip(pairs, c["ngl"]):
             expected.update(range(lo + n - ngl, lo + n))
-            lo += n + metadata["phone_layers"] // metadata["cycles"]
+            lo += n + phone_n
         if gpu_layers != expected:
             raise ValueError(f"GPU resident layer verification failed: expected {sorted(expected)}, got {sorted(gpu_layers)}")
     elif metadata.get("htp_mapping") == "balanced":
@@ -161,9 +182,9 @@ def read_log(path, role, metadata):
                     layers[int(r["layer"])] = r["device"]
         expected = set()
         pos = 0
-        for _ in range(metadata["cycles"]):
-            pos += (metadata["gpu_layers"] + metadata["cpu_layers"]) // metadata["cycles"]
-            end = pos + metadata["phone_layers"] // metadata["cycles"]
+        for pc_n, phone_n in pairs:
+            pos += pc_n
+            end = pos + phone_n
             expected.update(range(pos, end))
             pos = end
         if set(layers) != expected or any(list(layers.values()).count(f"HTP{i}") != len(expected)//4 for i in range(4)):
@@ -358,6 +379,8 @@ def main():
         p = sub.add_parser(mode)
         p.add_argument("--phone-layers", type=int, choices=PHONE_LAYERS, required=True)
         p.add_argument("--cycles", type=int, choices=(1,2,4), default=1)
+        p.add_argument("--layout", help="custom alternating G/P layout, ending in P")
+        p.add_argument("--ngl", type=int, nargs="+", help="resident GPU layer count in each G region (sum 16)")
         p.add_argument("--port", type=int, default=PORT)
         p.add_argument("--threads", type=int, default=8 if mode=="pc" else 6)
         p.add_argument("--model", default=MODEL if mode=="pc" else None)
