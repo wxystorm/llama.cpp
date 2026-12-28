@@ -316,7 +316,7 @@ def exact_plan(rt, a, path, n, b_rows, root):
 
 def benchmark(rt,a,paths,counts,out,plans,b_rows):
     results = []
-    for path in paths[:a.limit]:
+    for path in paths:
         n = counts[path]
         if a.smoke:
             cuts = h.balanced_fill(n,1,min(64,a.max_chunk))
@@ -335,7 +335,7 @@ def benchmark(rt,a,paths,counts,out,plans,b_rows):
                  head_ms=float(r["head_ms"]),first_id=int(r["first_id"]))
         results.append(row)
         write_csv(out/"requests.csv",results)
-        print(f"[{len(results)}/{min(len(paths),a.limit)}] {path.name} n={n} {row['prefill_tps']:.3f} tok/s",flush=True)
+        print(f"[{len(results)}/{len(paths)}] {path.name} n={n} {row['prefill_tps']:.3f} tok/s",flush=True)
     summary=[]
     for group in ("all",*GROUPS):
         rs=[r for r in results if group=="all" or int(r["prompt"].split("_")[1])==group]
@@ -365,15 +365,16 @@ def main():
     p.add_argument("--q-repeats",type=int,default=2)
     p.add_argument("--refine-repeats",type=int,default=2)
     p.add_argument("--max-rounds",type=int,default=0)
-    p.add_argument("--limit",type=int,default=50)
+    p.add_argument("--start",type=int,default=1,help="1-based first formal prompt in sorted ShareGPT50 order")
+    p.add_argument("--limit",type=int,default=50,help="maximum formal requests from --start")
     p.add_argument("--smoke",action="store_true",help="fixed chunk executor validation only; not DP results")
     p.add_argument("--check",action="store_true",help="CPU synthetic model verification only; loads full model")
     p.add_argument("--resume",action="store_true")
     p.add_argument("--profile-tag",default="",help="identify phone binary and hardware")
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args()
-    if min(a.gpu,a.phone,a.threads,a.limit,a.stage2_repeats,a.q_repeats,a.refine_repeats)<1 or a.cpu<0:
-        p.error("invalid layers, repeats, threads or limit")
+    if min(a.gpu,a.phone,a.threads,a.start,a.limit,a.stage2_repeats,a.q_repeats,a.refine_repeats)<1 or a.cpu<0:
+        p.error("invalid layers, repeats, threads, start or limit")
     if not 0<=a.sessions<=min(4,a.phone): p.error("invalid session count")
     if a.check and a.backend!="cpu": p.error("--check is for CPU smoke regression only")
     if not (1<=a.max_chunk<=512) or (not a.smoke and a.policy=="jupiter-offline-dp" and (a.max_chunk<256 or a.max_chunk%8)):
@@ -383,11 +384,19 @@ def main():
                  key=lambda x:(int(x.name.split("_")[1]),x.name))
     if not paths or (not a.smoke and a.limit==50 and len(paths)!=50):
         p.error("expected the ShareGPT50 prompt files")
+    if a.start > 1:
+        expected = [f"prompt_{group}_{i:02d}.txt" for group in GROUPS for i in range(1,11)]
+        if [x.name for x in paths] != expected:
+            p.error("--start requires the full ShareGPT50 file set with standard names")
+    if a.start > len(paths):
+        p.error("--start exceeds the number of prompts")
+    formal_paths = paths[a.start-1:a.start-1+a.limit]
     signature=dict(backend=BACKEND,model=identity(a.model),exe=identity(a.exe),cpu=a.cpu,gpu=a.gpu,phone=a.phone,
                    ip=a.ip,port=a.port,sessions=a.sessions,execution_backend=a.backend,threads=a.threads,
                    max_chunk=a.max_chunk,mmap=a.mmap,policy=a.policy,smoke=a.smoke,check=a.check,
                    profile_tag=a.profile_tag,stage2_repeats=a.stage2_repeats,q_repeats=a.q_repeats,
                    refine_repeats=a.refine_repeats, prompt_mode="RAW",
+                   formal_start=a.start, formal_count=len(formal_paths),
                    prompts={str(x):digest(x) for x in paths},
                    code={x.name:digest(x) for x in Path(__file__).parent.glob("*.py")})
     a.out.mkdir(parents=True,exist_ok=True)
@@ -398,6 +407,8 @@ def main():
     else:
         if any(a.out.iterdir()): p.error("output directory is not empty")
         write_json(manifest,signature)
+    print(f"JUPITER_DUAL_SELECTION start={a.start} count={len(formal_paths)} "
+          f"first={formal_paths[0].name} last={formal_paths[-1].name} profile_candidates={len(paths)}",flush=True)
     start=time.monotonic()
     with Runtime(a,a.out) as rt:
         counts={x:rt.count(x) for x in paths}
@@ -408,7 +419,7 @@ def main():
                 plans=offline_profile(rt,a,a.out/"offline-profile")
             else:
                 b_rows=stage2_profile(rt,a,paths,counts,a.out/"calibration"/"stage2")
-        benchmark(rt,a,paths,counts,a.out,plans,b_rows)
+        benchmark(rt,a,formal_paths,counts,a.out,plans,b_rows)
     print(f"JUPITER_DUAL_SUITE_DONE elapsed_s={time.monotonic()-start:.3f}",flush=True)
 
 

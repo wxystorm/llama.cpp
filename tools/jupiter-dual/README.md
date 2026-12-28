@@ -101,7 +101,19 @@ python .\tools\jupiter-dual\run_all50.py --exe .\build-dual-cuda\bin\Release\lla
 
 After smoke validation, restart the listener, remove `--smoke`, set
 `--limit 50`, and choose a new `--out` directory. Add `--resume` only
-to continue that exact run. For 14/24/32B select their verified historical
+to continue that exact run.
+
+To rerun only the last 20 ShareGPT50 prompts on 70B, keep the original full
+prompt directory and replace `--limit 50` with `--start 31 --limit 20`.
+Use a fresh output directory (e.g. `out\jupiter-dual-70b-tail20`).
+The Stage 2 representative prompt is still selected from all 50 prompts;
+per-prompt DP and formal inference run only on the selected 20. The manifest
+records the formal range and rejects a different range on `--resume`. To
+resume, repeat the same command with `--resume` and restart the phone listener.
+Existing output directories from the earlier script version retain their
+original code fingerprint; do not modify their manifests to bypass validation.
+
+For 14/24/32B select their verified historical
 C/G/P placement on both commands, omit `--mmap` for the PC if matching the
 non-mmap experiment, and select `--policy jupiter-offline-dp` for the
 offline-table baseline. No placement is silently chosen by the script.
