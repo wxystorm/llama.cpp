@@ -189,9 +189,10 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     const bool embedding_only    = stage_graph && params.hybrid_embedding_only;
     // The final PC head is a legal zero-layer interval: consume the last
     // Region's F32 hidden state and apply only RMSNorm and LM projection.
-    const bool head_only = stage_graph && layer_begin == n_layer &&
-        layer_end == n_layer && hidden_input && build_output_head &&
-        !embedding_only;
+    const bool dual_head_only = split < 0 && layer_begin == n_layer;
+    const bool head_only = layer_begin == n_layer && layer_end == n_layer &&
+        build_output_head && !embedding_only &&
+        ((stage_graph && hidden_input) || dual_head_only);
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
     GGML_ASSERT(n_embd_head == n_rot);
@@ -205,6 +206,9 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
 
     if (head_only) {
         ggml_tensor * head = build_inp_stage();
+        if (dual_head_only) {
+            head = ggml_get_rows(ctx0, head, build_inp_out_ids());
+        }
         head = build_norm(head, model.output_norm, NULL, LLM_NORM_RMS, -1);
         cb(head, "result_norm", -1);
         res->t_embd = head;

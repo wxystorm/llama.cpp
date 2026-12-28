@@ -27,9 +27,14 @@ static std::vector<region> parse_layout(const std::string & spec) {
         }
         require(spec[i++] == ',', "expected comma");
     }
-    require(regions.size() >= 3 && !regions.front().phone && !regions.back().phone &&
+    require(!regions.empty() && !regions.front().phone &&
             std::any_of(regions.begin(), regions.end(), [](const region & r) { return r.phone; }),
-            "layout must start and finish on PC and contain phone layers");
+            "layout must start on PC and contain phone layers");
+    // A terminal Phone Region returns its raw hidden rows to a CPU-only LM head.
+    // This synthetic local Region owns no transformer weights.
+    if (regions.back().phone) {
+        regions.push_back({lo, lo, false});
+    }
     return regions;
 }
 
@@ -53,7 +58,7 @@ struct cycle_topology {
     }
 };
 
-enum class cycle_runtime_mode { full, no_async_prefetch, no_drain_first, no_multi_cycle, no_gpu_weight_streaming };
+enum class cycle_runtime_mode { full, no_async_prefetch, no_drain_first, no_multi_cycle, no_gpu_weight_streaming, resident_cycle };
 
 #include "planner.inc"
 
@@ -392,12 +397,14 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
                           runner * ref, int64_t start, int64_t cold_start, int64_t preload_us,
                           int64_t & load_us, std::vector<double> * sample = nullptr,
                           double plan_ms = 0, double predicted = 0, int tried = 0,
-                          cycle_runtime_mode mode = cycle_runtime_mode::full, int native_prefix_ngl = 0) {
+                          cycle_runtime_mode mode = cycle_runtime_mode::full, int native_prefix_ngl = 0,
+                          const std::vector<int> & resident_ngl = {}) {
     const int chunks = (total + xp - 1) / xp;
     const int transactions = int(topology.phone.size()) * chunks;
     std::vector<int> progress(stages);
-    const bool native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
-    const bool fifo = mode == cycle_runtime_mode::no_drain_first;
+    const bool resident_cycle = mode == cycle_runtime_mode::resident_cycle;
+    const bool native = mode == cycle_runtime_mode::no_gpu_weight_streaming || resident_cycle;
+    const bool fifo = mode == cycle_runtime_mode::no_drain_first || resident_cycle;
     const bool sync_refill = mode == cycle_runtime_mode::no_async_prefetch;
     std::vector<int64_t> kv_ready(fifo ? stages : 0, start);
     // One buffer per logical chunk, independent of the number of regions.
@@ -418,7 +425,8 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
     cycle_link io(link, stages, window, transactions, topology.gpu_after_phone);
     llama_token next         = -1;
     int64_t     bank_wait_us = 0;
-    int         owner[]      = { 0, 1 };
+    std::vector<int> owner(count);
+    for (int i = 0; i < count; ++i) { owner[i] = i; }
     while (progress.back() < total) {
         int    g = -1;
         packet job{};
@@ -521,14 +529,16 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         const int  pos = progress[g], n = std::min(chunk, total - pos);
         require(!g || !equal_chunks || (job.pos == uint32_t(pos) && job.n == uint32_t(n)), "out-of-order hidden rows");
         if (!local.ctx) {
-            local.initialize(threads, cuda ? (native && !g ? native_prefix_ngl : r.size()) : 0, last ? -r.lo : r.hi);
+            const int ngl = resident_cycle ? resident_ngl.at(g) :
+                cuda ? (native && !g ? native_prefix_ngl : r.size()) : 0;
+            local.initialize(threads, ngl, last ? -r.lo : r.hi);
         }
         const auto begin = ggml_time_us();
         float *    out   = local.run(pos, n, g ? nullptr : tokens.data() + pos, g ? (equal_chunks ? job.hidden.data() : input.data()) : nullptr, !last);
         if (sample && n == chunk) {
             sample->at(topology.gpu[g]) += std::max<int64_t>(1, ggml_time_us() - begin) / 1e3;
         }
-        fprintf(stderr, "CYCLE_PC g=%d bank=%d pos=%d n=%d begin_us=%lld end_us=%lld\n", g, g % count, pos, n,
+        fprintf(stderr, "CYCLE_PC g=%d bank=%d pos=%d n=%d begin_us=%lld end_us=%lld\n", g, resident_cycle ? -1 : g % count, pos, n,
                 (long long) begin, (long long) ggml_time_us());
         if (last) {
             if (ref) {
@@ -629,6 +639,10 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             "PC buffers not drained");
     if (sample) { return; }
     const auto elapsed = ggml_time_us() - start;
+    if (resident_cycle) {
+        fprintf(stderr, "CYCLE_RESIDENT_SPAN begin_us=%lld end_us=%lld\n",
+                (long long) start, (long long) (start + elapsed));
+    }
     fprintf(stderr, "CYCLE_PIPELINE role=pc window=%d peak_inflight=%d buffers=%d transactions=%d\n",
             window, io.peak_inflight, int(free.size()), transactions);
     fprintf(stderr,
@@ -740,14 +754,19 @@ static int cycle_run(int argc, char ** argv) {
     else if (mode_name == "wo-drain-first") { mode = cycle_runtime_mode::no_drain_first; }
     else if (mode_name == "wo-multi-cycle") { mode = cycle_runtime_mode::no_multi_cycle; }
     else if (mode_name == "wo-gpu-weight-streaming") { mode = cycle_runtime_mode::no_gpu_weight_streaming; }
+    else if (mode_name == "resident-cycle") { mode = cycle_runtime_mode::resident_cycle; }
     else { require(mode_name == "full", "invalid LLAMA_DUAL_RUNTIME_ABLATION"); }
-    const bool native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
+    const bool resident_cycle = mode == cycle_runtime_mode::resident_cycle;
+    const bool legacy_native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
+    const bool native = legacy_native || resident_cycle;
+    const bool head_only = regions.back().size() == 0;
+    require(!head_only || (sweep && (!pc || resident_cycle)), "terminal Phone requires resident-cycle sweep mode");
     if (pc) {
         require(mode != cycle_runtime_mode::no_multi_cycle || (topology.local_edges && topology.phone.size() == 1),
                 "wo-multi-cycle requires a single phone region and adjacent GPU windows");
         fprintf(stderr, "CYCLE_RUNTIME_ABLATION mode=%s async_prefetch=%d drain_first=%d cycles=%zu gpu_windows=%zu weight_streaming=%d\n",
                 mode_name.c_str(), int(!native && mode != cycle_runtime_mode::no_async_prefetch),
-                int(mode != cycle_runtime_mode::no_drain_first), topology.phone.size(), topology.gpu.size(), int(!native));
+                int(mode != cycle_runtime_mode::no_drain_first && !resident_cycle), topology.phone.size(), topology.gpu.size(), int(!native));
     }
     const int  port     = number(argv[5], 1, 65535);
     const int  threads  = number(argv[6], 1, 256);
@@ -755,14 +774,43 @@ static int cycle_run(int argc, char ** argv) {
     const bool cuda     = pc && !strcmp(argv[7], "cuda");
     require(!pc || cuda || !strcmp(argv[7], "cpu"), "expected cpu or cuda");
     const int banks = pc ? number(argv[8], native ? 0 : 1, native ? 0 : 2) : 0;
-    const int count = native ? 2 : banks; // Native slots own two independent, permanent models.
+    const int count = resident_cycle ? int(topology.gpu.size()) : legacy_native ? 2 : banks;
     const char * native_ngl_env = std::getenv("LLAMA_DUAL_NATIVE_PREFIX_NGL");
-    const int native_prefix_ngl = native && cuda ? (native_ngl_env ? number(native_ngl_env, 0, regions.front().size() - 1) : 1) : 0;
-    require(!native || (sweep && topology.gpu.size() == 2 && topology.phone.size() == 1 &&
+    const int native_prefix_ngl = legacy_native && cuda ? (native_ngl_env ? number(native_ngl_env, 0, regions.front().size() - 1) : 1) : 0;
+    require(!legacy_native || (sweep && topology.gpu.size() == 2 && topology.phone.size() == 1 &&
                         native_prefix_ngl < regions.front().size()), "native GPG requires one PC prefix, one phone region and one PC suffix");
-    require(!native || cuda || !native_ngl_env || !strcmp(native_ngl_env, "0"), "CPU native GPG requires native prefix NGL=0");
+    require(!legacy_native || cuda || !native_ngl_env || !strcmp(native_ngl_env, "0"), "CPU native GPG requires native prefix NGL=0");
+    std::vector<int> resident_ngl;
+    if (resident_cycle) {
+        require(sweep && std::all_of(requests.begin(), requests.end(), [](const sweep_request & job) {
+            return job.xg == job.xp;
+        }), "resident-cycle requires homogeneous fixed chunks");
+        require(head_only, "resident-cycle requires terminal Phone and a common CPU-only LM head");
+        const char * env = std::getenv("LLAMA_DUAL_RESIDENT_NGL");
+        require(env && *env, "resident-cycle requires LLAMA_DUAL_RESIDENT_NGL");
+        std::istringstream values(env);
+        std::string value;
+        int gpu_layers = 0;
+        int cpu_layers = 0;
+        int phone_layers = 0;
+        for (int g = 0; g < count; ++g) {
+            const int n = regions[topology.gpu[g]].size();
+            require(bool(std::getline(values, value, ',')), "missing resident-cycle NGL entry");
+            const int ngl = number(value.c_str(), 0, cuda ? n : 0);
+            resident_ngl.push_back(ngl);
+            gpu_layers += ngl;
+            cpu_layers += n - ngl;
+            fprintf(stderr, "CYCLE_RESIDENT_REGION g=%d layers=%d cpu=%d gpu=%d head_only=%d\n",
+                    g, n, n-ngl, ngl, int(n == 0));
+        }
+        require(values.eof() && std::string(env).back() != ',', "extra resident-cycle NGL entry");
+        for (int j : topology.phone) { phone_layers += regions[j].size(); }
+        fprintf(stderr, "CYCLE_RESIDENT_PLAN cpu_layers=%d gpu_layers=%d phone_layers=%d head_only=%d banks=0\n",
+                cpu_layers, gpu_layers, phone_layers, int(head_only));
+    }
     const char * plan_env = std::getenv("LLAMA_DUAL_PLANNER");
     const bool adaptive = sweep && pc && plan_env && !strcmp(plan_env, "1");
+    require(!resident_cycle || !adaptive, "resident-cycle requires fixed chunks and no Planner");
     const char * planner_mode_env = std::getenv("LLAMA_DUAL_PLANNER_ABLATION");
     const std::string planner_mode = pc && planner_mode_env ? planner_mode_env : "full";
     require(planner_mode == "full" || planner_mode == "wo-dag", "invalid LLAMA_DUAL_PLANNER_ABLATION");
@@ -820,7 +868,7 @@ static int cycle_run(int argc, char ** argv) {
     // Uploader and canonical CPU sources outlive every Bank and its future.
     std::unique_ptr<llama_dual_weight_uploader, decltype(&llama_dual_weight_uploader_free)> uploader{
         nullptr, llama_dual_weight_uploader_free};
-    cycle_bank slots[2];
+    std::vector<cycle_bank> slots(count);
     if (resident) {
         const auto start = ggml_time_us();
         for (int g = 0; g < stages; ++g) {
@@ -875,9 +923,11 @@ static int cycle_run(int argc, char ** argv) {
         std::shared_ptr<runner> m;
         if (native) {
             require(!slot.active && !slot.weights, "native GPG must not reload weights");
-            const int ngl = cuda ? (g ? r.size() : native_prefix_ngl) : 0;
+            const int ngl = resident_cycle ? resident_ngl.at(g) :
+                cuda ? (g ? r.size() : native_prefix_ngl) : 0;
             m = std::make_shared<runner>(argv[2], split, threads, ngl, 0, split > 0 ? r.lo : 0, 0,
-                                         nullptr, true, nullptr, true, false, 0, false, false, true, cuda);
+                                         nullptr, true, nullptr, true, false, 0, false, false, true,
+                                         cuda && r.size() > 0);
         } else if (reuse) {
             m = slot.prepared[g];
             require(m && !m->ctx, "prepared Region is still in use");
@@ -903,7 +953,7 @@ static int cycle_run(int argc, char ** argv) {
         return m;
     };
     if (pc) {
-        if (native) {
+        if (legacy_native) {
             fprintf(stderr, "CYCLE_NATIVE_GPG cpu_layers=%d gpu_layers=%d phone_layers=%d prefix_ngl=%d banks=0\n",
                     regions.front().size() - native_prefix_ngl + (cuda ? 0 : regions.back().size()),
                     native_prefix_ngl + (cuda ? regions.back().size() : 0), regions[1].size(), native_prefix_ngl);
@@ -913,18 +963,21 @@ static int cycle_run(int argc, char ** argv) {
         }
     } else {
         const char * mapping_env = std::getenv("LLAMA_DUAL_HTP_MAPPING");
-        require(!mapping_env || !strcmp(mapping_env, "legacy") || !strcmp(mapping_env, "rpc"),
-                "LLAMA_DUAL_HTP_MAPPING must be legacy or rpc");
-        const bool rpc_mapping = sessions > 0 && mapping_env && !strcmp(mapping_env, "rpc");
+        require(!mapping_env || !strcmp(mapping_env, "legacy") || !strcmp(mapping_env, "rpc") || !strcmp(mapping_env, "balanced"),
+                "LLAMA_DUAL_HTP_MAPPING must be legacy, rpc or balanced");
+        const bool balanced_mapping = sessions > 0 && mapping_env && !strcmp(mapping_env, "balanced");
+        require(!balanced_mapping || head_only, "balanced HTP mapping requires terminal Phone");
+        const bool rpc_mapping = sessions > 0 && mapping_env && (!strcmp(mapping_env, "rpc") || balanced_mapping);
         if (sessions) {
-            fprintf(stderr, "CYCLE_HTP_MAPPING mode=%s sessions=%d\n", rpc_mapping ? "rpc" : "legacy", sessions);
+            fprintf(stderr, "CYCLE_HTP_MAPPING mode=%s sessions=%d\n",
+                    balanced_mapping ? "balanced" : rpc_mapping ? "rpc" : "legacy", sessions);
         }
         int offset = 0;
         for (int i = 0; i < int(topology.phone.size()); ++i) {
             const auto r = regions[topology.phone[i]];
             // Short regions use a subset of the globally rotated HTP devices.
             const int local_sessions = std::min(sessions, r.size());
-            const int rotate = sessions ? llama_dual_phone_region_rotation(i, offset, sessions, rpc_mapping) : 0;
+            const int rotate = sessions ? (balanced_mapping ? offset : llama_dual_phone_region_rotation(i, offset, sessions, rpc_mapping)) : 0;
             phone[i] =
                 std::make_unique<runner>(argv[2], r.hi, threads, sessions ? r.size() : 0, local_sessions, r.lo, rotate,
                                          nullptr, false, nullptr, sweep || coalesce, rpc_mapping, sessions);
@@ -1070,7 +1123,7 @@ static int cycle_run(int argc, char ** argv) {
                 link.transfer(header, sizeof(header), true);
                 const double net = probe_frame(link, width, dim, true);
                 std::vector<double> times(regions.size()), remote(topology.phone.size());
-                cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window,
+                cycle_execute(link, regions, topology, slots.data(), load, count, stages, threads, cuda, window,
                               dim, vocab, n, width, tokens, nullptr, ggml_time_us(), 0, 0, load_us, &times,
                               0, 0, 0, native ? mode : cycle_runtime_mode::full, native_prefix_ngl);
                 link.transfer(remote.data(), remote.size()*sizeof(double), false);
@@ -1155,8 +1208,8 @@ static int cycle_run(int argc, char ** argv) {
             uint32_t header[] = { uint32_t(total), uint32_t(chunk), uint32_t(request.xp) };
             const auto start = ggml_time_us();
             link.transfer(header, sizeof(header), true);
-            cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
-                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode, native_prefix_ngl);
+            cycle_execute(link, regions, topology, slots.data(), load, count, stages, threads, cuda, window, dim, vocab, total,
+                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode, native_prefix_ngl, resident_ngl);
             ref.reset();
             if (i + 1 < requests.size()) {
                 std::this_thread::sleep_for(std::chrono::seconds(delay));
@@ -1175,7 +1228,7 @@ static int cycle_run(int argc, char ** argv) {
         fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         return 0;
     }
-    cycle_execute(link, regions, topology, slots, load, count, stages, threads, cuda, window, dim, vocab, total,
+    cycle_execute(link, regions, topology, slots.data(), load, count, stages, threads, cuda, window, dim, vocab, total,
                   chunk, tokens, ref.get(), ggml_time_us(), cold_start, preload_us, load_us);
     return 0;
 }

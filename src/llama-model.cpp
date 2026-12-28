@@ -1873,9 +1873,16 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     if (params.dual_region_begin < 0 || (params.dual_region_begin && params.dual_region_begin >= dual_split())) {
         throw std::runtime_error("invalid dual region bounds");
     }
+    const int64_t dual_layers = hparams.n_layer();
+    const bool dual_terminal_phone = dual_split() == dual_layers &&
+        !params.dual_pc_region && params.dual_region_begin > 0;
+    const bool dual_head_only = dual_split() == -dual_layers &&
+        params.dual_pc_region && params.dual_region_begin == 0 &&
+        params.n_gpu_layers == 0 && !params.dual_weight_bank;
     if (dual_split() && ((arch != LLM_ARCH_QWEN3 && arch != LLM_ARCH_LLAMA) || hparams.n_expert != 0 ||
-                         std::abs(int64_t(dual_split())) >= int64_t(hparams.n_layer()))) {
-        throw std::runtime_error("dual-llama requires dense Qwen3 or Llama and a split inside the model");
+                         (std::abs(int64_t(dual_split())) >= dual_layers &&
+                          !dual_terminal_phone && !dual_head_only))) {
+        throw std::runtime_error("dual-llama requires dense Qwen3 or Llama and a valid split");
     }
 
     // A fixed Region Ring plan must be installed before layer ownership is

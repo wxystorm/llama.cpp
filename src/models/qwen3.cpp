@@ -113,9 +113,10 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     const bool embedding_only    = stage_graph && params.hybrid_embedding_only;
     // The terminal PC-only Head consumes a single Phone-produced l_out.
     // An empty layer interval is legal ONLY for the final RMSNorm/LM Head.
-    const bool head_only = stage_graph &&
-        layer_begin == n_layer && layer_end == n_layer &&
-        hidden_input && build_output_head && !embedding_only;
+    const bool dual_head_only = split < 0 && layer_begin == n_layer;
+    const bool head_only = layer_begin == n_layer && layer_end == n_layer &&
+        build_output_head && !embedding_only &&
+        ((stage_graph && hidden_input) || dual_head_only);
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
     GGML_ASSERT(n_embd_head == n_rot);
@@ -129,6 +130,9 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
 
     if (head_only) {
         ggml_tensor * cur = build_inp_stage();
+        if (dual_head_only) {
+            cur = ggml_get_rows(ctx0, cur, build_inp_out_ids());
+        }
         cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
         cb(cur, "result_norm", -1);
         res->t_embd = cur;
