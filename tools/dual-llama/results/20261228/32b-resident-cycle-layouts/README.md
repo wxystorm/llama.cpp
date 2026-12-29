@@ -30,6 +30,18 @@ Prompt names, token counts and SHA-256 hashes match across all groups.
 - pc_idle_ratio, phone_idle_ratio: local compute idle time divided by
   Prefill wall time; includes communication and waits, not hardware power idle.
 - phone_first_compute_ms: elapsed time to the first phone compute interval.
+- pc_tail_drain_ms: time from the last PC Transformer compute completion
+  (excluding the CPU LM head) to the Prefill wall-time endpoint, including
+  remaining phone work, transfers and final head. This is a tail-drain
+  proxy, not necessarily time with the PC completely idle.
+- pc_tail_drain_ratio: pc_tail_drain_ms divided by Prefill wall time;
+  the summary averages per-request ratios.
+- last_chunk_entry_to_end_ms: time from the last chunk starting the first
+  PC region to the Prefill endpoint; depends on injection timing and is
+  not directly a measure of idle bubbles.
+- last_transformer_overlap_to_end_ms: time from the end of the last
+  intersection of PC Transformer compute (excluding the head) and phone
+  compute to the Prefill endpoint, using aligned clocks.
 - clock_uncertainty_ms: half-width of the causal clock-offset bound;
   all 70 measured requests had valid clock alignment.
 
