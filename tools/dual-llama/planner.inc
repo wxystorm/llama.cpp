@@ -181,6 +181,7 @@ struct cycle_profile {
     }
 };
 
+#ifndef LLAMA_DUAL_OFFLINE_PROFILE
 // Echo the actual FP32 frame size. Half the median RTT assumes a symmetric link.
 static double probe_frame(connection & link, int width, int dim, bool pc) {
     std::vector<float> frame(size_t(width) * dim);
@@ -194,3 +195,4 @@ static double probe_frame(connection & link, int width, int dim, bool pc) {
     std::sort(times.begin(), times.end());
     return times[1];
 }
+#endif

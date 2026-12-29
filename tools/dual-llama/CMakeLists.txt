@@ -4,3 +4,7 @@ target_compile_features(llama-dual PRIVATE cxx_std_17)
 if (WIN32)
     target_link_libraries(llama-dual PRIVATE ws2_32)
 endif()
+
+add_executable(llama-dual-layout-plan layout-plan.cpp)
+target_compile_features(llama-dual-layout-plan PRIVATE cxx_std_17)
+target_link_libraries(llama-dual-layout-plan PRIVATE Threads::Threads)

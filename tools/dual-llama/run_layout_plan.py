@@ -1,0 +1,320 @@
+"""Search G/P placement from live Dual-llama calibration, without inference."""
+import argparse
+import csv
+import hashlib
+import itertools
+import json
+import math
+import re
+import statistics
+import subprocess
+import time
+from collections import defaultdict
+from pathlib import Path
+
+WIDTHS = (16, 24, 32, 64, 96, 128, 192, 256)
+LENGTHS = (92, 189, 335, 830, 1250)
+REFERENCE = "G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8"
+
+
+def parse_layout(spec):
+    if not re.fullmatch(r"G[1-9][0-9]*(?:,[GP][1-9][0-9]*)*,G[1-9][0-9]*", spec):
+        raise ValueError(f"Unsupported layout: {spec}")
+    regions = [(x[0], int(x[1:])) for x in spec.split(",")]
+    if not any(d == "P" for d, _ in regions) or any(
+        a[0] == b[0] == "P" for a, b in zip(regions, regions[1:])
+    ):
+        raise ValueError(f"Unsupported layout: {spec}")
+    return regions
+
+
+def session_loads(regions, sessions, mapping):
+    loads = [0] * sessions
+    offset = rank = 0
+    for dev, n in regions:
+        if dev != "P":
+            continue
+        local = min(sessions, n)
+        rotate = rank % sessions if mapping == "rpc" else offset
+        for i in range(n):
+            index = i % local if mapping == "rpc" else i * local // n
+            loads[(rotate + index) % sessions] += 1
+        rank += 1
+        offset = (offset + n) % sessions
+    return loads
+
+
+def read_profile(directory):
+    cfg = json.loads((directory / "run-config.json").read_text(encoding="utf-8"))["config"]
+    expected = dict(planner=True, planner_ablation="full", runtime_ablation="full",
+                    backend="cuda", banks=2, resident=1, mmap=False, bank_reuse="1", window=16)
+    if any(cfg.get(k) != v for k, v in expected.items()) or cfg.get("profiles"):
+        raise ValueError(f"Expected live Full two-bank CPU-resident CUDA calibration: {directory}")
+    regions = parse_layout(cfg["layout"])
+    widths = WIDTHS + ((320,) if cfg["coalesce_tail"] else ())
+    raw = (directory / "profile.jsonl").read_bytes()
+    values = {}
+    completed = []
+    for line in raw.decode("utf-8-sig").splitlines():
+        row = json.loads(line)
+        if "region" not in row:
+            completed.append(int(row["samples"]))
+            continue
+        key = int(row["width"]), int(row["region"])
+        vals = tuple(float(row[k]) for k in ("compute_ms", "link_ms", "refill_ms"))
+        if (key in values or key[0] not in widths or not 0 <= key[1] < len(regions)
+                or not all(math.isfinite(v) for v in vals)
+                or min(vals[:2]) <= 0 or vals[2] < 0):
+            raise ValueError(f"Invalid profile row {key}: {directory}")
+        if regions[key[1]][0] == "G" and vals[2] <= 0:
+            raise ValueError(f"Missing GPU refill: {directory}, {key}")
+        values[key] = vals
+    if completed != [len(widths)] or len(values) != len(widths) * len(regions):
+        raise ValueError(f"Incomplete or duplicate calibration: {directory}")
+    for w in widths:
+        if len({values[w, i][1] for i in range(len(regions))}) != 1:
+            raise ValueError(f"Inconsistent link sample {w}: {directory}")
+    # A complete short calibration alone does not certify that the layout fits
+    # with a long prompt. Require the longest-prompt pilot to finish too.
+    pilots = [json.loads(line) for line in
+              (directory / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
+    if (len(pilots) != 1 or pilots[0].get("index") != 1
+            or pilots[0].get("status") != "PASS"
+            or pilots[0].get("prompt") != "prompt_1024_10.txt"
+            or pilots[0].get("runtime_layout") != cfg["layout"]
+            or not math.isfinite(float(pilots[0]["prefill_ms"]))
+            or float(pilots[0]["prefill_ms"]) <= 0):
+        raise ValueError(f"Expected one successful longest-prompt pilot: {directory}")
+    return cfg, regions, widths, values, hashlib.sha256(raw).hexdigest()
+
+
+def role(regions, i):
+    if regions[i][0] == "P":
+        return "P"
+    return "first" if i == 0 else "last" if i == len(regions) - 1 else "G"
+
+
+def interpolate(points, depth):
+    """Interpolate depth at fixed width; below measured minimum use its cost."""
+    pts = sorted((n, statistics.median(v)) for n, v in points.items())
+    if not pts or depth > pts[-1][0]:
+        raise ValueError(f"Unprofiled region depth {depth}: {pts}")
+    for j, (n, t) in enumerate(pts):
+        if depth <= n:
+            if depth == n or j == 0:
+                return t
+            n0, t0 = pts[j - 1]
+            return t0 + (t - t0) * (depth - n0) / (n - n0)
+
+
+def equal_split(total, count, reverse=False):
+    q, r = divmod(total, count)
+    parts = [q + (i < r) for i in range(count)]
+    return parts[::-1] if reverse else parts
+
+
+def placements(windows, k):
+    # Prefer roughly spaced boundaries but retain endpoint-biased variants.
+    choices = list(itertools.combinations(range(1, windows), k))
+    def rank(gaps):
+        edges = (0,) + gaps + (windows,)
+        return (sum((b-a)**2 for a, b in zip(edges, edges[1:])), gaps)
+    ordered = sorted(choices, key=rank)
+    return list(dict.fromkeys(ordered[:3] + [choices[0], choices[-1]]))
+
+
+def phone_splits(total, k):
+    for p in (equal_split(total, k), equal_split(total, k, True)):
+        yield p
+    if k >= 3 and total >= k + 2:
+        # A shorter first/last region and wider middle regions.
+        edge = max(1, total // k - 1)
+        yield [edge] + equal_split(total - 2*edge, k-2) + [edge]
+
+
+def generate(args, first, last, pcap, session_cap, known):
+    layouts = set()
+    def add(regions):
+        gpu = [n for d, n in regions if d == "G"]
+        phone = [n for d, n in regions if d == "P"]
+        if (sum(gpu)+sum(phone) != args.layers or gpu[0] != first or gpu[-1] != last
+                or max(gpu) > args.gpu_window_max or max(phone) > pcap
+                or not args.phone_min <= sum(phone) <= args.phone_max
+                or not args.cycles_min <= len(phone) <= args.cycles_max
+                or max(session_loads(regions, args.sessions, args.htp_mapping)) > session_cap):
+            return
+        layouts.add(",".join(f"{d}{n}" for d, n in regions))
+    for ptotal in range(args.phone_min, args.phone_max + 1):
+        remaining = args.layers - ptotal - first - last
+        if remaining <= 0:
+            continue
+        min_inner = math.ceil(remaining / args.gpu_window_max)
+        for inner in range(min_inner, min(min_inner + args.extra_windows, remaining) + 1):
+            for reverse in (False, True):
+                gpu = [first] + equal_split(remaining, inner, reverse) + [last]
+                if min(gpu) <= 0:
+                    continue
+                for k in range(args.cycles_min, min(args.cycles_max, len(gpu)-1, ptotal) + 1):
+                    for gaps in placements(len(gpu), k):
+                        for phone in phone_splits(ptotal, k):
+                            if max(phone) > pcap:
+                                continue
+                            placed = dict(zip(gaps, phone))
+                            regions = []
+                            for i, n in enumerate(gpu, 1):
+                                regions.append(("G", n))
+                                if i in placed:
+                                    regions.append(("P", placed[i]))
+                            add(regions)
+    for spec in known:
+        add(parse_layout(spec))
+    return sorted(layouts)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--exe", type=Path, required=True, help="llama-dual-layout-plan executable")
+    ap.add_argument("--profile-dirs", type=Path, nargs="+", required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--bandwidth-mbps", type=float, required=True, help="Nominal shaping rate for provenance, not a synthetic speed")
+    ap.add_argument("--layers", type=int, default=64)
+    ap.add_argument("--hidden", type=int, default=5120)
+    ap.add_argument("--lengths", type=int, nargs="+", default=list(LENGTHS))
+    ap.add_argument("--phone-min", type=int, default=8)
+    ap.add_argument("--phone-max", type=int, default=16)
+    ap.add_argument("--cycles-min", type=int, default=1)
+    ap.add_argument("--cycles-max", type=int, default=6)
+    ap.add_argument("--gpu-window-max", type=int, default=8)
+    ap.add_argument("--extra-windows", type=int, default=1)
+    ap.add_argument("--sessions", type=int, default=4)
+    ap.add_argument("--htp-mapping", choices=["legacy", "rpc"], default="legacy")
+    a = ap.parse_args()
+    if (not 0 < a.bandwidth_mbps or not math.isfinite(a.bandwidth_mbps)
+            or not 1 <= a.phone_min <= a.phone_max < a.layers
+            or not 1 <= a.cycles_min <= a.cycles_max <= 16
+            or not 1 <= a.sessions <= 16 or not 1 <= a.gpu_window_max <= 32
+            or not 0 <= a.extra_windows <= 2 or not all(32 <= n <= 4096 for n in a.lengths)
+            or len(set(a.lengths)) != len(a.lengths)):
+        ap.error("Invalid search bounds")
+
+    profiles = [read_profile(p) for p in a.profile_dirs]
+    cfg, reference, widths, _, _ = profiles[0]
+    first, last = reference[0][1], reference[-1][1]
+    if len(profiles) < 2:
+        ap.error("Use at least two live profiles of distinct layouts")
+    known = [p[0]["layout"] for p in profiles]
+    if len(set(known)) != len(known):
+        ap.error("Profile layouts must be distinct")
+    check = ("model", "exe", "threads", "coalesce_tail", "ip", "port")
+    compute = defaultdict(lambda: defaultdict(list))
+    refill = defaultdict(lambda: defaultdict(list))
+    link = defaultdict(list)
+    max_phone_total = max_phone_region = session_cap = max_gpu_depth = 0
+    for cfg_i, regions, widths_i, values, _ in profiles:
+        if (any(cfg_i[k] != cfg[k] for k in check)
+                or widths_i != widths or sum(n for _, n in regions) != a.layers
+                or (regions[0][1], regions[-1][1]) != (first, last)):
+            raise ValueError("Profiles must use same model, binary, settings, endpoints and layer count")
+        max_phone_total = max(max_phone_total, sum(n for d, n in regions if d == "P"))
+        max_phone_region = max(max_phone_region, max(n for d, n in regions if d == "P"))
+        session_cap = max(session_cap, max(session_loads(regions, a.sessions, a.htp_mapping)))
+        for i, (d, n) in enumerate(regions):
+            kind = role(regions, i)
+            if kind == "G":
+                max_gpu_depth = max(max_gpu_depth, n)
+            for w in widths:
+                compute[kind, w][n].append(values[w, i][0])
+            if d == "G":
+                refill[kind][n].append(statistics.mean(values[w, i][2] for w in widths))
+        for w in widths:
+            link[w].append(values[w, 0][1])
+    if a.phone_max > max_phone_total or a.gpu_window_max > max_gpu_depth:
+        ap.error(f"Search exceeds measured depth envelope: phone total <= {max_phone_total}, interior GPU <= {max_gpu_depth}")
+    if len(compute["P", widths[0]]) < 3:
+        ap.error("Need at least three distinct measured Phone region depths")
+    if any(max(v) / min(v) > 1.35 for w, v in link.items() if w >= 128):
+        print("WARNING: large measured link variation between profiles; check bandwidth consistency.", flush=True)
+    link_ms = {w: statistics.median(v) for w, v in link.items()}
+    layouts = generate(a, first, last, max_phone_region, session_cap, known + [REFERENCE])
+    if not layouts:
+        ap.error("No candidate within measured memory/region envelope")
+    a.out.mkdir(parents=True, exist_ok=False)
+    lines = [
+        "DUAL_LAYOUT_PLAN_V1",
+        f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(layouts)} {len(widths)} {len(a.lengths)}",
+        " ".join(map(str, a.lengths)),
+    ]
+    for spec in layouts:
+        regions = parse_layout(spec)
+        lines.append(spec)
+        lines.append(" ".join(str(interpolate(refill[role(regions, i)], n))
+                              for i, (d, n) in enumerate(regions) if d == "G"))
+        for w in widths:
+            lines.append(" ".join(map(str, [w, link_ms[w]] + [
+                interpolate(compute[role(regions, i), w], n) for i, (_, n) in enumerate(regions)
+            ])))
+    manifest = a.out / "layout-manifest.txt"
+    manifest.write_text("\n".join(lines) + "\n", encoding="ascii")
+    sources = []
+    for directory, (c, _, _, _, sha) in zip(a.profile_dirs, profiles):
+        sources.append(dict(directory=str(directory.resolve()), layout=c["layout"], sha256=sha))
+    metadata = dict(nominal_bandwidth_mbps=a.bandwidth_mbps, lengths=a.lengths, sources=sources,
+                    measured_link_ms=link_ms,
+                    effective_link_mbps={w: w*a.hidden*4*8/link_ms[w]/1000 for w in widths},
+                    measured_phone_max=max_phone_total, measured_phone_region_max=max_phone_region,
+                    session_layer_cap=session_cap, htp_mapping=a.htp_mapping, sessions=a.sessions,
+                    gpu_window_max=a.gpu_window_max, phone_min=a.phone_min, phone_max=a.phone_max,
+                    cycles_min=a.cycles_min, cycles_max=a.cycles_max, extra_windows=a.extra_windows,
+                    coalesce_tail=cfg["coalesce_tail"], candidates=len(layouts),
+                    method="Measured depth interpolation; bounded layout family; same Dual-llama DAG")
+    (a.out / "planning-config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    print(f"Candidates: {len(layouts)}; representative token lengths: {a.lengths}", flush=True)
+    start = time.perf_counter()
+    predictions = a.out / "candidate-predictions.csv"
+    with predictions.open("w", encoding="utf-8", newline="") as f:
+        subprocess.run([str(a.exe.resolve()), str(manifest.resolve())], stdout=f, check=True)
+    elapsed = (time.perf_counter() - start)*1000
+    rows = defaultdict(list)
+    with predictions.open(encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            rows[r["layout"]].append(r)
+    if set(rows) != set(layouts):
+        raise RuntimeError("Missing candidate scores")
+    summary = []
+    for spec, rs in rows.items():
+        if sorted(int(r["tokens"]) for r in rs) != sorted(a.lengths):
+            raise RuntimeError(f"Missing prediction for {spec}")
+        regions = parse_layout(spec)
+        ms = [float(r["predicted_ms"]) for r in rs]
+        if not all(math.isfinite(x) and x > 0 for x in ms):
+            raise RuntimeError(f"Invalid prediction for {spec}")
+        phone = sum(n for d, n in regions if d == "P")
+        summary.append(dict(layout=spec, cycles=sum(d == "P" for d, _ in regions),
+                            gpu_layers=a.layers-phone, phone_layers=phone,
+                            gpu_windows=sum(d == "G" for d, _ in regions),
+                            mean_predicted_ms=statistics.mean(ms),
+                            predicted_mean_tps=statistics.mean(1000*int(r["tokens"])/float(r["predicted_ms"]) for r in rs),
+                            mean_xg=statistics.mean(int(r["xg"]) for r in rs),
+                            mean_xp=statistics.mean(int(r["xp"]) for r in rs)))
+    summary.sort(key=lambda r: (r["mean_predicted_ms"], r["layout"]))
+    with (a.out / "layout-ranking.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(summary[0]))
+        writer.writeheader()
+        writer.writerows(summary)
+    best_by_cycle = {}
+    for r in summary:
+        best_by_cycle.setdefault(r["cycles"], r)
+    best = summary[0]
+    decision = dict(best=best, best_by_cycle=best_by_cycle, scored=len(summary), search_ms=elapsed,
+                    note="Prediction only; validate selected layout with exact live profiling before the formal sweep.")
+    (a.out / "layout-plan.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    for k, r in sorted(best_by_cycle.items()):
+        print(f"Cycle {k}: {r['layout']}  G={r['gpu_layers']} P={r['phone_layers']}  "
+              f"predicted_mean_ms={r['mean_predicted_ms']:.2f}")
+    print(f"SELECTED {best['layout']}  cycles={best['cycles']}  G={best['gpu_layers']} P={best['phone_layers']} "
+          f"predicted_mean_ms={best['mean_predicted_ms']:.2f} search_ms={elapsed:.1f}")
+    print(f"Saved {a.out / 'layout-plan.json'}; no formal requests were run.")
+
+
+if __name__ == "__main__":
+    main()
