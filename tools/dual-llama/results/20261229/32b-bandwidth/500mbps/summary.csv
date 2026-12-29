@@ -1,0 +1,7 @@
+group,count,mean_tps,raw_mean_tps,mean_xg,mean_xp,mean_planner_ms,heterogeneous_prompts,throughput_source
+all,50,177.678980,177.678980,124.640000,129.760000,2.018260,2,console request completions
+0,10,63.904300,63.904300,36.000000,36.000000,0.366200,0,console request completions
+128,10,123.707600,123.707600,76.800000,76.800000,1.271900,0,console request completions
+256,10,171.323400,171.323400,123.200000,123.200000,1.299100,0,console request completions
+512,10,252.685900,252.685900,195.200000,195.200000,2.955400,0,console request completions
+1024,10,276.773700,276.773700,192.000000,217.600000,4.198700,2,console request completions

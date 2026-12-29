@@ -1,0 +1,149 @@
+CYCLE_REQUEST role=pc index=1 xg=192 xp=192
+[01/50] prompt_1024_10.txt n=1855 XG=192 XP=192 250.992 tok/s planner_ms=5.809
+CYCLE_SELECT index=2 tokens=66 xg=24 xp=24 planner_ms=0.212 predicted_ms=1634.855 tried=15 requested_xg=24 requested_xp=24
+CYCLE_REQUEST role=pc index=2 xg=24 xp=24
+[02/50] prompt_0_01.txt n=66 XG=24 XP=24 47.053 tok/s planner_ms=0.212
+CYCLE_SELECT index=3 tokens=68 xg=24 xp=24 planner_ms=0.205 predicted_ms=1634.672 tried=15 requested_xg=24 requested_xp=24
+CYCLE_REQUEST role=pc index=3 xg=24 xp=24
+[03/50] prompt_0_02.txt n=68 XG=24 XP=24 49.353 tok/s planner_ms=0.205
+CYCLE_SELECT index=4 tokens=69 xg=24 xp=24 planner_ms=0.208 predicted_ms=1634.581 tried=15 requested_xg=24 requested_xp=24
+CYCLE_REQUEST role=pc index=4 xg=24 xp=24
+[04/50] prompt_0_03.txt n=69 XG=24 XP=24 48.996 tok/s planner_ms=0.208
+CYCLE_SELECT index=5 tokens=75 xg=32 xp=32 planner_ms=0.221 predicted_ms=1650.092 tried=15 requested_xg=32 requested_xp=32
+CYCLE_REQUEST role=pc index=5 xg=32 xp=32
+[05/50] prompt_0_04.txt n=75 XG=32 XP=32 52.515 tok/s planner_ms=0.221
+CYCLE_SELECT index=6 tokens=90 xg=32 xp=32 planner_ms=0.453 predicted_ms=1651.245 tried=18 requested_xg=32 requested_xp=32
+CYCLE_REQUEST role=pc index=6 xg=32 xp=32
+[06/50] prompt_0_05.txt n=90 XG=32 XP=32 62.977 tok/s planner_ms=0.453
+CYCLE_SELECT index=7 tokens=93 xg=32 xp=32 planner_ms=0.265 predicted_ms=1654.068 tried=18 requested_xg=32 requested_xp=32
+CYCLE_REQUEST role=pc index=7 xg=32 xp=32
+[07/50] prompt_0_06.txt n=93 XG=32 XP=32 65.392 tok/s planner_ms=0.265
+CYCLE_SELECT index=8 tokens=96 xg=48 xp=48 planner_ms=0.350 predicted_ms=1605.448 tried=28 requested_xg=48 requested_xp=48
+CYCLE_REQUEST role=pc index=8 xg=48 xp=48
+[08/50] prompt_0_07.txt n=96 XG=48 XP=48 70.451 tok/s planner_ms=0.35
+CYCLE_SELECT index=9 tokens=114 xg=48 xp=48 planner_ms=0.659 predicted_ms=1662.128 tried=32 requested_xg=48 requested_xp=48
+CYCLE_REQUEST role=pc index=9 xg=48 xp=48
+[09/50] prompt_0_08.txt n=114 XG=48 XP=48 78.409 tok/s planner_ms=0.659
+CYCLE_SELECT index=10 tokens=118 xg=48 xp=48 planner_ms=0.596 predicted_ms=1661.764 tried=32 requested_xg=48 requested_xp=48
+CYCLE_REQUEST role=pc index=10 xg=48 xp=48
+[10/50] prompt_0_09.txt n=118 XG=48 XP=48 80.003 tok/s planner_ms=0.596
+CYCLE_SELECT index=11 tokens=122 xg=48 xp=48 planner_ms=0.493 predicted_ms=1663.464 tried=32 requested_xg=48 requested_xp=48
+CYCLE_REQUEST role=pc index=11 xg=48 xp=48
+[11/50] prompt_0_10.txt n=122 XG=48 XP=48 83.894 tok/s planner_ms=0.493
+CYCLE_SELECT index=12 tokens=167 xg=64 xp=64 planner_ms=0.956 predicted_ms=1684.001 tried=60 requested_xg=64 requested_xp=64
+CYCLE_REQUEST role=pc index=12 xg=64 xp=64
+[12/50] prompt_128_01.txt n=167 XG=64 XP=64 107.993 tok/s planner_ms=0.956
+CYCLE_SELECT index=13 tokens=171 xg=64 xp=64 planner_ms=0.977 predicted_ms=1685.528 tried=60 requested_xg=64 requested_xp=64
+CYCLE_REQUEST role=pc index=13 xg=64 xp=64
+[13/50] prompt_128_02.txt n=171 XG=64 XP=64 110.652 tok/s planner_ms=0.977
+CYCLE_SELECT index=14 tokens=173 xg=64 xp=64 planner_ms=0.980 predicted_ms=1686.292 tried=60 requested_xg=64 requested_xp=64
+CYCLE_REQUEST role=pc index=14 xg=64 xp=64
+[14/50] prompt_128_03.txt n=173 XG=64 XP=64 111.520 tok/s planner_ms=0.98
+CYCLE_SELECT index=15 tokens=179 xg=64 xp=64 planner_ms=1.089 predicted_ms=1688.583 tried=60 requested_xg=64 requested_xp=64
+CYCLE_REQUEST role=pc index=15 xg=64 xp=64
+[15/50] prompt_128_04.txt n=179 XG=64 XP=64 115.041 tok/s planner_ms=1.089
+CYCLE_SELECT index=16 tokens=182 xg=64 xp=64 planner_ms=0.978 predicted_ms=1689.728 tried=60 requested_xg=64 requested_xp=64
+CYCLE_REQUEST role=pc index=16 xg=64 xp=64
+[16/50] prompt_128_05.txt n=182 XG=64 XP=64 108.836 tok/s planner_ms=0.978
+CYCLE_SELECT index=17 tokens=195 xg=80 xp=80 planner_ms=1.307 predicted_ms=1707.002 tried=77 requested_xg=80 requested_xp=80
+CYCLE_REQUEST role=pc index=17 xg=80 xp=80
+[17/50] prompt_128_06.txt n=195 XG=80 XP=80 119.798 tok/s planner_ms=1.307
+CYCLE_SELECT index=18 tokens=235 xg=80 xp=80 planner_ms=1.528 predicted_ms=1726.507 tried=88 requested_xg=80 requested_xp=80
+CYCLE_REQUEST role=pc index=18 xg=80 xp=80
+[18/50] prompt_128_07.txt n=235 XG=80 XP=80 138.619 tok/s planner_ms=1.528
+CYCLE_SELECT index=19 tokens=243 xg=96 xp=96 planner_ms=1.626 predicted_ms=1737.640 tried=88 requested_xg=96 requested_xp=96
+CYCLE_REQUEST role=pc index=19 xg=96 xp=96
+[19/50] prompt_128_08.txt n=243 XG=96 XP=96 140.551 tok/s planner_ms=1.626
+CYCLE_SELECT index=20 tokens=243 xg=96 xp=96 planner_ms=1.624 predicted_ms=1737.640 tried=88 requested_xg=96 requested_xp=96
+CYCLE_REQUEST role=pc index=20 xg=96 xp=96
+[20/50] prompt_128_09.txt n=243 XG=96 XP=96 138.636 tok/s planner_ms=1.624
+CYCLE_SELECT index=21 tokens=252 xg=96 xp=96 planner_ms=1.654 predicted_ms=1741.077 tried=88 requested_xg=96 requested_xp=96
+CYCLE_REQUEST role=pc index=21 xg=96 xp=96
+[21/50] prompt_128_10.txt n=252 XG=96 XP=96 145.430 tok/s planner_ms=1.654
+CYCLE_SELECT index=22 tokens=258 xg=96 xp=96 planner_ms=1.028 predicted_ms=1744.137 tried=70 requested_xg=96 requested_xp=96
+CYCLE_REQUEST role=pc index=22 xg=96 xp=96
+[22/50] prompt_256_01.txt n=258 XG=96 XP=96 147.042 tok/s planner_ms=1.028
+CYCLE_SELECT index=23 tokens=265 xg=96 xp=96 planner_ms=1.324 predicted_ms=1749.503 tried=70 requested_xg=96 requested_xp=96
+CYCLE_REQUEST role=pc index=23 xg=96 xp=96
+[23/50] prompt_256_02.txt n=265 XG=96 XP=96 149.603 tok/s planner_ms=1.324
+CYCLE_SELECT index=24 tokens=275 xg=112 xp=112 planner_ms=1.029 predicted_ms=1754.949 tried=70 requested_xg=112 requested_xp=112
+CYCLE_REQUEST role=pc index=24 xg=112 xp=112
+[24/50] prompt_256_03.txt n=275 XG=112 XP=112 151.465 tok/s planner_ms=1.029
+CYCLE_SELECT index=25 tokens=318 xg=128 xp=128 planner_ms=1.078 predicted_ms=1776.458 tried=70 requested_xg=128 requested_xp=128
+CYCLE_REQUEST role=pc index=25 xg=128 xp=128
+[25/50] prompt_256_04.txt n=318 XG=128 XP=128 172.774 tok/s planner_ms=1.078
+CYCLE_SELECT index=26 tokens=334 xg=128 xp=128 planner_ms=1.290 predicted_ms=1787.953 tried=80 requested_xg=128 requested_xp=128
+CYCLE_REQUEST role=pc index=26 xg=128 xp=128
+[26/50] prompt_256_05.txt n=334 XG=128 XP=128 177.712 tok/s planner_ms=1.29
+CYCLE_SELECT index=27 tokens=335 xg=128 xp=128 planner_ms=1.298 predicted_ms=1788.719 tried=80 requested_xg=128 requested_xp=128
+CYCLE_REQUEST role=pc index=27 xg=128 xp=128
+[27/50] prompt_256_06.txt n=335 XG=128 XP=128 175.676 tok/s planner_ms=1.298
+CYCLE_SELECT index=28 tokens=341 xg=128 xp=128 planner_ms=1.525 predicted_ms=1793.318 tried=80 requested_xg=128 requested_xp=128
+CYCLE_REQUEST role=pc index=28 xg=128 xp=128
+[28/50] prompt_256_07.txt n=341 XG=128 XP=128 181.440 tok/s planner_ms=1.525
+CYCLE_SELECT index=29 tokens=346 xg=128 xp=128 planner_ms=1.332 predicted_ms=1797.151 tried=80 requested_xg=128 requested_xp=128
+CYCLE_REQUEST role=pc index=29 xg=128 xp=128
+[29/50] prompt_256_08.txt n=346 XG=128 XP=128 178.256 tok/s planner_ms=1.332
+CYCLE_SELECT index=30 tokens=351 xg=128 xp=128 planner_ms=1.329 predicted_ms=1800.984 tried=80 requested_xg=128 requested_xp=128
+CYCLE_REQUEST role=pc index=30 xg=128 xp=128
+[30/50] prompt_256_09.txt n=351 XG=128 XP=128 183.788 tok/s planner_ms=1.329
+CYCLE_SELECT index=31 tokens=460 xg=160 xp=160 planner_ms=1.758 predicted_ms=1935.958 tried=90 requested_xg=160 requested_xp=160
+CYCLE_REQUEST role=pc index=31 xg=160 xp=160
+[31/50] prompt_256_10.txt n=460 XG=160 XP=160 195.478 tok/s planner_ms=1.758
+CYCLE_SELECT index=32 tokens=587 xg=160 xp=160 planner_ms=2.341 predicted_ms=2263.984 tried=100 requested_xg=160 requested_xp=160
+CYCLE_REQUEST role=pc index=32 xg=160 xp=160
+[32/50] prompt_512_01.txt n=587 XG=160 XP=160 219.211 tok/s planner_ms=2.341
+CYCLE_SELECT index=33 tokens=609 xg=160 xp=160 planner_ms=2.339 predicted_ms=2305.455 tried=100 requested_xg=160 requested_xp=160
+CYCLE_REQUEST role=pc index=33 xg=160 xp=160
+[33/50] prompt_512_02.txt n=609 XG=160 XP=160 228.890 tok/s planner_ms=2.339
+CYCLE_SELECT index=34 tokens=632 xg=160 xp=160 planner_ms=2.367 predicted_ms=2368.365 tried=100 requested_xg=160 requested_xp=160
+CYCLE_REQUEST role=pc index=34 xg=160 xp=160
+[34/50] prompt_512_03.txt n=632 XG=160 XP=160 236.171 tok/s planner_ms=2.367
+CYCLE_SELECT index=35 tokens=633 xg=160 xp=160 planner_ms=2.955 predicted_ms=2371.100 tried=100 requested_xg=160 requested_xp=160
+CYCLE_REQUEST role=pc index=35 xg=160 xp=160
+[35/50] prompt_512_04.txt n=633 XG=160 XP=160 231.900 tok/s planner_ms=2.955
+CYCLE_SELECT index=36 tokens=771 xg=160 xp=160 planner_ms=2.780 predicted_ms=2698.143 tried=100 requested_xg=160 requested_xp=160
+CYCLE_REQUEST role=pc index=36 xg=160 xp=160
+[36/50] prompt_512_05.txt n=771 XG=160 XP=160 246.337 tok/s planner_ms=2.78
+CYCLE_SELECT index=37 tokens=888 xg=192 xp=192 planner_ms=3.059 predicted_ms=3044.951 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=37 xg=192 xp=192
+[37/50] prompt_512_06.txt n=888 XG=192 XP=192 266.201 tok/s planner_ms=3.059
+CYCLE_SELECT index=38 tokens=931 xg=192 xp=192 planner_ms=3.176 predicted_ms=3154.884 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=38 xg=192 xp=192
+[38/50] prompt_512_07.txt n=931 XG=192 XP=192 269.646 tok/s planner_ms=3.176
+CYCLE_SELECT index=39 tokens=984 xg=256 xp=256 planner_ms=3.288 predicted_ms=3325.415 tried=100 requested_xg=256 requested_xp=256
+CYCLE_REQUEST role=pc index=39 xg=256 xp=256
+[39/50] prompt_512_08.txt n=984 XG=256 XP=256 270.262 tok/s planner_ms=3.288
+CYCLE_SELECT index=40 tokens=984 xg=256 xp=256 planner_ms=3.888 predicted_ms=3325.415 tried=100 requested_xg=256 requested_xp=256
+CYCLE_REQUEST role=pc index=40 xg=256 xp=256
+[40/50] prompt_512_09.txt n=984 XG=256 XP=256 280.614 tok/s planner_ms=3.888
+CYCLE_SELECT index=41 tokens=1013 xg=256 xp=256 planner_ms=3.361 predicted_ms=3426.737 tried=100 requested_xg=256 requested_xp=256
+CYCLE_REQUEST role=pc index=41 xg=256 xp=256
+[41/50] prompt_512_10.txt n=1013 XG=256 XP=256 277.627 tok/s planner_ms=3.361
+CYCLE_SELECT index=42 tokens=1033 xg=192 xp=192 planner_ms=3.447 predicted_ms=3535.794 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=42 xg=192 xp=192
+[42/50] prompt_1024_01.txt n=1033 XG=192 XP=192 263.428 tok/s planner_ms=3.447
+CYCLE_SELECT index=43 tokens=1054 xg=192 xp=192 planner_ms=3.555 predicted_ms=3589.110 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=43 xg=192 xp=192
+[43/50] prompt_1024_02.txt n=1054 XG=192 XP=192 273.694 tok/s planner_ms=3.555
+CYCLE_SELECT index=44 tokens=1085 xg=192 xp=192 planner_ms=3.631 predicted_ms=3648.100 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=44 xg=192 xp=192
+[44/50] prompt_1024_03.txt n=1085 XG=192 XP=192 282.934 tok/s planner_ms=3.631
+CYCLE_SELECT index=45 tokens=1136 xg=192 xp=192 planner_ms=3.777 predicted_ms=3790.893 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=45 xg=192 xp=192
+[45/50] prompt_1024_04.txt n=1136 XG=192 XP=192 287.552 tok/s planner_ms=3.777
+CYCLE_SELECT index=46 tokens=1210 xg=256 xp=256 planner_ms=3.887 predicted_ms=4017.813 tried=100 requested_xg=256 requested_xp=256
+CYCLE_REQUEST role=pc index=46 xg=256 xp=256
+[46/50] prompt_1024_05.txt n=1210 XG=256 XP=256 274.546 tok/s planner_ms=3.887
+CYCLE_SELECT index=47 tokens=1290 xg=192 xp=192 planner_ms=4.206 predicted_ms=4272.373 tried=100 requested_xg=192 requested_xp=192
+CYCLE_REQUEST role=pc index=47 xg=192 xp=192
+[47/50] prompt_1024_06.txt n=1290 XG=192 XP=192 275.106 tok/s planner_ms=4.206
+CYCLE_SELECT index=48 tokens=1369 xg=128 xp=256 planner_ms=4.274 predicted_ms=4596.033 tried=100 requested_xg=128 requested_xp=256
+CYCLE_REQUEST role=pc index=48 xg=128 xp=256
+[48/50] prompt_1024_07.txt n=1369 XG=128 XP=256 276.059 tok/s planner_ms=4.274
+CYCLE_SELECT index=49 tokens=1372 xg=128 xp=256 planner_ms=4.262 predicted_ms=4604.387 tried=100 requested_xg=128 requested_xp=256
+CYCLE_REQUEST role=pc index=49 xg=128 xp=256
+[49/50] prompt_1024_08.txt n=1372 XG=128 XP=256 292.498 tok/s planner_ms=4.262
+CYCLE_SELECT index=50 tokens=1747 xg=256 xp=256 planner_ms=5.139 predicted_ms=5629.885 tried=100 requested_xg=256 requested_xp=256
+CYCLE_REQUEST role=pc index=50 xg=256 xp=256
+[50/50] prompt_1024_09.txt n=1747 XG=256 XP=256 290.928 tok/s planner_ms=5.139
