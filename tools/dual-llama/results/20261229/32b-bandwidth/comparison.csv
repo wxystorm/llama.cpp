@@ -1,4 +1,4 @@
 nominal_bandwidth_mbps,layout,cycles,gpu_layers,phone_layers,gpu_windows,count,mean_tps,raw_mean_tps,mean_xg,mean_xp,mean_planner_ms,heterogeneous_prompts,throughput_source,layout_source
-300,"G8,G7,P9,G8,G8,P8,G8,G8",2,47,17,6,50,145.658160,145.658160,118.720000,101.440000,1.636460,7,console request completions,new offline planner selection
+200,"G8,G7,P9,G8,G8,P8,G8,G8",2,47,17,6,50,145.658160,145.658160,118.720000,101.440000,1.636460,7,console request completions,new offline planner selection
 500,"G8,P3,G8,P5,G8,G8,P5,G8,P3,G8",4,48,16,6,50,177.678980,177.678980,124.640000,129.760000,2.018260,2,console request completions,new offline planner selection
 1000,"G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8",5,48,16,6,50,184.755700,183.956020,134.560000,129.440000,2.211400,5,historical with user retest group-0 override,historical Full layout
