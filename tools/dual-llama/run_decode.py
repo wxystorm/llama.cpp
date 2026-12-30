@@ -58,6 +58,8 @@ def main():
     p.add_argument("--window", type=int, default=16, choices=range(1, 17))
     p.add_argument("--delay", type=int, default=0, choices=range(121))
     p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--warmup", type=int, choices=(0, 1), default=1,
+                   help="Repeat the first prompt once before measurement (default: 1); 0 disables warmup")
     p.add_argument("--decode-no-mmap", action="store_true", help="Read missing CPU weights at startup instead of mmap + warmup")
     p.add_argument("--check", action="store_true", help="CPU-only full-model logits check; use a tiny GGUF")
     p.add_argument("--out", required=True)
@@ -81,9 +83,10 @@ def main():
     jobs.mkdir()
     manifest = out / "manifest.tsv"
     lines = []
-    for i, f in enumerate(prompts, 1):
+    sweep = prompts[:1] * a.warmup + prompts
+    for i, f in enumerate(sweep, 1 - a.warmup):
         dest = jobs / f"{i:03d}.txt"
-        dest.write_text(f.read_text(encoding="utf-8-sig"), encoding="utf-8")
+        dest.write_bytes(f.read_text(encoding="utf-8-sig").encode("utf-8"))
         lines.append(f"{xg}\t{xp}\t{dest}\n")
     manifest.write_text("".join(lines), encoding="utf-8")
     env = dict(os.environ, LLAMA_DUAL_DECODE_TOKENS=str(a.decode_tokens),
@@ -99,7 +102,9 @@ def main():
     if a.check:
         cmd.append("--check")
     print(subprocess.list2cmdline(cmd), flush=True)
+    print(f"Warmup: {a.warmup}; formal requests: {len(prompts)}", flush=True)
     results = []
+    completed = 0
     pending = None
     active = False
     saw_mode = False
@@ -114,32 +119,45 @@ def main():
                 if "CYCLE_DECODE_MODE role=cycle-pc-sweep " in line:
                     saw_mode = int(fields(line)["max_steps"]) == a.decode_tokens
                 elif "CYCLE_REQUEST role=pc " in line:
-                    if active or int(fields(line)["index"]) != len(results) + 1:
+                    if active or completed >= len(sweep) or int(fields(line)["index"]) != completed + 1:
                         raise RuntimeError("Unexpected PC request index")
                     active = True
+                    if completed < a.warmup:
+                        print(f"[warmup] {sweep[completed].name}", flush=True)
                 elif "CYCLE_DONE pc " in line:
                     if not active or pending is not None:
                         raise RuntimeError("Unexpected prefill completion")
                     pending = fields(line)
                 elif "CYCLE_DECODE_DONE " in line:
-                    if not saw_mode or pending is None or len(results) >= len(prompts):
+                    if not saw_mode or not active or pending is None or completed >= len(sweep):
                         raise RuntimeError("Unexpected decode completion")
-                    row = parse_completion(pending, fields(line), prompts[len(results)].name,
-                                           len(results) + 1, a.decode_tokens)
+                    row = parse_completion(pending, fields(line), sweep[completed].name,
+                                           completed + 1 - a.warmup, a.decode_tokens)
+                    completed += 1
+                    pending = None
+                    active = False
+                    if completed <= a.warmup:
+                        with (out / "warmup.csv").open("w", newline="", encoding="utf-8") as f:
+                            warmup_writer = csv.DictWriter(f, fieldnames=list(row))
+                            warmup_writer.writeheader()
+                            warmup_writer.writerow(row)
+                        log.flush()
+                        print(f"[warmup done] prefill={row['prefill_tps']:.3f} tok/s "
+                              f"switch={row['switch_ms']:.3f} ms decode={row['decode_tps']:.3f} tok/s",
+                              flush=True)
+                        continue
                     if writer is None:
                         writer = csv.DictWriter(table, fieldnames=list(row))
                         writer.writeheader()
                     writer.writerow(row)
                     table.flush()
                     log.flush()
-                    pending = None
-                    active = False
                     results.append(row)
                     print(f"[{len(results)}/{len(prompts)}] {row['prompt']} n={row['prompt_n']} "
                           f"prefill={row['prefill_tps']:.3f} tok/s switch={row['switch_ms']:.3f} ms "
                           f"decode={row['decode_tps']:.3f} tok/s ({row['decode_steps']} steps)", flush=True)
                 elif "CYCLE_SWEEP_DONE role=pc " in line:
-                    saw_done = int(fields(line)["requests"]) == len(prompts)
+                    saw_done = int(fields(line)["requests"]) == len(sweep)
                 elif any(s in line for s in ("CYCLE_DECODE_PREPARE ", "CYCLE_DECODE_LAYOUT ", "CYCLE_SELECT ",
                                               "CYCLE_CALIBRATION ")):
                     print(line.strip(), flush=True)
@@ -148,10 +166,10 @@ def main():
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        if rc or not saw_mode or not saw_done or active or pending or len(results) != len(prompts):
+        if rc or not saw_mode or not saw_done or active or pending or completed != len(sweep) or len(results) != len(prompts):
             raise RuntimeError(f"Incomplete decode sweep {len(results)}/{len(prompts)}, rc={rc}; see {out/'pc.log'}")
     valid = [r for r in results if r["decode_steps"] > 0]
-    summary = dict(requests=len(results), requests_with_decode=len(valid),
+    summary = dict(requests=len(results), warmup_requests=a.warmup, requests_with_decode=len(valid),
                    full_decode_requests=sum(r["decode_steps"] == a.decode_tokens for r in results),
                    mean_prefill_tps=sum(r["prefill_tps"] for r in results)/len(results),
                    mean_switch_ms=sum(r["switch_ms"] for r in results)/len(results),
