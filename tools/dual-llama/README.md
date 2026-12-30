@@ -711,3 +711,73 @@ python tools/dual-llama/sweep_smoke.py build/bin/llama-dual --quick --mixed-cycl
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --native-gpg
 python tools/dual-llama/plan_smoke.py build/bin/llama-dual --wo-dag
 ```
+
+## Static PC Decode after CYCle Prefill (experimental)
+
+This opt-in sweep keeps the final two prepared GPU Bank leases and their KV
+contexts. Earlier PC Regions export only sequence 0 KV before their Bank is
+reused. The missing phone weights are mapped from the local GGUF once on PC
+and warmed with batch 1 (use `--decode-no-mmap` to read them at startup).
+After the activation stream drains, the phone sends sequence state for each
+Region, PC imports it into CPU Region contexts with identical layer bounds,
+and each subsequent token runs through the local Region chain using ordinary
+`llama_decode`. The last two GPU Regions retain weights and KV in place.
+There is no phone computation or Bank refill during Decode. The CPU contexts
+are reused; at the next request two initial Bank refills restore the Prefill
+placement.
+
+First version: only Full runtime with two prepared CPU-resident Banks,
+final PC Region, dense Qwen3/Llama, one sequence, context capacity 2048.
+It is not a single fused native full-model graph, and it does not yet
+prioritize background KV frames during the activation stream. PC KV export
+cost is charged to prefill; phone export/transmission and CPU KV import
+after the stream drains are included in the measured transition delay to the
+extent they remain exposed. Missing weights are prepared at process startup.
+The first token comes from Prefill, and `--decode-tokens 32` requests up to
+32 **additional** token forwards (greedy, stops at EOG). The script reports
+actual completed steps, not the requested count. Both peers must be rebuilt
+and must agree on the decode token limit. No setting is changed for ordinary
+Prefill-only runs.
+
+Phone (reuse the working Hexagon library environment):
+
+```sh
+export LLAMA_DUAL_DECODE_TOKENS=32
+export LLAMA_DUAL_WINDOW=16
+export LLAMA_DUAL_COALESCE_TAIL=0
+export LLAMA_DUAL_HTP_MAPPING=legacy
+./llama-dual cycle-phone-sweep ~/models/Qwen3-32B-Q4_K_M.gguf G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8 0.0.0.0 50052 6 4 2>&1 | tee phone-static-decode.log
+```
+
+PC (PowerShell, from the repository):
+
+```powershell
+python .\tools\dual-llama\run_decode.py `
+    --exe .\build-dual-cuda\bin\Release\llama-dual.exe `
+    --model E:\llama\models\Qwen3-32B-Q4_K_M.gguf `
+    --prompts E:\llama\datasets\sharegpt\sharegpt50_short `
+    --ip 10.28.19.233 --port 50052 --chunk 256 --decode-tokens 32 `
+    --out out\dual-32b-static-decode
+```
+
+Default: the ten `prompt_1024_*.txt` files; for all prompts use
+`--pattern 'prompt_*.txt' --limit 50`. Change XG/XP with `--xg` and `--xp`,
+or use `--planner` to calibrate and plan chunks. Context length must fit the
+prompt plus requested decode steps. For a tiny CPU-only correctness test
+use `decode_smoke.py` below, which checks logits against an unsplit CPU model
+over Prefill and Decode and checks repeated requests. Do not use the full
+32B model with `--check` (it allocates an additional reference model).
+
+`requests.csv` contains Prefill throughput (with PC KV export),
+`pc_export_ms`, `switch_ms`, KV bytes, `first_step_ms`,
+`first_decode_gap_ms`, and Decode time/throughput. The gap is the measured
+switch plus the first Decode forward, excluding logging overhead. The
+`CYCLE_DECODE_LAYOUT` and `CYCLE_LOAD` records establish placement and
+absence of refill during Decode. For ordinary Prefill runs on the phone,
+unset `LLAMA_DUAL_DECODE_TOKENS` before restarting.
+
+Run the CPU correctness smoke test after building `llama-dual`:
+
+```sh
+python tools/dual-llama/decode_smoke.py build/bin/llama-dual
+```

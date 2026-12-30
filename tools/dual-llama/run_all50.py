@@ -389,7 +389,7 @@ def run_pc_locked(a, all_rows, root):
             profile="recorded" if a.profile_jsonl else "resume-calibration" if replay_sources else "live",
             candidates="full"), indent=2), encoding="utf-8")
     # Remove stale debug instrumentation and the single-request chunk override.
-    for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK"):
+    for key in ("GGML_SCHED_DEBUG", "GGML_OP_OFFLOAD_MIN_BATCH", "LLAMA_DUAL_CHUNK", "LLAMA_DUAL_DECODE_TOKENS"):
         env.pop(key, None)
     cmd = [a.exe, "cycle-pc-sweep", a.model, a.layout, a.ip, str(a.port), str(a.threads or 8), a.backend,
            str(a.banks), str(manifest)]

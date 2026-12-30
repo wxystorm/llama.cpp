@@ -172,10 +172,10 @@ struct runner {
         if (!pc_region && !defer_context) { initialize(threads, ngl, split); }
     }
 
-    void initialize(int threads, int ngl, int split) {
+    void initialize(int threads, int ngl, int split, int batch = 0) {
         auto cp = llama_context_default_params();
         cp.n_ctx = capacity;
-        cp.n_batch = cp.n_ubatch = chunk;
+        cp.n_batch = cp.n_ubatch = batch ? batch : chunk;
         cp.n_threads = cp.n_threads_batch = threads;
         cp.embeddings = split > 0;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;

@@ -390,6 +390,8 @@ static void cycle_check(runner & ref, llama_token * ids, int pos, int n, const f
     require(rel <= tolerance, "cycle logits mismatch");
 }
 
+#include "decode.inc"
+
 template<typename Load>
 static void cycle_execute(connection & link, const std::vector<region> & regions, const cycle_topology & topology, cycle_bank * slots,
                           Load load, int count, int stages, int threads, bool cuda, int window,
@@ -398,7 +400,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
                           int64_t & load_us, std::vector<double> * sample = nullptr,
                           double plan_ms = 0, double predicted = 0, int tried = 0,
                           cycle_runtime_mode mode = cycle_runtime_mode::full, int native_prefix_ngl = 0,
-                          const std::vector<int> & resident_ngl = {}) {
+                          const std::vector<int> & resident_ngl = {}, cycle_decode_state * decode = nullptr) {
     const int chunks = (total + xp - 1) / xp;
     const int transactions = int(topology.phone.size()) * chunks;
     std::vector<int> progress(stages);
@@ -614,8 +616,19 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
         progress[g] += n;
         if (fifo) { kv_ready[g] = ggml_time_us(); }
         if (progress[g] == total) {
-            // All outputs have been materialized. No decode KV survives this one-shot request.
             llama_synchronize(local.ctx.get());
+            if (decode) {
+                if (g + count >= stages) {
+                    // No further refill of this Bank: keep its weights and KV.
+                    continue;
+                }
+                const auto begin = ggml_time_us();
+                decode->pc_kv[g] = decode_export_kv(local, total);
+                const auto elapsed = ggml_time_us() - begin;
+                decode->export_us += elapsed;
+                fprintf(stderr, "CYCLE_DECODE_KV role=pc g=%d bytes=%zu export_ms=%.3f\n",
+                        g, decode->pc_kv[g].size(), elapsed/1e3);
+            }
             local.ctx.reset();
             if (native) { continue; } // Retain ordinary model buffers across requests.
             slot.active.reset();
@@ -638,6 +651,7 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             std::all_of(assembling.begin(), assembling.end(), [](const auto & p) { return !p.n; }),
             "PC buffers not drained");
     if (sample) { return; }
+    if (decode) { decode->first = next; }
     const auto elapsed = ggml_time_us() - start;
     if (resident_cycle) {
         fprintf(stderr, "CYCLE_RESIDENT_SPAN begin_us=%lld end_us=%lld\n",
@@ -736,6 +750,9 @@ static int cycle_run(int argc, char ** argv) {
     const bool sweep = !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep");
     const bool pc    = !strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-pc-sweep");
     const bool check = pc && argc == 11 && !strcmp(argv[10], "--check");
+    const char * decode_env = std::getenv("LLAMA_DUAL_DECODE_TOKENS");
+    const int decode_tokens = decode_env ? number(decode_env, 0, capacity-1) : 0;
+    require(!decode_tokens || sweep, "static decode requires cycle sweep mode on both peers");
     require(pc ? (argc == 10 || check) : argc == 8,
             "cycle-phone MODEL LAYOUT IP PORT THREADS SESSIONS | cycle-pc MODEL LAYOUT IP PORT THREADS cpu|cuda BANKS "
             "PROMPT [--check]; use cycle-pc-sweep MANIFEST and cycle-phone-sweep for persistent requests");
@@ -760,6 +777,7 @@ static int cycle_run(int argc, char ** argv) {
     const bool legacy_native = mode == cycle_runtime_mode::no_gpu_weight_streaming;
     const bool native = legacy_native || resident_cycle;
     const bool head_only = regions.back().size() == 0;
+    require(!decode_tokens || !head_only, "static decode requires a final PC Region");
     require(!head_only || (sweep && (!pc || resident_cycle)), "terminal Phone requires resident-cycle sweep mode");
     if (pc) {
         require(mode != cycle_runtime_mode::no_multi_cycle || (topology.local_edges && topology.phone.size() == 1),
@@ -865,6 +883,12 @@ static int cycle_run(int argc, char ** argv) {
     if (pc) {
         fprintf(stderr, "CYCLE_BANK_REUSE enabled=%d\n", int(reuse));
     }
+    if (decode_tokens && pc) {
+        require(mode == cycle_runtime_mode::full && count == 2 && stages >= count && reuse &&
+                resident && !head_only && !pc_mmap,
+                "static decode requires Full two prepared resident Banks and a final PC Region");
+        require(!check || !cuda, "static decode --check requires CPU backend on both peers");
+    }
     // Uploader and canonical CPU sources outlive every Bank and its future.
     std::unique_ptr<llama_dual_weight_uploader, decltype(&llama_dual_weight_uploader_free)> uploader{
         nullptr, llama_dual_weight_uploader_free};
@@ -878,6 +902,30 @@ static int cycle_run(int argc, char ** argv) {
             require(llama_model_n_layer(canonical[g]->model.get()) == layers, "layout must cover all layers");
         }
         fprintf(stderr, "CYCLE_HOST_CACHE regions=%d preload_ms=%.3f source=CPU_RESIDENT\n", stages, (ggml_time_us() - start) / 1e3);
+    }
+    std::vector<std::unique_ptr<runner>> phone_cpu(pc && decode_tokens ? topology.phone.size() : 0);
+    if (decode_tokens && pc) {
+        const char * mmap_decode_env = std::getenv("LLAMA_DUAL_DECODE_MMAP");
+        const bool mmap_decode = !mmap_decode_env || number(mmap_decode_env, 0, 1) != 0;
+        require(!mmap_decode || llama_supports_mmap(), "decode mmap is not supported");
+        const auto begin = ggml_time_us();
+        // Canonical CPU sources are reused directly, without a second copy.
+        for (int g = 0; g < stages - count; ++g) {
+            canonical[g]->initialize(threads, 0, regions[topology.gpu[g]].hi, 1);
+        }
+        for (int p = 0; p < int(topology.phone.size()); ++p) {
+            const auto r = regions[topology.phone[p]];
+            phone_cpu[p] = std::make_unique<runner>(argv[2], r.hi, threads, 0, 0, r.lo, 0,
+                                                   nullptr, true, nullptr, true, false, 0, mmap_decode);
+            phone_cpu[p]->initialize(threads, 0, r.hi, 1);
+            // Touch the mapped weights and prepare a one-token CPU graph once.
+            std::vector<float> h(phone_cpu[p]->dim, 0.01f);
+            phone_cpu[p]->run(0, 1, nullptr, h.data(), true);
+            llama_synchronize(phone_cpu[p]->ctx.get());
+            llama_memory_clear(llama_get_memory(phone_cpu[p]->ctx.get()), false);
+        }
+        fprintf(stderr, "CYCLE_DECODE_PREPARE cpu_phone_regions=%zu mmap=%d elapsed_ms=%.3f\n",
+                phone_cpu.size(), int(mmap_decode), (ggml_time_us()-begin)/1e3);
     }
     if (reuse) {
         const auto start = ggml_time_us();
@@ -1014,6 +1062,8 @@ static int cycle_run(int argc, char ** argv) {
                                     uint32_t(dim), uint32_t(vocab), uint32_t(size),
                                     uint32_t(size >> 32), sweep ? 0u : uint32_t(chunk),         capacity,        uint32_t(regions.size()),
                                     uint32_t(window), uint32_t(total) };
+    // A mismatched old binary or disabled peer fails before any extra frames.
+    if (decode_tokens) { hello[0] ^= 0x80000000u; }
     auto                  peer  = hello;
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
@@ -1030,6 +1080,13 @@ static int cycle_run(int argc, char ** argv) {
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
     require(peer == hello, "cycle layout mismatch");
+    if (decode_tokens) {
+        uint32_t local_decode = uint32_t(decode_tokens), peer_decode = 0;
+        link.transfer(&local_decode, sizeof(local_decode), true);
+        link.transfer(&peer_decode, sizeof(peer_decode), false);
+        require(local_decode == peer_decode, "cycle decode token count mismatch");
+        fprintf(stderr, "CYCLE_DECODE_MODE role=%s max_steps=%d\n", argv[1], decode_tokens);
+    }
     if (!sweep && coalesce) {
         const int requested = chunk;
         chunk = llama_region_ring_coalesced_chunk_width(total, requested);
@@ -1096,6 +1153,7 @@ static int cycle_run(int argc, char ** argv) {
                 previous_xp = 0;
                 continue;
             }
+            if (decode_tokens) { decode_send_phone_kv(link, phone, total); }
             fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         }
         fprintf(stderr, "CYCLE_SWEEP_DONE role=phone requests=%d\n", index);
@@ -1177,7 +1235,9 @@ static int cycle_run(int argc, char ** argv) {
             }
             total = llama_tokenize(llama_model_get_vocab(slots[0].active->model.get()), request.prompt.data(),
                                    int(request.prompt.size()), tokens.data(), capacity, true, true);
-            require(total > 0 && total <= capacity, "invalid sweep prompt length");
+            require(total > 0 && total <= capacity - decode_tokens, "prompt plus decode exceeds context capacity");
+            std::unique_ptr<cycle_decode_state> decode;
+            if (decode_tokens) { decode = std::make_unique<cycle_decode_state>(stages); }
             double plan_ms = 0, predicted = 0;
             int tried = 0;
             std::array<int, 2> requested = {request.xg, request.xp};
@@ -1209,7 +1269,11 @@ static int cycle_run(int argc, char ** argv) {
             const auto start = ggml_time_us();
             link.transfer(header, sizeof(header), true);
             cycle_execute(link, regions, topology, slots.data(), load, count, stages, threads, cuda, window, dim, vocab, total,
-                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode, native_prefix_ngl, resident_ngl);
+                          request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode, native_prefix_ngl, resident_ngl, decode.get());
+            if (decode) {
+                cycle_decode_pc(link, regions, topology, slots.data(), count, *decode, canonical, phone_cpu,
+                                total, decode_tokens, cuda, ref.get(), request.xg == request.xp);
+            }
             ref.reset();
             if (i + 1 < requests.size()) {
                 std::this_thread::sleep_for(std::chrono::seconds(delay));
