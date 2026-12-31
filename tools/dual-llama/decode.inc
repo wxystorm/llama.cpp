@@ -1,13 +1,5 @@
 // Static PC decode: keep the last lease of each Bank, move earlier and
 // phone Regions' sequence state to CPU contexts with identical layer bounds.
-struct cycle_decode_state {
-    std::vector<std::vector<uint8_t>> pc_kv;
-    llama_token first = -1;
-    int64_t export_us = 0;
-
-    explicit cycle_decode_state(int stages) : pc_kv(stages) {}
-};
-
 static void decode_check_kv(runner & r, int tokens) {
     require(r.ctx && llama_memory_seq_pos_min(llama_get_memory(r.ctx.get()), 0) == 0 &&
             llama_memory_seq_pos_max(llama_get_memory(r.ctx.get()), 0) == tokens - 1,
@@ -37,8 +29,6 @@ static void decode_import_kv(runner & r, const std::vector<uint8_t> & state, int
 
 // The old activation stream must be completely drained before sending these
 // frames. One frame per phone Region; no new socket or weight transmission.
-static constexpr uint64_t decode_kv_magic = 0x4b564431u;
-
 static void decode_send_phone_kv(connection & link, std::vector<std::unique_ptr<runner>> & phone, int total) {
     for (size_t p = 0; p < phone.size(); ++p) {
         const auto begin = ggml_time_us();
@@ -52,7 +42,7 @@ static void decode_send_phone_kv(connection & link, std::vector<std::unique_ptr<
     }
 }
 
-static std::vector<uint8_t> decode_recv_phone_kv(connection & link, int p, int total, int dim, int n_layer) {
+static size_t decode_recv_phone_kv_size(connection & link, int p, int total, int dim, int n_layer) {
     uint64_t header[4]{};
     link.transfer(header, sizeof(header), false);
     // A conservative bound using full-width FP16 K and V, plus metadata.
@@ -61,35 +51,110 @@ static std::vector<uint8_t> decode_recv_phone_kv(connection & link, int p, int t
             header[2] == uint64_t(total) && header[3] > 0 &&
             header[3] <= max_bytes && header[3] <= (1ull << 30),
             "invalid phone decode KV frame");
-    std::vector<uint8_t> state(size_t(header[3]), uint8_t(0));
+    return size_t(header[3]);
+}
+
+static std::vector<uint8_t> decode_recv_phone_kv(connection & link, int p, int total, int dim, int n_layer) {
+    std::vector<uint8_t> state(decode_recv_phone_kv_size(link, p, total, dim, n_layer), uint8_t(0));
     link.transfer(state.data(), state.size(), false);
     return state;
 }
+
+// Independent receiver, with request lifetime extending beyond Prefill.
+// No CPU context mutation or Bank transfer runs in this thread.
+struct decode_kv_receiver {
+    connection & activation;
+    connection & link;
+    std::vector<std::vector<uint8_t>> states;
+    std::vector<int64_t> recv_us;
+    std::vector<std::pair<int64_t, size_t>> fragments;
+    std::exception_ptr error;
+    std::thread worker;
+
+    decode_kv_receiver(connection & activation, connection & link, const std::vector<region> & regions,
+                       const cycle_topology & topology, int total, int dim, size_t fragment) :
+        activation(activation), link(link), states(topology.phone.size()), recv_us(topology.phone.size()) {
+        require(fragment > 0, "invalid KV fragment size");
+        worker = std::thread([this, &regions, &topology, total, dim, fragment] {
+            try {
+                for (int p = 0; p < int(topology.phone.size()); ++p) {
+                    const auto begin = ggml_time_us();
+                    auto & state = states[p];
+                    state.resize(decode_recv_phone_kv_size(this->link, p, total, dim, regions[topology.phone[p]].size()));
+                    for (size_t offset = 0; offset < state.size();) {
+                        const auto bytes = std::min(fragment, state.size() - offset);
+                        this->link.transfer(state.data() + offset, bytes, false);
+                        offset += bytes;
+                        fragments.emplace_back(ggml_time_us(), bytes);
+                    }
+                    recv_us[p] = ggml_time_us() - begin;
+                }
+            } catch (...) {
+                error = std::current_exception();
+                this->link.interrupt();
+                this->activation.interrupt();
+            }
+        });
+    }
+    void finish() {
+        worker.join();
+        if (error) { std::rethrow_exception(error); }
+    }
+    ~decode_kv_receiver() {
+        if (worker.joinable()) {
+            link.interrupt();
+            activation.interrupt();
+            worker.join();
+        }
+    }
+};
+
+struct cycle_decode_state {
+    std::vector<std::vector<uint8_t>> pc_kv;
+    std::unique_ptr<decode_kv_receiver> receiver;
+    llama_token first = -1;
+    int64_t export_us = 0, prefill_end_us = 0;
+
+    explicit cycle_decode_state(int stages) : pc_kv(stages) {}
+};
 
 static void cycle_decode_pc(connection & link, const std::vector<region> & regions, const cycle_topology & topology,
                             cycle_bank * slots, int count, cycle_decode_state & state,
                             const std::vector<std::unique_ptr<runner>> & canonical,
                             const std::vector<std::unique_ptr<runner>> & phone_cpu,
                             int total, int max_steps, bool cuda, runner * ref, bool equal_chunks) {
-    const auto switch_start = ggml_time_us();
+    const auto switch_start = state.prefill_end_us;
+    require(switch_start > 0, "missing prefill end timestamp");
     const int stages = int(topology.gpu.size());
     std::vector<runner *> chain(regions.size(), nullptr);
-    size_t pc_bytes = 0, phone_bytes = 0;
+    size_t pc_bytes = 0, phone_bytes = 0, overlapped_bytes = 0;
+    int64_t kv_wait_us = 0, kv_import_us = 0;
     int gpu_layers = 0, cpu_layers = 0;
 
-    // Receive in the sender's order before local CPU restores, so phone
-    // exports can run concurrently with the end of the GPU prefill.
+    if (state.receiver) {
+        const auto begin = ggml_time_us();
+        state.receiver->finish();
+        kv_wait_us = ggml_time_us() - begin;
+        for (const auto & f : state.receiver->fragments) {
+            if (f.first <= switch_start) { overlapped_bytes += f.second; }
+        }
+    }
     for (int p = 0; p < int(topology.phone.size()); ++p) {
         const int i = topology.phone[p];
         const auto begin = ggml_time_us();
-        auto kv = decode_recv_phone_kv(link, p, total, phone_cpu[p]->dim, regions[i].size());
+        auto kv = state.receiver ? std::move(state.receiver->states[p]) :
+                                  decode_recv_phone_kv(link, p, total, phone_cpu[p]->dim, regions[i].size());
         const auto received = ggml_time_us();
+        const auto recv_us = state.receiver ? state.receiver->recv_us[p] : received-begin;
+        if (!state.receiver) { kv_wait_us += recv_us; }
         phone_bytes += kv.size();
         decode_import_kv(*phone_cpu[p], kv, total);
+        const auto imported = ggml_time_us() - received;
+        kv_import_us += imported;
         chain[i] = phone_cpu[p].get();
         cpu_layers += regions[i].size();
         fprintf(stderr, "CYCLE_DECODE_KV role=pc p=%d bytes=%zu recv_ms=%.3f import_ms=%.3f\n",
-                p, kv.size(), (received-begin)/1e3, (ggml_time_us()-received)/1e3);
+                p, kv.size(), recv_us/1e3, imported/1e3);
     }
     for (int g = 0; g < stages; ++g) {
         const int i = topology.gpu[g];
@@ -100,7 +165,9 @@ static void cycle_decode_pc(connection & link, const std::vector<region> & regio
             (cuda ? gpu_layers : cpu_layers) += regions[i].size();
         } else {
             pc_bytes += state.pc_kv[g].size();
+            const auto begin = ggml_time_us();
             decode_import_kv(*canonical[g], state.pc_kv[g], total);
+            kv_import_us += ggml_time_us() - begin;
             std::vector<uint8_t>().swap(state.pc_kv[g]);
             chain[i] = canonical[g].get();
             cpu_layers += regions[i].size();
@@ -117,7 +184,7 @@ static void cycle_decode_pc(connection & link, const std::vector<region> & regio
     auto token = state.first;
     require(token >= 0 && token < chain.front()->vocab, "missing first token from prefill");
     int steps = 0;
-    int64_t decode_us = 0, first_step_us = 0;
+    int64_t decode_us = 0, first_step_us = 0, last_step_end = switched, first_gap_us = 0;
     while (steps < max_steps && !llama_vocab_is_eog(vocab, token)) {
         const int pos = total + steps;
         const auto begin = ggml_time_us();
@@ -129,8 +196,9 @@ static void cycle_decode_pc(connection & link, const std::vector<region> & regio
             require(std::isfinite(out[v]), "nonfinite static decode logit");
         }
         const llama_token next = llama_token(std::max_element(out, out + chain.front()->vocab) - out);
-        const auto elapsed = ggml_time_us() - begin;
-        if (!steps) { first_step_us = elapsed; }
+        last_step_end = ggml_time_us();
+        const auto elapsed = last_step_end - begin;
+        if (!steps) { first_step_us = elapsed; first_gap_us = last_step_end - switch_start; }
         decode_us += elapsed;
         if (ref) { cycle_check(*ref, &token, pos, 1, out, equal_chunks); }
         ++steps;
@@ -140,10 +208,16 @@ static void cycle_decode_pc(connection & link, const std::vector<region> & regio
     }
     fprintf(stderr, "CYCLE_DECODE_DONE prompt=%d first_id=%d requested=%d decode_steps=%d "
             "pc_kv_bytes=%zu phone_kv_bytes=%zu pc_export_ms=%.3f switch_ms=%.3f "
-            "first_step_ms=%.3f decode_ms=%.3f decode_tps=%.3f eog=%d reference=%d\n",
+            "first_step_ms=%.3f decode_ms=%.3f decode_tps=%.3f "
+            "kv_mode=%s kv_wait_ms=%.3f kv_import_ms=%.3f kv_overlap_bytes=%zu "
+            "decode_with_switch_ms=%.3f effective_decode_tps=%.3f first_decode_gap_ms=%.3f eog=%d reference=%d\n",
             total, state.first, max_steps, steps, pc_bytes, phone_bytes, state.export_us/1e3,
             (switched-switch_start)/1e3, first_step_us/1e3, decode_us/1e3,
-            decode_us ? steps*1e6/decode_us : 0.0, int(llama_vocab_is_eog(vocab, token)), int(bool(ref)));
+            decode_us ? steps*1e6/decode_us : 0.0,
+            state.receiver ? "async" : "sync", kv_wait_us/1e3, kv_import_us/1e3, overlapped_bytes,
+            (last_step_end-switch_start)/1e3,
+            steps ? steps*1e6/(last_step_end-switch_start) : 0.0, first_gap_us/1e3,
+            int(llama_vocab_is_eog(vocab, token)), int(bool(ref)));
 
     // The prepared model/buffer objects stay allocated for the next request.
     // Only these final leases and contexts are released, as in prefill-only.

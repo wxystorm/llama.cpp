@@ -103,13 +103,14 @@ struct packet {
 // queues and interrupts the opposite socket operation before joining threads.
 struct cycle_workers {
     connection &            link;
+    connection *            auxiliary;
     std::mutex              mutex;
     std::condition_variable changed;
     std::exception_ptr      error;
     bool                    stop = false;
     std::thread             reader, writer;
 
-    explicit cycle_workers(connection & link) : link(link) {}
+    explicit cycle_workers(connection & link, connection * auxiliary = nullptr) : link(link), auxiliary(auxiliary) {}
 
     template<typename Reader, typename Writer>
     void start(Reader read, Writer write) {
@@ -144,11 +145,8 @@ struct cycle_workers {
             stop = true;
         }
         changed.notify_all();
-#ifdef _WIN32
-        shutdown(link.fd, SD_BOTH);
-#else
-        shutdown(link.fd, SHUT_RDWR);
-#endif
+        link.interrupt();
+        if (auxiliary) { auxiliary->interrupt(); }
     }
 
     void join() {
@@ -254,18 +252,41 @@ struct cycle_link {
 
 // Phone input and output share a bounded arena of movable buffers. Each
 // output is copied out of llama's context before that context can run again.
+static constexpr uint64_t decode_kv_magic = 0x4b564431u;
+static std::vector<uint8_t> decode_export_kv(runner & r, int tokens);
+
 struct cycle_phone_link {
+    struct kv_job {
+        int region_id = 0;
+        std::vector<uint8_t> state;
+        size_t offset = 0, fragments = 0;
+        int64_t export_us = 0, begin_us = 0, send_us = 0;
+    };
     const int             dim, total, regions, transactions;
     std::vector<packet>   free;
     std::deque<packet>    inputs, outputs;
+    std::deque<int>       kv_exports;
+    std::deque<kv_job>    kv_outputs;
     size_t                peak_slots = 0;
     const size_t          slots;
+    connection * const    kv_link;
+    const size_t          kv_fragment;
     cycle_workers         io;
+    std::thread           exporter;
 
-    cycle_phone_link(connection & link, int dim, int total, int regions, int window, int transactions) :
+    cycle_phone_link(connection & link, int dim, int total, int regions, int window, int transactions,
+                     connection * kv_link = nullptr, size_t kv_fragment = 0) :
         dim(dim), total(total), regions(regions), transactions(transactions), slots(std::min(window, transactions)),
-        io(link) {
+        kv_link(kv_link), kv_fragment(kv_fragment), io(link, kv_link) {
+        require(!kv_link || kv_fragment > 0, "invalid KV fragment size");
         reserve_packets(free, slots, size_t(chunk) * dim);
+    }
+
+    ~cycle_phone_link() {
+        if (exporter.joinable()) {
+            io.cancel();
+            exporter.join();
+        }
     }
 
     void receive() {
@@ -307,10 +328,42 @@ struct cycle_phone_link {
     }
 
     void send() {
-        for (int i = 0; i < transactions; ++i) {
+        int sent = 0, kv_sent = 0;
+        while (sent < transactions || (kv_link && kv_sent < regions)) {
             std::unique_lock<std::mutex> lock(io.mutex);
-            io.changed.wait(lock, [&] { return io.stop || !outputs.empty(); });
+            io.changed.wait(lock, [&] { return io.stop || !outputs.empty() || !kv_outputs.empty(); });
             if (io.stop) { return; }
+            if (outputs.empty()) {
+                // Only this writer submits bytes to either socket. Yield to any
+                // newly queued activation after every KV fragment.
+                kv_job job = std::move(kv_outputs.front());
+                kv_outputs.pop_front();
+                lock.unlock();
+                const auto begin = ggml_time_us();
+                if (!job.offset) {
+                    require(job.region_id == kv_sent, "out-of-order phone KV");
+                    job.begin_us = begin;
+                    uint64_t header[] = {decode_kv_magic, uint64_t(job.region_id), uint64_t(total), job.state.size()};
+                    kv_link->transfer(header, sizeof(header), true);
+                }
+                const auto n = std::min(kv_fragment, job.state.size() - job.offset);
+                kv_link->transfer(job.state.data() + job.offset, n, true);
+                job.offset += n;
+                ++job.fragments;
+                const auto end = ggml_time_us();
+                job.send_us += end - begin;
+                if (job.offset == job.state.size()) {
+                    ++kv_sent;
+                    fprintf(stderr, "CYCLE_DECODE_KV role=phone p=%d bytes=%zu export_ms=%.3f send_ms=%.3f "
+                            "fragments=%zu span_ms=%.3f begin_us=%lld end_us=%lld\n",
+                            job.region_id, job.state.size(), job.export_us/1e3, job.send_us/1e3,
+                            job.fragments, (end-job.begin_us)/1e3, (long long) job.begin_us, (long long) end);
+                } else {
+                    lock.lock();
+                    kv_outputs.push_front(std::move(job));
+                }
+                continue;
+            }
             packet job = std::move(outputs.front());
             outputs.pop_front();
             lock.unlock();
@@ -324,12 +377,37 @@ struct cycle_phone_link {
 
             lock.lock();
             free.push_back(std::move(job));
+            ++sent;
+            io.changed.notify_all();
+        }
+    }
+
+    void export_kv(std::vector<std::unique_ptr<runner>> & phone) {
+        for (int p = 0; p < regions; ++p) {
+            std::unique_lock<std::mutex> lock(io.mutex);
+            io.changed.wait(lock, [&] { return io.stop || !kv_exports.empty(); });
+            if (io.stop) { return; }
+            require(kv_exports.front() == p, "out-of-order completed phone region");
+            kv_exports.pop_front();
+            lock.unlock();
+            const auto begin = ggml_time_us();
+            kv_job job;
+            job.region_id = p;
+            job.state = decode_export_kv(*phone[p], total);
+            job.export_us = ggml_time_us() - begin;
+            lock.lock();
+            if (io.stop) { return; }
+            kv_outputs.push_back(std::move(job));
             io.changed.notify_all();
         }
     }
 
     void run(std::vector<std::unique_ptr<runner>> & phone, std::vector<double> * sample = nullptr) {
+        require(!kv_link || !sample, "KV overlap is not used during calibration");
         io.start([this] { receive(); }, [this] { send(); });
+        if (kv_link) {
+            exporter = std::thread([this, &phone] { io.guarded([&] { export_kv(phone); }); });
+        }
         std::vector<int> progress(regions);
         for (int left = transactions; left; --left) {
             std::unique_lock<std::mutex> lock(io.mutex);
@@ -356,11 +434,16 @@ struct cycle_phone_link {
 
             lock.lock();
             io.check();
+            if (kv_link && progress[job.region_id] == total) {
+                kv_exports.push_back(int(job.region_id));
+            }
             outputs.push_back(std::move(job));
             io.changed.notify_all();
         }
         io.finish();
-        require(free.size() == slots && inputs.empty() && outputs.empty(), "phone buffers not drained");
+        if (exporter.joinable()) { exporter.join(); }
+        require(free.size() == slots && inputs.empty() && outputs.empty() && kv_exports.empty() && kv_outputs.empty(),
+                "phone buffers not drained");
         fprintf(stderr, "CYCLE_PIPELINE role=phone slots=%zu peak_slots=%zu transactions=%d\n",
                 slots, peak_slots, transactions);
     }
@@ -651,8 +734,11 @@ static void cycle_execute(connection & link, const std::vector<region> & regions
             std::all_of(assembling.begin(), assembling.end(), [](const auto & p) { return !p.n; }),
             "PC buffers not drained");
     if (sample) { return; }
-    if (decode) { decode->first = next; }
     const auto elapsed = ggml_time_us() - start;
+    if (decode) {
+        decode->first = next;
+        decode->prefill_end_us = start + elapsed;
+    }
     if (resident_cycle) {
         fprintf(stderr, "CYCLE_RESIDENT_SPAN begin_us=%lld end_us=%lld\n",
                 (long long) start, (long long) (start + elapsed));
@@ -752,6 +838,10 @@ static int cycle_run(int argc, char ** argv) {
     const bool check = pc && argc == 11 && !strcmp(argv[10], "--check");
     const char * decode_env = std::getenv("LLAMA_DUAL_DECODE_TOKENS");
     const int decode_tokens = decode_env ? number(decode_env, 0, capacity-1) : 0;
+    const char * overlap_env = std::getenv("LLAMA_DUAL_KV_OVERLAP");
+    const bool kv_overlap = decode_tokens && overlap_env && number(overlap_env, 0, 1);
+    const char * fragment_env = std::getenv("LLAMA_DUAL_KV_FRAGMENT_KIB");
+    const size_t kv_fragment = size_t(kv_overlap && fragment_env ? number(fragment_env, 16, 1024) : 256) * 1024;
     require(!decode_tokens || sweep, "static decode requires cycle sweep mode on both peers");
     require(pc ? (argc == 10 || check) : argc == 8,
             "cycle-phone MODEL LAYOUT IP PORT THREADS SESSIONS | cycle-pc MODEL LAYOUT IP PORT THREADS cpu|cuda BANKS "
@@ -787,6 +877,7 @@ static int cycle_run(int argc, char ** argv) {
                 int(mode != cycle_runtime_mode::no_drain_first && !resident_cycle), topology.phone.size(), topology.gpu.size(), int(!native));
     }
     const int  port     = number(argv[5], 1, 65535);
+    require(!kv_overlap || port < 65535, "KV overlap requires port+1");
     const int  threads  = number(argv[6], 1, 256);
     const int  sessions = pc ? 0 : number(argv[7], 0, 16);
     const bool cuda     = pc && !strcmp(argv[7], "cuda");
@@ -1052,7 +1143,7 @@ static int cycle_run(int argc, char ** argv) {
     if (check && !sweep && !coalesce) {
         ref = std::make_unique<runner>(argv[2], 0, threads, 0);
     }
-    connection link;
+    connection link, kv_link;
     link.open(argv[4], port, !pc);
     int one = 1;
     require(setsockopt(link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
@@ -1064,6 +1155,7 @@ static int cycle_run(int argc, char ** argv) {
                                     uint32_t(window), uint32_t(total) };
     // A mismatched old binary or disabled peer fails before any extra frames.
     if (decode_tokens) { hello[0] ^= 0x80000000u; }
+    if (kv_overlap) { hello[0] ^= 0x40000000u; }
     auto                  peer  = hello;
     link.transfer(hello.data(), hello.size() * 4, true);
     link.transfer(peer.data(), peer.size() * 4, false);
@@ -1086,6 +1178,28 @@ static int cycle_run(int argc, char ** argv) {
         link.transfer(&peer_decode, sizeof(peer_decode), false);
         require(local_decode == peer_decode, "cycle decode token count mismatch");
         fprintf(stderr, "CYCLE_DECODE_MODE role=%s max_steps=%d\n", argv[1], decode_tokens);
+        if (kv_overlap) {
+            uint32_t local_fragment = uint32_t(kv_fragment), peer_fragment = 0;
+            link.transfer(&local_fragment, sizeof(local_fragment), true);
+            link.transfer(&peer_fragment, sizeof(peer_fragment), false);
+            require(local_fragment == peer_fragment, "KV fragment size mismatch");
+            if (pc) {
+                uint32_t ready = 0;
+                link.transfer(&ready, sizeof(ready), false);
+                require(ready == 1, "KV listener not ready");
+            }
+            kv_link.open(argv[4], port+1, !pc, !pc ? &link : nullptr);
+            require(setsockopt(kv_link.fd, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one)) == 0,
+                    "cannot set KV TCP_NODELAY");
+            if (!pc) {
+                // Bound the queued KV data; the OS may adjust this value.
+                const int sndbuf = int(kv_fragment);
+                require(setsockopt(kv_link.fd, SOL_SOCKET, SO_SNDBUF, (const char *) &sndbuf, sizeof(sndbuf)) == 0,
+                        "cannot set KV socket send buffer");
+            }
+        }
+        fprintf(stderr, "CYCLE_KV_MODE role=%s mode=%s port=%d fragment_bytes=%zu\n",
+                argv[1], kv_overlap ? "async" : "sync", kv_overlap ? port+1 : port, kv_overlap ? kv_fragment : 0);
     }
     if (!sweep && coalesce) {
         const int requested = chunk;
@@ -1144,7 +1258,8 @@ static int cycle_run(int argc, char ** argv) {
                     index, (ggml_time_us() - setup) / 1e3, int(previous_xp == chunk));
             previous_xp = chunk;
             const int transactions = int(topology.phone.size()) * ((total + chunk - 1) / chunk);
-            cycle_phone_link transport(link, dim, total, int(topology.phone.size()), window, transactions);
+            cycle_phone_link transport(link, dim, total, int(topology.phone.size()), window, transactions,
+                                       kv_overlap && !sampling ? &kv_link : nullptr, kv_fragment);
             std::vector<double> sample(topology.phone.size());
             transport.run(phone, sampling ? &sample : nullptr);
             if (sampling) {
@@ -1153,7 +1268,7 @@ static int cycle_run(int argc, char ** argv) {
                 previous_xp = 0;
                 continue;
             }
-            if (decode_tokens) { decode_send_phone_kv(link, phone, total); }
+            if (decode_tokens && !kv_overlap) { decode_send_phone_kv(link, phone, total); }
             fprintf(stderr, "CYCLE_DONE phone tokens=%d\n", total);
         }
         fprintf(stderr, "CYCLE_SWEEP_DONE role=phone requests=%d\n", index);
@@ -1267,6 +1382,9 @@ static int cycle_run(int argc, char ** argv) {
             if (check) { ref = std::make_unique<runner>(argv[2], 0, threads, 0); }
             uint32_t header[] = { uint32_t(total), uint32_t(chunk), uint32_t(request.xp) };
             const auto start = ggml_time_us();
+            if (decode && kv_overlap) {
+                decode->receiver = std::make_unique<decode_kv_receiver>(link, kv_link, regions, topology, total, dim, kv_fragment);
+            }
             link.transfer(header, sizeof(header), true);
             cycle_execute(link, regions, topology, slots.data(), load, count, stages, threads, cuda, window, dim, vocab, total,
                           request.xp, tokens, ref.get(), start, request_start, request_preload, load_us, nullptr, plan_ms, predicted, tried, mode, native_prefix_ngl, resident_ngl, decode.get());

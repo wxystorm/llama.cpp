@@ -728,11 +728,14 @@ placement.
 
 First version: only Full runtime with two prepared CPU-resident Banks,
 final PC Region, dense Qwen3/Llama, one sequence, context capacity 2048.
-It is not a single fused native full-model graph, and it does not yet
-prioritize background KV frames during the activation stream. PC KV export
-cost is charged to prefill; phone export/transmission and CPU KV import
-after the stream drains are included in the measured transition delay to the
-extent they remain exposed. Missing weights are prepared at process startup.
+It is not a single fused native full-model graph. PC KV export cost is
+charged to prefill. In synchronous mode the phone exports and sends KV
+after its activation stream drains. In asynchronous mode it exports each
+completed phone Region in a background worker, using a second TCP connection
+(port+1) and the same phone writer. The writer prioritizes queued activation
+responses over KV fragments. The PC receives KV in the background but does
+not import CPU contexts until after Prefill. Only exposed wait and import
+time are charged to the transition. Missing weights are prepared at process startup.
 The first token comes from Prefill, and `--decode-tokens 32` requests up to
 32 **additional** token forwards (greedy, stops at EOG). The script reports
 actual completed steps, not the requested count. Both peers must be rebuilt
@@ -768,10 +771,27 @@ use `decode_smoke.py` below, which checks logits against an unsplit CPU model
 over Prefill and Decode and checks repeated requests. Do not use the full
 32B model with `--check` (it allocates an additional reference model).
 
+One full warmup request is excluded from the formal statistics by default
+(`--warmup 0` disables it). For asynchronous KV return, rebuild both peers,
+set `LLAMA_DUAL_KV_OVERLAP=1` and `LLAMA_DUAL_KV_FRAGMENT_KIB=256` on the phone,
+and add `--kv-mode async --kv-fragment-kib 256` to the PC command. Make sure
+port+1 (50053 in the example) is available. Both peers must agree on the mode
+and fragment size. For the synchronous baseline, set
+`LLAMA_DUAL_KV_OVERLAP=0` on the phone and use `--kv-mode sync` (default) on
+the PC. Calibration and ordinary prefill-only requests do not transfer KV.
+The priority is application-level: TCP buffering and the shared physical
+link may still cause contention. Measure Prefill plus transition latency.
+
 `requests.csv` contains Prefill throughput (with PC KV export),
 `pc_export_ms`, `switch_ms`, KV bytes, `first_step_ms`,
-`first_decode_gap_ms`, and Decode time/throughput. The gap is the measured
-switch plus the first Decode forward, excluding logging overhead. The
+`first_decode_gap_ms`, and Decode time/throughput. The gap measures the
+wall time from Prefill completion to the first Decode forward's completion.
+`kv_wait_ms` measures exposed KV receive waiting, `kv_import_ms` measures
+CPU context restores, and `kv_overlap_ratio` counts completed phone KV
+payload fragments received by Prefill end. `decode_tps` is the pure
+per-forward rate; `effective_decode_tps` includes the exposed switch and
+inter-forward wall time, and is the preferred rate for end-to-end comparison.
+The
 `CYCLE_DECODE_LAYOUT` and `CYCLE_LOAD` records establish placement and
 absence of refill during Decode. For ordinary Prefill runs on the phone,
 unset `LLAMA_DUAL_DECODE_TOKENS` before restarting.

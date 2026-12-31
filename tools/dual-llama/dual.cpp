@@ -65,7 +65,16 @@ struct connection {
 #endif
     }
 
-    void open(const char * ip, int port, bool phone) {
+    void interrupt() noexcept {
+        if (fd == invalid_fd) { return; }
+#ifdef _WIN32
+        shutdown(fd, SD_BOTH);
+#else
+        shutdown(fd, SHUT_RDWR);
+#endif
+    }
+
+    void open(const char * ip, int port, bool phone, connection * ready_link = nullptr) {
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(uint16_t(port));
@@ -82,6 +91,10 @@ struct connection {
             require(bind(listener.fd, (sockaddr *)&addr, sizeof(addr)) == 0, "bind failed");
             require(listen(listener.fd, 1) == 0, "listen failed");
             fprintf(stderr, "DUAL_READY %s:%d\n", ip, port);
+            if (ready_link) {
+                uint32_t ready = 1;
+                ready_link->transfer(&ready, sizeof(ready), true);
+            }
             fd = accept(listener.fd, nullptr, nullptr);
             require(fd != invalid_fd, "accept failed");
         } else {
