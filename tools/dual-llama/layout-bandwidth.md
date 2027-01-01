@@ -171,3 +171,40 @@ Regression test (standalone executable built first):
 ```powershell
 python .\tools\dual-llama\test_layout_plan.py .\build-dual-cuda\bin\Release\llama-dual-layout-plan.exe
 ```
+
+### Pipeline lower bounds and Drain-First
+
+Rebuild both PC targets (llama-dual and llama-dual-layout-plan). Use fresh
+output directories. No phone protocol or runtime changes are needed.
+
+* `--layout-screen bound` considers all generated layouts. It keeps a separate
+  incumbent sum of predicted milliseconds per Cycle count. For a layout,
+  exact minima for visited lengths plus the minimum lower bound at the
+  current length and zero for unvisited lengths certify rejection. Scores
+  within tolerance still compete on the normal secondary keys. A rejected
+  layout has one CSV row with only layout, tried, pruned and layout_bound_ms
+  (a mean lower bound). It has no ranking entry. Use `--layout-screen none`
+  for complete rankings. The default balance screen remains heuristic.
+* In dual Full, select the oldest claimable GPU region, then token offset.
+  A blocked older Bank does not block other ready GPU work. The phone and
+  link queues are unchanged. Chunk pruning uses the best score so far.
+* For each chunk pair the graph includes KV order, actual tail lengths,
+  physical FP32 frames with all consumers, and Bank reuse from the last
+  chunk of GPU region i to the first of i+2 through its refill. The first
+  two Banks are warm. The model assumes independent directions, a single
+  refill lane, and profiled durations. Let h and q be longest mandatory
+  durations before and after each operation, excluding its own time.
+  The first operation on lane r starts no earlier than min h, the last
+  leaves at least min q, and all its work W is serial. The bound is the
+  maximum of the mandatory critical path and max_r(min h + W + min q).
+  This bounds simulated makespan, not device measurements.
+* In run_all50.py, use `--planner-ablation serial-sum`, `resource-bound`,
+  `pipeline-bound` or `full` with the same profiles and tail settings.
+  The first three score exact work, maximum lane work, or the combined
+  bound without event scheduling. Legacy wo-dag keeps fractional costs.
+  Full writes predicted CYCLE_DAG metrics to the PC log. Fill and drain
+  refer to first and last phone compute. Pairwise overlaps can intersect.
+  Weight exposed is summed local readiness delay, not critical path cost.
+  Drain overrides count choices differing from the first claimable entry.
+* CPU regressions: run test_layout_plan.py and test_dual_bounds.py with
+  the path to the rebuilt layout executable as their only argument.

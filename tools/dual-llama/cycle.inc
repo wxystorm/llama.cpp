@@ -922,12 +922,19 @@ static int cycle_run(int argc, char ** argv) {
     require(!resident_cycle || !adaptive, "resident-cycle requires fixed chunks and no Planner");
     const char * planner_mode_env = std::getenv("LLAMA_DUAL_PLANNER_ABLATION");
     const std::string planner_mode = pc && planner_mode_env ? planner_mode_env : "full";
-    require(planner_mode == "full" || planner_mode == "wo-dag", "invalid LLAMA_DUAL_PLANNER_ABLATION");
+    using llama_ring_planner::dual_score;
     const bool linear_no_dag = planner_mode == "wo-dag";
-    require(!linear_no_dag || (adaptive && mode == cycle_runtime_mode::full && banks == 2),
-            "wo-dag requires adaptive planning with the full two-bank runtime");
-    if (linear_no_dag) {
-        fprintf(stderr, "CYCLE_PLANNER_ABLATION mode=wo-dag scoring=LINEAR_SUM_NO_QUEUE event_simulation=0\n");
+    dual_score scoring = dual_score::full;
+    const char * label = nullptr;
+    if (linear_no_dag) { label = "LINEAR_SUM_NO_QUEUE"; }
+    else if (planner_mode == "serial-sum") { scoring = dual_score::serial; label = "SERIAL_SUM"; }
+    else if (planner_mode == "resource-bound") { scoring = dual_score::resource; label = "RESOURCE_BOUND"; }
+    else if (planner_mode == "pipeline-bound") { scoring = dual_score::pipeline; label = "PIPELINE_BOUND"; }
+    else { require(planner_mode == "full", "invalid LLAMA_DUAL_PLANNER_ABLATION"); }
+    if (label) {
+        require(adaptive && mode == cycle_runtime_mode::full && banks == 2,
+                "planner ablations require adaptive planning with the full two-bank runtime");
+        fprintf(stderr, "CYCLE_PLANNER_ABLATION mode=%s scoring=%s event_simulation=0\n", planner_mode.c_str(), label);
     }
     const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
     const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
@@ -1359,8 +1366,20 @@ static int cycle_run(int argc, char ** argv) {
             if (adaptive) {
                 const auto begin = ggml_time_us();
                 const auto & scoring_profile = replay_path ? replay.profiles.at(replay.ids.at(i)) : profile;
-                const auto best = scoring_profile.choose(regions, total, dim, tried, coalesce, &requested, native, window, linear_no_dag);
+                const auto best = scoring_profile.choose(regions, total, dim, tried, coalesce, &requested, native, window, linear_no_dag, scoring);
                 plan_ms = (ggml_time_us() - begin)/1e3;
+                if (!native && !label) {
+                    const auto & d = best.dual;
+                    using llama_ring_planner::device;
+                    fprintf(stderr, "CYCLE_DAG index=%zu resource_lb_ms=%.6f dependency_lb_ms=%.6f pipeline_lb_ms=%.6f "
+                            "serial_ms=%.6f gpu_busy_ms=%.6f phone_busy_ms=%.6f link_up_busy_ms=%.6f link_down_busy_ms=%.6f "
+                            "weight_busy_ms=%.6f gpu_phone_overlap_ms=%.6f gpu_weight_overlap_ms=%.6f "
+                            "weight_exposed_ms=%.6f pipeline_fill_ms=%.6f pipeline_drain_ms=%.6f pruned=%d drain_overrides=%d\n",
+                            i+1, d.resource, d.dependency, d.pipeline, d.serial,
+                            best.busy_ms[(size_t) device::GPU], best.busy_ms[(size_t) device::PHONE],
+                            best.transfer_busy_ms[1], best.transfer_busy_ms[2], best.weight_h2d_busy_ms,
+                            d.gpu_phone, d.gpu_weight, best.weight_h2d_exposed_ms, d.fill, d.drain, d.pruned, d.overrides);
+                }
                 if (replay_path) {
                     fprintf(stderr, "CYCLE_PROFILE_REPLAY index=%zu profile=%zu\n", i+1, replay.ids.at(i));
                 }

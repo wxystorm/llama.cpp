@@ -30,6 +30,14 @@ using device = llama_region_ring_device;
 static constexpr int k_runtime_min_cycles = 2;
 static constexpr int k_runtime_max_cycles = 5;
 
+enum class dual_score { disabled, full, serial, resource, pipeline };
+
+struct dual_metrics {
+    double resource = 0, dependency = 0, pipeline = 0, serial = 0;
+    double gpu_phone = 0, gpu_weight = 0, fill = 0, drain = 0;
+    int pruned = 0, overrides = 0;
+};
+
 struct candidate {
     int cycles = 0;
     int c = 0;
@@ -122,6 +130,7 @@ struct candidate {
     double phone_prepare_busy_ms = 0.0;
     int phone_auto_terminal_frames = 0;
     uint64_t phone_auto_terminal_bytes = 0;
+    dual_metrics dual;
 };
 
 struct model {
@@ -225,6 +234,8 @@ struct model {
     // C/G boundaries. It is used ONLY by the real APPLY-safe search.
     std::function<bool(const std::vector<llama_region_ring_region> &)>
         region_memory_feasible;
+    dual_score dual_mode = dual_score::disabled;
+    double dual_cutoff = std::numeric_limits<double>::infinity();
 };
 
 inline int chunk_for(const candidate & c, device d) {
@@ -869,6 +880,77 @@ struct edge {
     bool release_phone_worker_on_complete = false;
     size_t payload_bytes = 0;
 };
+// Dual G/P only. Region order is topological. Collapse each transfer
+// and Bank refill to a weighted arc, retaining its own lane demand.
+// Head and tail exclude the operation itself, including for frame fanout.
+inline dual_metrics dual_bounds(
+        const std::vector<task> & tasks, const std::vector<edge> & edges,
+        const std::vector<std::vector<int>> & outgoing,
+        const std::vector<std::vector<int>> & groups,
+        const std::vector<int> & gpu, const std::vector<double> & loads) {
+    dual_metrics result;
+    struct lane {
+        double work = 0;
+        double head = std::numeric_limits<double>::infinity();
+        double tail = std::numeric_limits<double>::infinity();
+        void add(double h, double t, double q) {
+            head = std::min(head, h);
+            work += t;
+            tail = std::min(tail, q);
+        }
+    };
+    // GPU, Phone, uplink, downlink, refill.
+    std::array<lane, 5> lanes {};
+    std::vector<double> head(tasks.size()), tail(tasks.size());
+    std::vector<int> refill(groups.size(), -1);
+    for (size_t k = 2; k < gpu.size(); ++k) {
+        refill[gpu[k-2]] = gpu[k];
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t n = 0; n < tasks.size(); ++n) {
+            const size_t i = pass ? tasks.size()-1-n : n;
+            const auto & t = tasks[i];
+            const double finish = head[i] + t.duration;
+            auto arc = [&](int dst, double cost) {
+                if (!pass) {
+                    head[dst] = std::max(head[dst], finish + cost);
+                    return 0.0;
+                }
+                const double q = tasks[dst].duration + tail[dst];
+                tail[i] = std::max(tail[i], cost + q);
+                return q;
+            };
+            if (t.next >= 0) {
+                arc(t.next, 0);
+            } else if (refill[t.region] >= 0) {
+                const int r = refill[t.region];
+                const double q = arc(groups[r].front(), loads[r]);
+                if (pass) { lanes[4].add(finish, loads[r], q); }
+            }
+            for (int id : outgoing[i]) {
+                const auto & e = edges[id];
+                double q = arc(e.consumer, e.duration);
+                for (int dst : e.extra_consumers) {
+                    q = std::max(q, arc(dst, e.duration));
+                }
+                if (pass && e.lane) { lanes[1+e.lane].add(finish, e.duration, q); }
+            }
+            if (pass) {
+                lanes[t.queue_device == (int) device::GPU ? 0 : 1].add(head[i], t.duration, tail[i]);
+                result.dependency = std::max(result.dependency, finish);
+            }
+        }
+    }
+    result.pipeline = result.dependency;
+    for (const auto & l : lanes) {
+        if (!l.work) { continue; }
+        result.serial += l.work;
+        result.resource = std::max(result.resource, l.work);
+        result.pipeline = std::max(result.pipeline, l.head + l.work + l.tail);
+    }
+    return result;
+}
+
 enum class event_kind : uint8_t {
     TASK = 0,
     EDGE = 1,
@@ -1485,6 +1567,30 @@ inline bool simulate(const model & m,
         }
     }
 
+    const bool dual = m.dual_mode != dual_score::disabled;
+    if (dual) {
+        if (m.phone_autonomous_final || !m.phone_full_return_stream || !m.gpu_weight_streaming ||
+                m.shared_phone_link || m.duplex_phone_contention || m.slot_pool != 0) {
+            return reject("DUAL_MODEL_UNSUPPORTED");
+        }
+        c.dual = dual_bounds(tasks, edges, outgoing_edges, by_region, gpu_regions, gpu_weight_load_ms);
+        if (m.dual_mode != dual_score::full) {
+            c.wall_ms = m.dual_mode == dual_score::resource ? c.dual.resource :
+                        m.dual_mode == dual_score::serial ? c.dual.serial : c.dual.pipeline;
+            c.busy_ms = {};
+            c.weight_h2d_busy_ms = 0;
+            for (const auto & t : tasks) { c.busy_ms[t.queue_device] += t.duration; }
+            c.transfer_busy_ms = c.transfer_service_ms;
+            for (double ms : gpu_weight_load_ms) { c.weight_h2d_busy_ms += ms; }
+            return true;
+        }
+        // Preserve equal makespans for secondary ranking and allow event rounding.
+        if (c.dual.pipeline > m.dual_cutoff + 1e-6 * std::max(1.0, m.dual_cutoff)) {
+            c.dual.pruned = 1;
+            return reject("DUAL_BOUND_PRUNED");
+        }
+    }
+
     std::priority_queue<event> events;
     std::array<std::deque<int>, 3> ready_queues;
     // Phone verification/prepare runs on a separate worker from GPU compute.
@@ -1674,6 +1780,7 @@ inline bool simulate(const model & m,
         }
     }
 
+    double last_phone = -1;
     int completed = 0;
     int max_live = 0;
     const int n_tasks = (int) tasks.size();
@@ -1781,8 +1888,9 @@ inline bool simulate(const model & m,
             auto & q = ready_queues[(size_t) dev];
             auto it = std::find_if(q.begin(), q.end(),
                 [&](int id) { return claimable(id); });
-            if (dev == (int) device::PHONE &&
-                    m.phone_autonomous_prepare_overlap) {
+            const auto first_ready = it;
+            if ((dual && dev == (int) device::GPU) ||
+                    (dev == (int) device::PHONE && m.phone_autonomous_prepare_overlap)) {
                 for (auto candidate_it = q.begin();
                         candidate_it != q.end(); ++candidate_it) {
                     if (claimable(*candidate_it) &&
@@ -1799,6 +1907,7 @@ inline bool simulate(const model & m,
                 continue;
             }
 
+            if (dual && it != first_ready) { ++c.dual.overrides; }
             const int selected = *it;
             q.erase(it);
             auto & t = tasks[(size_t) selected];
@@ -1938,6 +2047,15 @@ inline bool simulate(const model & m,
                                       "SLOT_OR_KV_DEADLOCK");
         }
         const double elapsed_ms = std::max(0.0, next_at - now);
+        if (dual) {
+            const bool gpu = device_busy[(int) device::GPU];
+            if (device_busy[(int) device::PHONE]) {
+                if (last_phone < 0) { c.dual.fill = now; }
+                last_phone = next_at;
+                if (gpu) { c.dual.gpu_phone += elapsed_ms; }
+            }
+            if (gpu && weight_busy) { c.dual.gpu_weight += elapsed_ms; }
+        }
         if (c2p_active) {
             duplex_remaining_ms[1] = std::max(
                 0.0, duplex_remaining_ms[1] -
@@ -2123,6 +2241,7 @@ inline bool simulate(const model & m,
     // fixed setup cost cannot artificially occupy the per-Chunk Phone lane.
     c.phone_auto_head_ms = m.phone_autonomous_final ?
         m.phone_auto_final_head_ms : 0.0;
+    if (dual && last_phone >= 0) { c.dual.drain = now - last_phone; }
     c.wall_ms = now + c.phone_auto_setup_ms + c.phone_auto_head_ms;
     c.pc_gate_busy_ms = m.pc_compute_gate ?
         busy_ms[(int) device::CPU] + busy_ms[(int) device::GPU] : 0.0;

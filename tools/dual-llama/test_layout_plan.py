@@ -56,7 +56,7 @@ def run_search(exe, root, mode, extra):
     assert decision["scored"] == len(ranked) == len(selected)
     assert decision["candidates"] == len(screening)
     assert decision["best"]["layout"] == ranked[0]["layout"]
-    assert decision["dag_chunk_evaluations"] == sum(int(r["tried"]) for r in predictions.values())
+    assert decision["dag_chunk_evaluations"] == sum(int(r["tried"]) - int(r["pruned"]) for r in predictions.values())
     assert decision["search_ms"] >= decision["dag_ms"] + decision["screening_ms"]
     assert all(float(a["mean_predicted_ms"]) <= float(b["mean_predicted_ms"])
                for a, b in zip(ranked, ranked[1:]))
@@ -80,6 +80,12 @@ def check_modes(exe, root, layouts, extra, layers, coalesce):
     for i, layout in enumerate(layouts):
         synthetic(root / str(i), layout, coalesce)
     none, rows, full = run_search(exe, root, "none", extra)
+    bounded, _, partial = run_search(exe, root, "bound", extra)
+    assert bounded["best_by_cycle"] == none["best_by_cycle"]
+    assert bounded["dag_chunk_evaluations"] <= none["dag_chunk_evaluations"]
+    for key, r in partial.items():
+        if not r["layout_bound_ms"]:
+            assert all(r[k] == full[key][k] for k in r if k != "pruned"), (r, full[key])
     balance, _, retained = run_search(exe, root, "balance", extra)
     work, _, work_retained = run_search(exe, root, "work", extra)
     assert none["scored"] == none["candidates"]

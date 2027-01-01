@@ -236,7 +236,7 @@ def screen_layouts(a, profiles_by_layout, coalesce):
     by_layout = {}
     for spec, (regions, refill, samples) in profiles_by_layout.items():
         cycles = sum(d == "P" for d, _ in regions)
-        e, work = (None, None) if a.layout_screen == "none" else layout_proxy(
+        e, work = (None, None) if a.layout_screen in ("none", "bound") else layout_proxy(
             regions, refill, samples, a.lengths, coalesce)
         row = dict(layout=spec, cycles=cycles, balance_e=e, work_proxy_ms=work,
                    selected=False, reason="rejected")
@@ -244,7 +244,7 @@ def screen_layouts(a, profiles_by_layout, coalesce):
         groups[cycles].append(row)
     stats = {}
     for cycles, rows in sorted(groups.items()):
-        if a.layout_screen == "none":
+        if a.layout_screen in ("none", "bound"):
             for r in rows:
                 r.update(selected=True, reason="unfiltered")
             stats[cycles] = dict(generated=len(rows), selected=len(rows), min_e=None,
@@ -292,8 +292,8 @@ def main():
     ap.add_argument("--extra-windows", type=int, default=1)
     ap.add_argument("--sessions", type=int, default=4)
     ap.add_argument("--htp-mapping", choices=["legacy", "rpc"], default="legacy")
-    ap.add_argument("--layout-screen", choices=["balance", "none", "work"], default="balance",
-                    help="Per-Cycle imbalance screening, no screening, or budget-matched work-only screening")
+    ap.add_argument("--layout-screen", choices=["balance", "none", "work", "bound"], default="balance",
+                    help="bound: exact per-Cycle pruning; none: exhaustive; balance/work: heuristic")
     ap.add_argument("--balance-margin", type=float, default=0.08)
     ap.add_argument("--balance-min", type=int, default=8, help="Minimum balance candidates per feasible Cycle count")
     ap.add_argument("--balance-max", type=int, default=64, help="Maximum balance candidates per feasible Cycle count")
@@ -366,10 +366,6 @@ def main():
     start = time.perf_counter()
     selected, screening, cycle_counts = screen_layouts(a, profiles_by_layout, cfg["coalesce_tail"])
     screening_ms = (time.perf_counter() - start)*1000
-    with (a.out / "layout-screening.csv").open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(screening[0]))
-        writer.writeheader()
-        writer.writerows(screening)
     lines = [
         "DUAL_LAYOUT_PLAN_V1",
         f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(selected)} {len(widths)} {len(a.lengths)}",
@@ -398,21 +394,41 @@ def main():
                     balance_min=a.balance_min, balance_max=a.balance_max, work_anchors=a.work_anchors,
                     scored_candidates=len(selected), screening_by_cycle=cycle_counts,
                     method="Measured depth interpolation; optional per-Cycle workload screening; same Dual-llama DAG")
-    (a.out / "planning-config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print(f"Candidates: {len(layouts)}; representative token lengths: {a.lengths}", flush=True)
-    print(f"Layout screen: {a.layout_screen}; DAG candidates {len(selected)}/{len(layouts)}; "
+    print(f"Layout screen: {a.layout_screen}; manifest candidates {len(selected)}/{len(layouts)}; "
           f"screen_ms={screening_ms:.1f}", flush=True)
     start = time.perf_counter()
     predictions = a.out / "candidate-predictions.csv"
     with predictions.open("w", encoding="utf-8", newline="") as f:
-        subprocess.run([str(a.exe.resolve()), str(manifest.resolve())], stdout=f, check=True)
+        flags = {"bound": ["--bound"], "none": ["--exhaustive"]}.get(a.layout_screen, [])
+        subprocess.run([str(a.exe.resolve()), str(manifest.resolve()), *flags], stdout=f, check=True)
     elapsed = (time.perf_counter() - start)*1000
     rows = defaultdict(list)
     with predictions.open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
+            if "pruned" not in r:
+                raise RuntimeError("Rebuild llama-dual-layout-plan for DAG metrics")
             rows[r["layout"]].append(r)
-    if set(rows) != set(selected):
+    all_scores = [r for rs in rows.values() for r in rs]
+    pruned = {}
+    if a.layout_screen == "bound":
+        for spec, rs in list(rows.items()):
+            if len(rs) == 1 and rs[0].get("layout_bound_ms"):
+                pruned[spec] = float(rs[0]["layout_bound_ms"])
+                del rows[spec]
+    if not rows or set(rows) | set(pruned) != set(selected):
         raise RuntimeError("Missing candidate scores")
+    if pruned:
+        for row in screening:
+            if row["layout"] in pruned:
+                row.update(selected=False, reason="pipeline_bound")
+                cycle_counts[row["cycles"]]["selected"] -= 1
+    with (a.out / "layout-screening.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(screening[0]))
+        writer.writeheader()
+        writer.writerows(screening)
+    metadata.update(scored_candidates=len(rows), layout_pruned=len(pruned))
+    (a.out / "planning-config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     summary = []
     for spec, rs in rows.items():
         if sorted(int(r["tokens"]) for r in rs) != sorted(a.lengths):
@@ -437,13 +453,19 @@ def main():
     best_by_cycle = {}
     for r in summary:
         best_by_cycle.setdefault(r["cycles"], r)
+    for spec, bound in pruned.items():
+        cycles = sum(d == "P" for d, _ in parse_layout(spec))
+        if not bound > best_by_cycle[cycles]["mean_predicted_ms"]:
+            raise RuntimeError(f"Invalid pruning certificate for {spec}")
     best = summary[0]
     search_ms = (time.perf_counter() - search_start)*1000
     decision = dict(best=best, best_by_cycle=best_by_cycle, candidates=len(layouts),
                     scored=len(summary), layout_screen=a.layout_screen,
                     screening_by_cycle=cycle_counts, prepare_ms=prepare_ms,
                     screening_ms=screening_ms, dag_ms=elapsed, search_ms=search_ms,
-                    dag_chunk_evaluations=sum(int(r["tried"]) for rs in rows.values() for r in rs),
+                    layout_pruned=len(pruned),
+                    chunk_pruned=sum(int(r["pruned"]) for r in all_scores),
+                    dag_chunk_evaluations=sum(int(r["tried"])-int(r["pruned"]) for r in all_scores),
                     note="Prediction only; validate selected layout with exact live profiling before the formal sweep.")
     (a.out / "layout-plan.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
     for k, r in sorted(best_by_cycle.items()):

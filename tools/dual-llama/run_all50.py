@@ -15,6 +15,8 @@ import time
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 HERE = Path(__file__).resolve().parent
 DEFAULT_HISTORY = HERE / "sharegpt50-historical.csv"
+PLANNER_SCORES = {"wo-dag": "LINEAR_SUM_NO_QUEUE", "serial-sum": "SERIAL_SUM",
+                  "resource-bound": "RESOURCE_BOUND", "pipeline-bound": "PIPELINE_BOUND"}
 RUNTIME_ABLATIONS = ("full", "wo-multi-cycle", "wo-async-prefetch", "wo-drain-first", "wo-gpu-weight-streaming")
 EXPECTED = {f"prompt_{g}_{i:02}.txt" for g in (0, 128, 256, 512, 1024) for i in range(1, 11)}
 
@@ -383,7 +385,7 @@ def run_pc_locked(a, all_rows, root):
                     weight_streaming=False, operator_offload=True) if native else {})), indent=2), encoding="utf-8")
     if a.planner_ablation != "full":
         (out / "planner-ablation.json").write_text(json.dumps(dict(
-            mode=a.planner_ablation, scoring="LINEAR_SUM_NO_QUEUE", event_simulation=False,
+            mode=a.planner_ablation, scoring=PLANNER_SCORES[a.planner_ablation], event_simulation=False,
             runtime_ablation=a.runtime_ablation, layout=a.layout, banks=a.banks,
             window=a.window, resident=a.resident, mmap=a.mmap, coalesce_tail=a.coalesce_tail,
             profile="recorded" if a.profile_jsonl else "resume-calibration" if replay_sources else "live",
@@ -426,7 +428,7 @@ def run_pc_locked(a, all_rows, root):
                 if "CYCLE_PLANNER_ABLATION " in text:
                     pm = dict(re.findall(r"(\w+)=([^\s]+)", text))
                     if (pm.get("mode") != a.planner_ablation or
-                            pm.get("scoring") != "LINEAR_SUM_NO_QUEUE" or pm.get("event_simulation") != "0"):
+                            pm.get("scoring") != PLANNER_SCORES.get(a.planner_ablation) or pm.get("event_simulation") != "0"):
                         raise RuntimeError("Planner ablation mode mismatch")
                     planner_verified = True
                 if "CYCLE_NATIVE_GPG " in text:
@@ -495,7 +497,7 @@ def run_pc_locked(a, all_rows, root):
                                   native_phone_layers=int(placement["phone_layers"]),
                                   native_prefix_ngl=a.native_prefix_ngl)
                 if a.planner_ablation != "full":
-                    result.update(planner_ablation=a.planner_ablation, planner_scoring="LINEAR_SUM_NO_QUEUE")
+                    result.update(planner_ablation=a.planner_ablation, planner_scoring=PLANNER_SCORES[a.planner_ablation])
                 if previous and set(result) != set(previous[0]):
                     raise RuntimeError("Resume request schema mismatch")
                 if a.planner and a.runtime_ablation == "full" and not a.profile_jsonl and offset == 0 and i == 0:
@@ -557,8 +559,8 @@ def main():
     p.add_argument("--native-prefix-ngl", type=int, help="Number of GPU blocks at the end of the native PC prefix")
     p.add_argument("--runtime-ablation", choices=RUNTIME_ABLATIONS, default="full",
                    help="Opt-in PC runtime ablation; scheduling modes require Full Cycle history")
-    p.add_argument("--planner-ablation", choices=("full", "wo-dag"), default="full",
-                   help="Opt-in linear summed cost instead of DAG event simulation; keeps Full Cycle runtime")
+    p.add_argument("--planner-ablation", choices=("full", *PLANNER_SCORES), default="full",
+                   help="Score by legacy approximation, exact serial work or a lower bound; keeps Full Cycle runtime")
     p.add_argument("--layout", default=LAYOUT)
     p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
     p.add_argument("--profile-jsonl", help="Recorded Full Cycle calibration, used instead of live samples for planning")
@@ -623,7 +625,7 @@ def main():
         p.error("--planner requires a two-bank sweep without --history")
     if a.planner_ablation != "full" and (a.mode != "pc" or not a.planner or
                                          a.runtime_ablation != "full" or a.banks != 2):
-        p.error("wo-dag requires pc --planner with the full two-bank runtime")
+        p.error("Planner ablation requires pc --planner with the full two-bank runtime")
     if a.profile_short_jsonl and not a.profile_jsonl:
         p.error("--profile-short-jsonl requires --profile-jsonl")
     if a.profile_jsonl and (a.mode != "pc" or not a.planner or a.runtime_ablation != "full" or a.banks != 2):

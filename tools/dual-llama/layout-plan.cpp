@@ -3,6 +3,8 @@
 
 #include <fstream>
 #include <iomanip>
+#include <map>
+#include <sstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -57,7 +59,11 @@ static double positive(std::istream & in) {
 
 int main(int argc, char ** argv) {
     try {
-        require(argc == 2, "usage: llama-dual-layout-plan MANIFEST");
+        const std::string mode = argc == 3 ? argv[2] : "";
+        const bool bounded = mode == "--bound";
+        require(argc == 2 || (argc == 3 && (bounded || mode == "--exhaustive")),
+                "usage: llama-dual-layout-plan MANIFEST [--bound|--exhaustive]");
+        std::map<int, double> incumbents;
         std::ifstream in(argv[1]);
         require(bool(in), "cannot open manifest");
         require(read<std::string>(in) == "DUAL_LAYOUT_PLAN_V1", "bad manifest version");
@@ -71,7 +77,10 @@ int main(int argc, char ** argv) {
             n = read<int>(in);
             require(n >= 32 && n <= 4096, "bad prompt length");
         }
-        std::cout << "layout,tokens,xg,xp,predicted_ms,tried\n" << std::setprecision(12);
+        const std::string header = "layout,tokens,xg,xp,predicted_ms,tried,pruned,resource_lb_ms,dependency_lb_ms,pipeline_lb_ms,"
+                     "serial_ms,gpu_phone_overlap_ms,gpu_weight_overlap_ms,pipeline_fill_ms,pipeline_drain_ms,"
+                     "weight_exposed_ms,drain_overrides,gpu_busy_ms,phone_busy_ms,weight_busy_ms,link_up_busy_ms,link_down_busy_ms,layout_bound_ms\n";
+        std::cout << header << std::setprecision(12);
         for (int i = 0; i < count; ++i) {
             const auto spec = read<std::string>(in);
             const auto layout = parse(spec, layers);
@@ -93,12 +102,46 @@ int main(int argc, char ** argv) {
                 }
                 profile.samples.push_back(std::move(pt));
             }
+            using namespace llama_ring_planner;
+            // Compare sums over the same lengths, separately per Cycle count.
+            // Never report an optimistic bound as a simulated latency.
+            auto & incumbent = incumbents[phones];
+            double sum = 0;
+            int attempts = 0, skipped = 0;
+            std::ostringstream rows;
+            rows << std::setprecision(12);
+            bool eliminated = false;
             for (const int n : lengths) {
                 int tried = 0;
-                const auto best = profile.choose(layout, n, dim, tried, coalesce != 0);
-                std::cout << '"' << spec << '"' << ',' << n << ',' << best.xg << ',' << best.xp
-                          << ',' << best.wall_ms << ',' << tried << '\n';
+                const double remaining = bounded && incumbent > 0 ?
+                    std::max(0.0, incumbent - sum) + 1e-6 * std::max(1.0, incumbent) :
+                    std::numeric_limits<double>::infinity();
+                const auto best = profile.choose(layout, n, dim, tried, coalesce != 0, nullptr,
+                                                 false, 16, false, dual_score::full, bounded, remaining);
+                attempts += tried;
+                skipped += best.dual.pruned;
+                if (!best.wall_ms) {
+                    // Previous exact minima + this length's lower bound +
+                    // zero for unvisited lengths. No second graph pass.
+                    const double lb = (sum + best.dual.pipeline) / lengths.size();
+                    std::cout << '"' << spec << "\",,,,," << attempts << ',' << skipped
+                              << std::string(std::count(header.begin(), header.end(), ',') - 6, ',') << lb << '\n';
+                    eliminated = true;
+                    break;
+                }
+                sum += best.wall_ms;
+                const auto & d = best.dual;
+                rows << '"' << spec << '"' << ',' << n << ',' << best.xg << ',' << best.xp
+                          << ',' << best.wall_ms << ',' << tried << ',' << d.pruned << ',' << d.resource
+                          << ',' << d.dependency << ',' << d.pipeline << ',' << d.serial << ',' << d.gpu_phone
+                          << ',' << d.gpu_weight << ',' << d.fill << ',' << d.drain << ',' << best.weight_h2d_exposed_ms
+                          << ',' << d.overrides << ',' << best.busy_ms[(size_t) device::GPU]
+                          << ',' << best.busy_ms[(size_t) device::PHONE] << ',' << best.weight_h2d_busy_ms
+                          << ',' << best.transfer_busy_ms[1] << ',' << best.transfer_busy_ms[2] << ",\n";
             }
+            if (eliminated) { continue; }
+            std::cout << rows.str();
+            if (!incumbent || sum < incumbent) { incumbent = sum; }
         }
         in >> std::ws;
         require(in.eof(), "trailing manifest data");

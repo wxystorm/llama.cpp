@@ -119,9 +119,16 @@ struct cycle_profile {
                                          int & tried, bool coalesce = false,
                                          std::array<int, 2> * requested = nullptr,
                                          bool native = false, int window = 16,
-                                         bool linear_no_dag = false) const {
+                                         bool linear_no_dag = false,
+                                         llama_ring_planner::dual_score scoring = llama_ring_planner::dual_score::full,
+                                         bool prune = true,
+                                         double budget = std::numeric_limits<double>::infinity()) const {
         using namespace llama_ring_planner;
         model m;
+        m.dual_mode = scoring;
+        int skipped = 0;
+        m.dual_cutoff = budget;
+        double lowest = std::numeric_limits<double>::infinity();
         m.layers = regions.back().hi;
         m.tokens = total;
         m.hidden = dim;
@@ -167,8 +174,11 @@ struct cycle_profile {
                 if (!evaluated.insert((uint32_t(c.xg) << 16) | uint32_t(c.xp)).second) { continue; }
                 c.cycles = phone_count;
                 ++tried;
+                if (prune && best.wall_ms > 0) { m.dual_cutoff = std::min(budget, best.wall_ms); }
                 const bool valid = native ? score_native(total, window, c) :
                     linear_no_dag ? score_linear_no_dag(regions, total, c) : simulate(m, layout, c);
+                skipped += c.dual.pruned;
+                if (c.dual.pruned) { lowest = std::min(lowest, c.dual.pipeline); }
                 if (valid && std::isfinite(c.wall_ms) && c.wall_ms > 0 &&
                     (!best.wall_ms || llama_dual_plan_rank(c) < llama_dual_plan_rank(best))) {
                     best = std::move(c);
@@ -176,7 +186,17 @@ struct cycle_profile {
                 }
             }
         }
+        // Every candidate missed the remaining layout budget. Return only
+        // the certificate, never a fabricated makespan or chunk selection.
+        if (skipped && std::isfinite(budget) && (!best.wall_ms || best.wall_ms > budget)) {
+            if (best.wall_ms) { lowest = std::min(lowest, best.wall_ms); }
+            best = candidate{};
+            best.dual.pipeline = lowest;
+            best.dual.pruned = skipped;
+            return best;
+        }
         require(best.wall_ms > 0, "no dual plan: need >=32 tokens and a valid calibration");
+        best.dual.pruned = skipped;
         return best;
     }
 };
