@@ -13,6 +13,8 @@ from collections import defaultdict
 from pathlib import Path
 
 WIDTHS = (16, 24, 32, 64, 96, 128, 192, 256)
+# Keep in sync with cycle_profile::choose and first_cycle_chunk_candidates.
+CHUNK_GRID = (32, 48, 64, 80, 96, 112, 128, 160, 192, 256)
 LENGTHS = (92, 189, 335, 830, 1250)
 REFERENCE = "G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8"
 
@@ -171,6 +173,108 @@ def generate(args, first, last, pcap, session_cap, known):
     return sorted(layouts)
 
 
+def chunk_widths(total, max_width, coalesce, gpu):
+    grid = ((16, 24) if total <= 256 else ()) + CHUNK_GRID
+    result = set()
+    for w in grid:
+        if w > max_width or (2*w if gpu else w) > total:
+            continue
+        full, tail = divmod(total, w)
+        if coalesce and full and 0 < tail <= w // 4:
+            effective = (total + full - 1) // full
+            if effective <= w + w // 4:
+                w = effective
+        if w <= max_width:
+            result.add(w)
+    return sorted(result)
+
+
+def sample_at(samples, width):
+    """Same width interpolation as cycle_profile::estimate."""
+    prev = None
+    for w, ms in samples:
+        if width <= w:
+            if prev is None or width == w:
+                return ms
+            w0, ms0 = prev
+            return ms0 + (ms - ms0) * (width - w0) / (w - w0)
+        prev = w, ms
+    raise ValueError(f"Unprofiled chunk width {width}")
+
+
+def chunk_work(samples, total, width):
+    full, tail = divmod(total, width)
+    return full * sample_at(samples, width) + (sample_at(samples, tail) if tail else 0)
+
+
+def layout_proxy(regions, refill_ms, samples, lengths, coalesce):
+    """Cheap workload proxies, not a replacement for the event DAG."""
+    cycles = sum(d == "P" for d, _ in regions)
+    gpu = [(w, sum(t for (d, _), t in zip(regions, ts) if d == "G"))
+           for w, _, ts in samples]
+    phone = [(w, sum(t for (d, _), t in zip(regions, ts) if d == "P"))
+             for w, _, ts in samples]
+    link = [(w, t) for w, t, _ in samples]
+    refill = sum(refill_ms[2:])  # two initially preloaded GPU banks
+    errors, works = [], []
+    for n in lengths:
+        gs = [chunk_work(gpu, n, w) for w in chunk_widths(n, samples[-1][0], coalesce, True)]
+        ps = [(chunk_work(phone, n, w), cycles * chunk_work(link, n, w))
+              for w in chunk_widths(n, samples[-1][0], coalesce, False)]
+        if not gs or not ps:
+            raise ValueError(f"No supported proxy chunk widths for {n} tokens")
+        errors.append(min(abs(g-p) / (max(g, p)+transfer)
+                          for g in gs for p, transfer in ps))
+        works.append(min(max(g, p, transfer, refill)
+                         for g in gs for p, transfer in ps))
+    return statistics.mean(errors), statistics.mean(works)
+
+
+def screen_layouts(a, profiles_by_layout, coalesce):
+    """Screen within each feasible Cycle count; never remove a whole count."""
+    groups = defaultdict(list)
+    by_layout = {}
+    for spec, (regions, refill, samples) in profiles_by_layout.items():
+        cycles = sum(d == "P" for d, _ in regions)
+        e, work = (None, None) if a.layout_screen == "none" else layout_proxy(
+            regions, refill, samples, a.lengths, coalesce)
+        row = dict(layout=spec, cycles=cycles, balance_e=e, work_proxy_ms=work,
+                   selected=False, reason="rejected")
+        by_layout[spec] = row
+        groups[cycles].append(row)
+    stats = {}
+    for cycles, rows in sorted(groups.items()):
+        if a.layout_screen == "none":
+            for r in rows:
+                r.update(selected=True, reason="unfiltered")
+            stats[cycles] = dict(generated=len(rows), selected=len(rows), min_e=None,
+                                 threshold=None, balance_retained=None, work_anchors=None)
+            continue
+        by_e = sorted(rows, key=lambda r: (r["balance_e"], r["work_proxy_ms"], r["layout"]))
+        by_work = sorted(rows, key=lambda r: (r["work_proxy_ms"], r["layout"]))
+        emin = by_e[0]["balance_e"]
+        threshold = min(1.0, emin + a.balance_margin)
+        count = min(a.balance_max, max(a.balance_min,
+                    sum(r["balance_e"] <= threshold for r in rows)), len(rows))
+        chosen = {r["layout"] for r in by_e[:count]}
+        anchors = [r for r in by_work if r["layout"] not in chosen][:a.work_anchors]
+        if a.layout_screen == "balance":
+            for r in by_e[:count]:
+                r.update(selected=True, reason="balance" if r["balance_e"] <= threshold else "balance_floor")
+            for r in anchors:
+                r.update(selected=True, reason="work_anchor")
+        else:
+            # Match the number of DAG-scored layouts per cycle, but select by
+            # absolute work only. Budget derivation still computes E.
+            for r in by_work[:count+len(anchors)]:
+                r.update(selected=True, reason="work_only")
+        stats[cycles] = dict(generated=len(rows), selected=count+len(anchors),
+                             min_e=emin, threshold=threshold, balance_retained=count,
+                             work_anchors=len(anchors))
+    selected = [spec for spec, r in by_layout.items() if r["selected"]]
+    return selected, list(by_layout.values()), stats
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", type=Path, required=True, help="llama-dual-layout-plan executable")
@@ -188,13 +292,22 @@ def main():
     ap.add_argument("--extra-windows", type=int, default=1)
     ap.add_argument("--sessions", type=int, default=4)
     ap.add_argument("--htp-mapping", choices=["legacy", "rpc"], default="legacy")
+    ap.add_argument("--layout-screen", choices=["balance", "none", "work"], default="balance",
+                    help="Per-Cycle imbalance screening, no screening, or budget-matched work-only screening")
+    ap.add_argument("--balance-margin", type=float, default=0.08)
+    ap.add_argument("--balance-min", type=int, default=8, help="Minimum balance candidates per feasible Cycle count")
+    ap.add_argument("--balance-max", type=int, default=64, help="Maximum balance candidates per feasible Cycle count")
+    ap.add_argument("--work-anchors", type=int, default=2, help="Extra low-work outsiders per feasible Cycle count")
     a = ap.parse_args()
+    search_start = time.perf_counter()
     if (not 0 < a.bandwidth_mbps or not math.isfinite(a.bandwidth_mbps)
             or not 1 <= a.phone_min <= a.phone_max < a.layers
             or not 1 <= a.cycles_min <= a.cycles_max <= 16
             or not 1 <= a.sessions <= 16 or not 1 <= a.gpu_window_max <= 32
             or not 0 <= a.extra_windows <= 2 or not all(32 <= n <= 4096 for n in a.lengths)
-            or len(set(a.lengths)) != len(a.lengths)):
+            or len(set(a.lengths)) != len(a.lengths)
+            or not 0 <= a.balance_margin <= 1 or not math.isfinite(a.balance_margin)
+            or not 1 <= a.balance_min <= a.balance_max or a.work_anchors < 0):
         ap.error("Invalid search bounds")
 
     profiles = [read_profile(p) for p in a.profile_dirs]
@@ -239,20 +352,35 @@ def main():
     if not layouts:
         ap.error("No candidate within measured memory/region envelope")
     a.out.mkdir(parents=True, exist_ok=False)
-    lines = [
-        "DUAL_LAYOUT_PLAN_V1",
-        f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(layouts)} {len(widths)} {len(a.lengths)}",
-        " ".join(map(str, a.lengths)),
-    ]
+    # Reuse the same interpolated values for the proxy and the DAG manifest.
+    profiles_by_layout = {}
     for spec in layouts:
         regions = parse_layout(spec)
+        refill_ms = [interpolate(refill[role(regions, i)], n)
+                     for i, (d, n) in enumerate(regions) if d == "G"]
+        samples = [(w, link_ms[w], [
+            interpolate(compute[role(regions, i), w], n) for i, (_, n) in enumerate(regions)
+        ]) for w in widths]
+        profiles_by_layout[spec] = regions, refill_ms, samples
+    prepare_ms = (time.perf_counter() - search_start)*1000
+    start = time.perf_counter()
+    selected, screening, cycle_counts = screen_layouts(a, profiles_by_layout, cfg["coalesce_tail"])
+    screening_ms = (time.perf_counter() - start)*1000
+    with (a.out / "layout-screening.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(screening[0]))
+        writer.writeheader()
+        writer.writerows(screening)
+    lines = [
+        "DUAL_LAYOUT_PLAN_V1",
+        f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(selected)} {len(widths)} {len(a.lengths)}",
+        " ".join(map(str, a.lengths)),
+    ]
+    for spec in selected:
+        _, refill_ms, samples = profiles_by_layout[spec]
         lines.append(spec)
-        lines.append(" ".join(str(interpolate(refill[role(regions, i)], n))
-                              for i, (d, n) in enumerate(regions) if d == "G"))
-        for w in widths:
-            lines.append(" ".join(map(str, [w, link_ms[w]] + [
-                interpolate(compute[role(regions, i), w], n) for i, (_, n) in enumerate(regions)
-            ])))
+        lines.append(" ".join(map(str, refill_ms)))
+        for w, transfer, ts in samples:
+            lines.append(" ".join(map(str, [w, transfer] + ts)))
     manifest = a.out / "layout-manifest.txt"
     manifest.write_text("\n".join(lines) + "\n", encoding="ascii")
     sources = []
@@ -266,9 +394,14 @@ def main():
                     gpu_window_max=a.gpu_window_max, phone_min=a.phone_min, phone_max=a.phone_max,
                     cycles_min=a.cycles_min, cycles_max=a.cycles_max, extra_windows=a.extra_windows,
                     coalesce_tail=cfg["coalesce_tail"], candidates=len(layouts),
-                    method="Measured depth interpolation; bounded layout family; same Dual-llama DAG")
+                    layout_screen=a.layout_screen, balance_margin=a.balance_margin,
+                    balance_min=a.balance_min, balance_max=a.balance_max, work_anchors=a.work_anchors,
+                    scored_candidates=len(selected), screening_by_cycle=cycle_counts,
+                    method="Measured depth interpolation; optional per-Cycle workload screening; same Dual-llama DAG")
     (a.out / "planning-config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print(f"Candidates: {len(layouts)}; representative token lengths: {a.lengths}", flush=True)
+    print(f"Layout screen: {a.layout_screen}; DAG candidates {len(selected)}/{len(layouts)}; "
+          f"screen_ms={screening_ms:.1f}", flush=True)
     start = time.perf_counter()
     predictions = a.out / "candidate-predictions.csv"
     with predictions.open("w", encoding="utf-8", newline="") as f:
@@ -278,7 +411,7 @@ def main():
     with predictions.open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
             rows[r["layout"]].append(r)
-    if set(rows) != set(layouts):
+    if set(rows) != set(selected):
         raise RuntimeError("Missing candidate scores")
     summary = []
     for spec, rs in rows.items():
@@ -305,14 +438,19 @@ def main():
     for r in summary:
         best_by_cycle.setdefault(r["cycles"], r)
     best = summary[0]
-    decision = dict(best=best, best_by_cycle=best_by_cycle, scored=len(summary), search_ms=elapsed,
+    search_ms = (time.perf_counter() - search_start)*1000
+    decision = dict(best=best, best_by_cycle=best_by_cycle, candidates=len(layouts),
+                    scored=len(summary), layout_screen=a.layout_screen,
+                    screening_by_cycle=cycle_counts, prepare_ms=prepare_ms,
+                    screening_ms=screening_ms, dag_ms=elapsed, search_ms=search_ms,
+                    dag_chunk_evaluations=sum(int(r["tried"]) for rs in rows.values() for r in rs),
                     note="Prediction only; validate selected layout with exact live profiling before the formal sweep.")
     (a.out / "layout-plan.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
     for k, r in sorted(best_by_cycle.items()):
         print(f"Cycle {k}: {r['layout']}  G={r['gpu_layers']} P={r['phone_layers']}  "
               f"predicted_mean_ms={r['mean_predicted_ms']:.2f}")
     print(f"SELECTED {best['layout']}  cycles={best['cycles']}  G={best['gpu_layers']} P={best['phone_layers']} "
-          f"predicted_mean_ms={best['mean_predicted_ms']:.2f} search_ms={elapsed:.1f}")
+          f"predicted_mean_ms={best['mean_predicted_ms']:.2f} search_ms={search_ms:.1f} dag_ms={elapsed:.1f}")
     print(f"Saved {a.out / 'layout-plan.json'}; no formal requests were run.")
 
 

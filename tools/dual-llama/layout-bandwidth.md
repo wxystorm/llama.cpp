@@ -84,6 +84,65 @@ and profiling provenance. Stop after the SELECTED line. Revalidate the
 selected layout on both devices before starting a fresh formal 50-request
 sweep using the exact selected layout and live per-request chunk planning.
 
+## Offline imbalance screening
+
+By default (`--layout-screen balance`), the Python layout search performs
+a cheap workload-based screening before passing retained layouts to the
+unchanged C++ DAG scorer. Neither the phone executable nor the per-request
+chunk planner needs rebuilding for this change.
+
+For a candidate layout L with k phone regions, a representative prompt
+length N and a legal pair of chunk widths (XG, XP), estimate:
+
+- G: sum of all GPU-region compute times over the GPU chunks.
+- P: sum of all phone-region compute times over the phone chunks.
+- T: k times the sum of measured transfer times over the phone chunks,
+  for one direction (the profile assumes symmetric transfers).
+- R: sum of GPU-region refill times excluding the two initially loaded banks.
+
+Chunk costs include the final partial chunk and use the existing profile
+interpolation and tail-coalescing rule. The imbalance proxy is
+`E = abs((G+T)-(P+T)) / max(G+T,P+T)`. The absolute workload proxy is
+`W = max(G,P,T,R)`, reflecting the two independent TCP directions and
+GPU refill lane. For each N take the minimum E and minimum W over the
+legal chunk grid (independently), then average over the representative
+lengths. These are screening heuristics, not simulated makespans or a
+guarantee of the optimal layout.
+
+For each feasible Cycle count separately, rank by E (ties by W and layout)
+and retain candidates with E <= min(E)+0.08, with a floor of 8 and a cap
+of 64 candidates (or fewer if unavailable). Add up to two lowest-W layouts
+outside the retained set, so an absolutely fast but imbalanced layout is
+not automatically discarded. All retained layouts then get the complete
+original DAG chunk search. The final objective remains mean predicted
+Prefill latency, not E.
+
+Use `--balance-margin`, `--balance-min`, `--balance-max` and
+`--work-anchors` to adjust the screening budget. For an ablation, reuse
+the same live profiles, representative lengths and search bounds with
+distinct output directories:
+
+| Mode | Meaning |
+| --- | --- |
+| `--layout-screen balance` | Full imbalance screening and work anchors |
+| `--layout-screen none` | Original DAG search over every generated legal layout |
+| `--layout-screen work` | Select by W alone, matching the number of layouts retained by balance separately for each Cycle count |
+
+The work-only mode still computes E to derive the matched candidate budget;
+its timing includes this overhead. It isolates the selection criterion,
+whereas none measures the effect of screening on DAG search cost and
+prediction quality. It is possible for the unfiltered search to find a
+better predicted layout than either screened search.
+
+`layout-screening.csv` records the proxy scores (blank in none mode),
+selection and reason for every generated layout. `planning-config.json`
+and `layout-plan.json` record generated and scored candidate counts by
+Cycle. `candidate-predictions.csv` and `layout-ranking.csv` contain
+only DAG-scored layouts. `layout-plan.json` includes `prepare_ms`,
+`screening_ms`, `dag_ms`, and `dag_chunk_evaluations`. Its
+`search_ms` now measures overall offline planning through final ranking
+(excluding the live pilots); previous versions reported only DAG time.
+
 ## Scope and limitations
 
 - Searches 1–6 phone regions (Cycles), variable total phone/GPU layer
