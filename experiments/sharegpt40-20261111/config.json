@@ -118,21 +118,26 @@
       "model": "14b",
       "mode": "Galaxy",
       "transport": "RANK_LOCAL",
-      "galaxy2_layers": 1,
-      "collective_tile_tokens": 256,
-      "context": 2048,
-      "batch": 512,
-      "ubatch": 256,
-      "threads": 8,
-      "final_layer_sp": false,
-      "supplemental_group0_config": "runs/galaxy-14b-group0/run-config.json",
-      "supplemental_group0_details": "runs/galaxy-14b-group0/per-prompt-details.csv",
       "group_counts": {
         "0": 10,
         "128": 10,
         "256": 10,
         "512": 10,
         "1024": 10
+      },
+      "run_config": "runs/galaxy-14b-20270101/run-config.json",
+      "per_prompt_details": "runs/galaxy-14b-20270101/per-prompt-details.csv",
+      "source": "User-supplied 2027-01-01 console log; previous measurements superseded",
+      "historical_settings": {
+        "galaxy2_layers": 1,
+        "collective_tile_tokens": 256,
+        "context": 2048,
+        "batch": 512,
+        "ubatch": 256,
+        "threads": 8,
+        "final_layer_sp": false,
+        "supplemental_group0_config": "runs/galaxy-14b-group0/run-config.json",
+        "supplemental_group0_details": "runs/galaxy-14b-group0/per-prompt-details.csv"
       }
     },
     {

@@ -1,0 +1,13 @@
+{
+  "dataset": "ShareGPT50",
+  "model": "Qwen3-14B-Q4_K_M.gguf",
+  "framework": "galaxy",
+  "mode": "Galaxy",
+  "transport": "RANK_LOCAL",
+  "date": "2027-01-01",
+  "run_id": "run-20270101-160750-584-galaxy",
+  "source": "user-provided console log",
+  "formal_requests": 50,
+  "prior_measurements_superseded": true,
+  "layout_and_other_runtime_settings": "not provided in rerun log"
+}

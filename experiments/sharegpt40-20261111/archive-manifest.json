@@ -31,7 +31,11 @@
       "archive": "galaxy-14b-数据.zip",
       "sha256": "10f64222cea9bce6dcf164368d6707f6a84012de2c77839ae0298d4fb513a573",
       "bytes": 204423,
-      "runs": 40
+      "runs": 40,
+      "status": "SUPERSEDED",
+      "superseded_by": "runs/galaxy-14b-20270101/run-config.json",
+      "active_results": false,
+      "note": "Historical archive; current 50 per-prompt records come from the 2027-01-01 rerun console log."
     },
     {
       "id": "jupiter-24b",
@@ -49,7 +53,11 @@
       "bytes": 42732,
       "runs": 10,
       "group": 0,
-      "source_summary": "run-20261117-105542-729/summary.csv"
+      "source_summary": "run-20261117-105542-729/summary.csv",
+      "status": "SUPERSEDED",
+      "superseded_by": "runs/galaxy-14b-20270101/run-config.json",
+      "active_results": false,
+      "note": "Historical archive; current 50 per-prompt records come from the 2027-01-01 rerun console log."
     }
   ]
 }

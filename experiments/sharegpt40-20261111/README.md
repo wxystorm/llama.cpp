@@ -23,7 +23,7 @@ Each new run's `runs/ours-*-server-plan/per-prompt-details.csv` keeps input toke
 
 Ours 14B has been fully replaced by the new 50-prompt Server Plan measurements for groups 0/128/256/512/1024, with the user-confirmed placement `G11,P5,G11,P5,G8` (40 layers). Its earlier 2048 group and old mixed per-prompt maxima are no longer part of the current summary. They remain available in Git history.
 
-Galaxy 14B covers groups 0/128/256/512/1024 with 10 prompts per group (group 0 mean: 5.202 tok/s). Prima.cpp 24B and 32B each contain 50 observations (context 2048). Jupiter 24B was **remeasured due to a 24B prefix issue**. The user-reported replacement group-average Prefill throughput (tok/s), each based on 10 prompts, is: **0: 22.551; 128: 23.138; 256: 25.252; 512: 28.374; 1024: 30.521**. The new 50 per-prompt measurements were not provided, so this replacement is **aggregate-only**. The former 36 Jupiter 24B per-prompt rows are excluded from active `results.csv`; the old `runs/jupiter-24b/per-prompt-details.csv` and run configuration remain as **superseded historical evidence**, not valid inputs for the new means.
+Galaxy 14B covers groups 0/128/256/512/1024 with 10 prompts per group (2027-01-01 rerun, group 0 mean: 5.861 tok/s). Prima.cpp 24B and 32B each contain 50 observations (context 2048). Jupiter 24B was **remeasured due to a 24B prefix issue**. The user-reported replacement group-average Prefill throughput (tok/s), each based on 10 prompts, is: **0: 22.551; 128: 23.138; 256: 25.252; 512: 28.374; 1024: 30.521**. The new 50 per-prompt measurements were not provided, so this replacement is **aggregate-only**. The former 36 Jupiter 24B per-prompt rows are excluded from active `results.csv`; the old `runs/jupiter-24b/per-prompt-details.csv` and run configuration remain as **superseded historical evidence**, not valid inputs for the new means.
 
 `group-summary.csv` reports the arithmetic mean of per-prompt Prefill TPS; a group mean is not pooled token throughput. **Exception:** Jupiter 24B replacement means and sample counts were supplied directly by the user, not recalculated from current per-prompt rows. Its median TPS and latency fields remain blank because those metrics were not supplied. Planner time is retained in per-prompt details, not added to prefill time.
 
@@ -56,3 +56,7 @@ Galaxy 14B covers groups 0/128/256/512/1024 with 10 prompts per group (group 0 m
 Command: `python .\\tools\\sharegpt50\\bench_single_pc_sharegpt50.py --mode server --ngl auto --per-group 10 --batch 2048 --ubatch 512 --ctx 3000`.
 
 `config.json` contains active run references, `archive-manifest.json` references available earlier ZIPs for runs whose measurements still derive from them, and `runs/llama-cpp-pc-only-sharegpt50/` contains the current single-PC baseline. The three Ours replacement SERVER_PROBE datasets and the refreshed Jupiter 32B data came from chat logs rather than verified ZIP archives; the earlier Jupiter 32B archive is marked superseded.
+
+## Galaxy 14B refresh (2027-01-01)
+
+Replaced all 50 Galaxy 14B ShareGPT prompt rows and recalculated all five group means/medians. Actual token counts and reported TPS are kept as logged (five token counts differ from the previous run); no samples removed. The original data remain in Git history. See `runs/galaxy-14b-20270101/per-prompt-details.csv`.
