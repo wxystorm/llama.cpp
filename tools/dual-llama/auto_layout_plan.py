@@ -72,7 +72,8 @@ def proof(token, nonce):
 def config_for(a):
     return dict(protocol=PROTOCOL, layouts=list(a.layouts), layers=a.layers,
                 data_port=a.port, sessions=a.sessions, htp_mapping=a.htp_mapping,
-                coalesce_tail=a.coalesce_tail, window=16, phone_threads=a.threads)
+                coalesce_tail=a.coalesce_tail, adaptive_chunks=getattr(a, "adaptive_chunks", False),
+                window=16, phone_threads=a.threads)
 
 
 def phone_environment(config):
@@ -238,7 +239,9 @@ def run_pc(a):
                    "--threads", str(a.threads), "--backend", "cuda", "--banks", "2", "--resident", "1",
                    "--window", "16", "--planner", "--runtime-ablation", "full", "--limit", "1",
                    "--delay", "0", "--out", str(path)]
-            if config["coalesce_tail"]:
+            if config.get("adaptive_chunks", False):
+                cmd.append("--adaptive-chunks")
+            elif config["coalesce_tail"]:
                 cmd.append("--coalesce-tail")
             run_all50.main(cmd)
             profile = run_layout_plan.read_profile(path)
@@ -301,7 +304,9 @@ def main(argv=None):
             p.add_argument("--layouts", nargs="+", help="Locally authorized pilot layouts; default documented 32B pilots")
             p.add_argument("--sessions", type=int, default=4)
             p.add_argument("--htp-mapping", choices=("legacy", "rpc"), default="legacy")
-            p.add_argument("--coalesce-tail", action="store_true")
+            chunks = p.add_mutually_exclusive_group()
+            chunks.add_argument("--coalesce-tail", action="store_true")
+            chunks.add_argument("--adaptive-chunks", action="store_true")
             p.add_argument("--log-dir", type=Path)
         else:
             p.add_argument("--ip", required=True)

@@ -221,8 +221,8 @@ struct runner {
 #include "chunk-bench.inc"
 
 int run(int argc, char ** argv) {
-    if (argc >= 2 && !strcmp(argv[1], "gpu-chunk-bench")) {
-        return gpu_chunk_bench(argc, argv);
+    if (argc >= 2 && (!strcmp(argv[1], "gpu-chunk-bench") || !strcmp(argv[1], "htp-chunk-bench"))) {
+        return device_chunk_bench(argc, argv);
     }
     if (argc >= 2 && (!strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-phone") ||
                      !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep"))) {

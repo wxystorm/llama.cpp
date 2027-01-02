@@ -12,9 +12,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-WIDTHS = (16, 24, 32, 64, 96, 128, 192, 256)
-# Keep in sync with cycle_profile::choose and first_cycle_chunk_candidates.
-CHUNK_GRID = (32, 48, 64, 80, 96, 112, 128, 160, 192, 256)
+from chunk_policy import WIDTHS, CHUNK_GRID, profile_widths, adaptive_widths
 LENGTHS = (92, 189, 335, 830, 1250)
 REFERENCE = "G8,P4,G8,P3,G8,P3,G8,P3,G8,P3,G8"
 
@@ -53,7 +51,7 @@ def read_profile(directory):
     if any(cfg.get(k) != v for k, v in expected.items()) or cfg.get("profiles"):
         raise ValueError(f"Expected live Full two-bank CPU-resident CUDA calibration: {directory}")
     regions = parse_layout(cfg["layout"])
-    widths = WIDTHS + ((320,) if cfg["coalesce_tail"] else ())
+    widths = profile_widths(cfg["coalesce_tail"], cfg.get("adaptive_chunks", False))
     raw = (directory / "profile.jsonl").read_bytes()
     values = {}
     completed = []
@@ -207,7 +205,7 @@ def chunk_work(samples, total, width):
     return full * sample_at(samples, width) + (sample_at(samples, tail) if tail else 0)
 
 
-def layout_proxy(regions, refill_ms, samples, lengths, coalesce):
+def layout_proxy(regions, refill_ms, samples, lengths, coalesce, adaptive=False):
     """Cheap workload proxies, not a replacement for the event DAG."""
     cycles = sum(d == "P" for d, _ in regions)
     gpu = [(w, sum(t for (d, _), t in zip(regions, ts) if d == "G"))
@@ -218,9 +216,10 @@ def layout_proxy(regions, refill_ms, samples, lengths, coalesce):
     refill = sum(refill_ms[2:])  # two initially preloaded GPU banks
     errors, works = [], []
     for n in lengths:
-        gs = [chunk_work(gpu, n, w) for w in chunk_widths(n, samples[-1][0], coalesce, True)]
-        ps = [(chunk_work(phone, n, w), cycles * chunk_work(link, n, w))
-              for w in chunk_widths(n, samples[-1][0], coalesce, False)]
+        gw = adaptive_widths(n, gpu, True) if adaptive else chunk_widths(n, samples[-1][0], coalesce, True)
+        pw = adaptive_widths(n, phone, False) if adaptive else chunk_widths(n, samples[-1][0], coalesce, False)
+        gs = [chunk_work(gpu, n, w) for w in gw]
+        ps = [(chunk_work(phone, n, w), cycles * chunk_work(link, n, w)) for w in pw]
         if not gs or not ps:
             raise ValueError(f"No supported proxy chunk widths for {n} tokens")
         errors.append(min(abs(g-p) / (max(g, p)+transfer)
@@ -230,14 +229,14 @@ def layout_proxy(regions, refill_ms, samples, lengths, coalesce):
     return statistics.mean(errors), statistics.mean(works)
 
 
-def screen_layouts(a, profiles_by_layout, coalesce):
+def screen_layouts(a, profiles_by_layout, coalesce, adaptive=False):
     """Screen within each feasible Cycle count; never remove a whole count."""
     groups = defaultdict(list)
     by_layout = {}
     for spec, (regions, refill, samples) in profiles_by_layout.items():
         cycles = sum(d == "P" for d, _ in regions)
         e, work = (None, None) if a.layout_screen in ("none", "bound") else layout_proxy(
-            regions, refill, samples, a.lengths, coalesce)
+            regions, refill, samples, a.lengths, coalesce, adaptive)
         row = dict(layout=spec, cycles=cycles, balance_e=e, work_proxy_ms=work,
                    selected=False, reason="rejected")
         by_layout[spec] = row
@@ -339,12 +338,15 @@ def main(argv=None):
     if len(set(known)) != len(known):
         ap.error("Profile layouts must be distinct")
     check = ("model", "exe", "threads", "coalesce_tail", "ip", "port")
+    adaptive = cfg.get("adaptive_chunks", False)
+    policy = 2 if adaptive else int(cfg["coalesce_tail"])
     compute = defaultdict(lambda: defaultdict(list))
     refill = defaultdict(lambda: defaultdict(list))
     link = defaultdict(list)
     max_phone_total = max_phone_region = session_cap = max_gpu_depth = 0
     for cfg_i, regions, widths_i, values, _ in profiles:
         if (any(cfg_i[k] != cfg[k] for k in check)
+                or cfg_i.get("adaptive_chunks", False) != adaptive
                 or widths_i != widths or sum(n for _, n in regions) != a.layers):
             raise ValueError("Profiles must use same model, binary, settings and layer count")
         max_phone_total = max(max_phone_total, sum(n for d, n in regions if d == "P"))
@@ -416,14 +418,14 @@ def main(argv=None):
             profiles_by_layout[spec] = regions, refill_ms, samples
         prepare_ms += (time.perf_counter()-start)*1000
         start = time.perf_counter()
-        selected, batch_rows, stats = screen_layouts(a, profiles_by_layout, cfg["coalesce_tail"])
+        selected, batch_rows, stats = screen_layouts(a, profiles_by_layout, cfg["coalesce_tail"], adaptive)
         screening_ms += (time.perf_counter()-start)*1000
         for item in batch_rows:
             item["phase"] = phase
         screening.extend(batch_rows)
         lines = [
             "DUAL_LAYOUT_PLAN_V1",
-            f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(selected)} {len(widths)} {len(a.lengths)}",
+            f"{a.layers} {a.hidden} {policy} {len(selected)} {len(widths)} {len(a.lengths)}",
             " ".join(map(str, a.lengths)),
         ]
         for spec in selected:
@@ -558,7 +560,7 @@ def main(argv=None):
                     session_layer_cap=session_cap, htp_mapping=a.htp_mapping, sessions=a.sessions,
                     gpu_window_max=a.gpu_window_max, phone_min=a.phone_min, phone_max=a.phone_max,
                     cycles_min=a.cycles_min, cycles_max=a.cycles_max, extra_windows=a.extra_windows,
-                    coalesce_tail=cfg["coalesce_tail"], candidates=len(screening),
+                    coalesce_tail=cfg["coalesce_tail"], adaptive_chunks=adaptive, candidates=len(screening),
                     layout_screen=a.layout_screen, balance_margin=a.balance_margin,
                     balance_min=a.balance_min, balance_max=a.balance_max, work_anchors=a.work_anchors,
                     scored_candidates=len(summary), screening_by_cycle=cycle_counts,

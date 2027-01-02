@@ -215,8 +215,8 @@ output directories. No phone protocol or runtime changes are needed.
 search. It needs Python 3 on both devices and the existing working native
 binaries. No new native protocol or phone compilation is required. Keep the
 same DSP/HTP library environment as in the manual phone sweep. The phone
-needs the three Python files auto_layout_plan.py, run_all50.py and
-run_layout_plan.py (or the updated repository).
+needs auto_layout_plan.py, run_all50.py, run_layout_plan.py and
+chunk_policy.py (or the updated repository).
 
 Start once in Termux, from the directory with the phone executable.
 The example enables tail coalescing on both peers automatically.
@@ -322,3 +322,55 @@ layout-after-refine.json and refinement-trace.csv under the plan directory.
 Each trace row reports the best new trial and the retained winner for
 that phase and Cycle count. Positive saved_ms is relative to the previous
 winner. Predicted improvements require subsequent hardware validation.
+
+## Adaptive chunk experiment
+
+This is an opt-in policy. Keep `--planner` alone for the historical grid and
+`--planner --coalesce-tail` for historical mandatory small-tail merging.
+Use `--planner --adaptive-chunks` for the new policy. Do not combine the two
+chunk-policy flags. The Full Drain-First runtime and DAG are unchanged.
+
+The PC calibrates 22 widths (1, 8, 16, 24, 32, 33, 48, 64, 65, 80, 96, 97,
+112, 128, 129, 160, 192, 193, 224, 256, 257, 320). Small widths are used
+to price tails. The probes use the normal PC and Phone Regions, both TCP
+directions and Bank refills. For short or resumed requests the calibration
+tokens are repeated to 1280 tokens so all widths receive four chunks.
+This service profile averages the four chunks, whose prior KV lengths differ;
+it is not a fixed-KV latency surface.
+
+For each device, sum its measured Region service at width w and divide by w.
+Among feasible measured widths >= 16, the smallest width within 15% of the
+best unit cost is the seed b. Include the legacy grid and measured widths,
+multiples w = j*b, and prompt-dependent widths ceil(N/ceil(N/w)). The raw
+width and the legacy small-tail merged width compete in the same DAG.
+The seed is a candidate-generation heuristic; finer widths remain eligible.
+The two devices have independent seeds. CYCLE_CHUNK_SEEDS and the request CSV
+record the seeds; CYCLE_SELECT records chosen widths and planning latency.
+
+For a fixed-layout sweep add `--adaptive-chunks` to the PC command and use a
+fresh output directory. The native Phone accepts the same calibration and
+request protocol, so it needs no rebuild for this sweep alone. The PC must
+rebuild llama-dual and llama-dual-layout-plan. For automatic layout search,
+use `--adaptive-chunks` on the auto_layout_plan.py phone command. The
+controller forwards the policy to PC and the offline search uses the same
+candidate generation. Copy chunk_policy.py along with the three existing
+Python scripts to the Phone. A dense profile can be replayed using
+`--adaptive-chunks --profile-jsonl PATH`, including the wo-dag comparison.
+Do not mix legacy and adaptive calibration files in the same search.
+
+To inspect fixed-KV behavior independently of the pipeline, rebuild the
+Phone llama-dual and run (adjust model and executable paths):
+
+```sh
+python tools/dual-llama/bench_gpu_chunks.py \
+    --exe ./llama-dual --model "$HOME/models/Qwen3-32B-Q4_K_M.gguf" \
+    --backend htp --sessions 4 --htp-mapping legacy \
+    --begin 8 --layers 4 --threads 6 --kv 0 512 \
+    --out out/htp-chunks
+```
+
+For CUDA use `--backend cuda` (the default) and the PC executable. The
+benchmark reports medians, MAD, a linear fit, and legacy/dense interpolation
+errors on common held-out widths. It measures one intermediate Region and
+does not include transmission, weight refills or pipeline overlap. Compare
+both backends before interpreting any threshold as a hardware property.

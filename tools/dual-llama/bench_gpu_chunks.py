@@ -1,10 +1,13 @@
-"""Measure GPU region latency vs chunk width with fixed prior KV lengths."""
+"""Measure GPU or HTP region latency vs chunk width with fixed prior KV lengths."""
 import argparse
 import csv
 import json
+import os
 import statistics as stats
 import subprocess
 from pathlib import Path
+
+from chunk_policy import ADAPTIVE_WIDTHS
 
 ANCHORS = (16, 24, 32, 64, 96, 128, 192, 256, 320)
 WIDTHS = sorted(set(ANCHORS) | set(range(32, 257, 8)) |
@@ -25,6 +28,14 @@ def analyze(prefix, samples):
     times = {x: stats.median(samples[x]) for x in xs}
     alpha, beta, r2 = fit(xs, list(times.values()))
     anchors = sorted(set(xs).intersection(ANCHORS))
+    dense = sorted(set(xs).intersection(ADAPTIVE_WIDTHS))
+    def interpolate(x, grid):
+        if x in grid or not grid or not grid[0] < x < grid[-1]:
+            return None
+        lo = max(w for w in grid if w < x)
+        hi = min(w for w in grid if w > x)
+        return times[lo] + (times[hi]-times[lo])*(x-lo)/(hi-lo)
+
     rows = []
     for x, t in times.items():
         linear = alpha + beta*x
@@ -32,11 +43,11 @@ def analyze(prefix, samples):
                    mad_ms=stats.median(abs(v-t) for v in samples[x]),
                    fit_ms=linear, residual_ms=t-linear, error_pct=100*(t-linear)/t,
                    anchor=int(x in anchors), interp_ms=None, interp_error_pct=None)
-        if x not in anchors and anchors and anchors[0] < x < anchors[-1]:
-            lo = max(w for w in anchors if w < x)
-            hi = min(w for w in anchors if w > x)
-            est = times[lo] + (times[hi]-times[lo])*(x-lo)/(hi-lo)
+        est = interpolate(x, anchors)
+        if est is not None:
             row.update(interp_ms=est, interp_error_pct=100*(t-est)/t)
+        est = interpolate(x, dense)
+        row.update(adaptive_interp_ms=est, adaptive_interp_error_pct=None if est is None else 100*(t-est)/t)
         rows.append(row)
     worst = max(rows, key=lambda r: abs(r["error_pct"]))
     held = [r for r in rows if r["interp_ms"] is not None]
@@ -48,18 +59,29 @@ def analyze(prefix, samples):
         bad = max(held, key=lambda r: abs(r["interp_error_pct"]))
         model.update(interp_mape_pct=stats.mean(abs(r["interp_error_pct"]) for r in held),
                      interp_worst_width=bad["width"], interp_max_abs_error_pct=abs(bad["interp_error_pct"]))
+    common = [r for r in held if r["adaptive_interp_ms"] is not None]
+    model.update(adaptive_anchors=dense, common_held_out=len(common))
+    if common:
+        model.update(common_legacy_mape_pct=stats.mean(abs(r["interp_error_pct"]) for r in common),
+                     common_adaptive_mape_pct=stats.mean(abs(r["adaptive_interp_error_pct"]) for r in common),
+                     common_legacy_max_error_pct=max(abs(r["interp_error_pct"]) for r in common),
+                     common_adaptive_max_error_pct=max(abs(r["adaptive_interp_error_pct"]) for r in common))
     return rows, model
 
 
-def plot(groups):
+def plot(groups, backend="cuda"):
     # One panel per context; the bottom axis shows signed prediction errors.
-    parts = ['<meta charset="utf-8"><title>GPU chunk benchmark</title>',
+    parts = [f'<meta charset="utf-8"><title>{backend.upper()} chunk benchmark</title>',
              '<body style="font:15px system-ui;color:#162538;max-width:980px;margin:30px auto">',
-             '<h1>GPU chunk latency</h1><p>Blue: measured medians / orange: affine fit / green: held-out interpolation errors. '
+             f'<h1>{backend.upper()} chunk latency</h1><p>Blue: measured medians / orange: affine fit / green: held-out interpolation errors. '
              'Positive errors indicate underprediction. Hover for individual samples.</p>']
     for rows, m in groups:
         parts.append(f'<h2>Prior KV: {m["kv"]} tokens</h2><p>t = {m["alpha_ms"]:.5f} + '
                      f'{m["beta_ms_per_token"]:.6f} x ms &nbsp; R² = {m["r2"]} &nbsp; MAPE = {m["mape_pct"]:.2f}%</p>')
+        if m["common_held_out"]:
+            parts.append(f'<p>Common held-out widths: {m["common_held_out"]}. Legacy interpolation MAPE '
+                         f'{m["common_legacy_mape_pct"]:.2f}% / adaptive-grid MAPE '
+                         f'{m["common_adaptive_mape_pct"]:.2f}%.</p>')
         parts.append('<svg viewBox="0 0 960 460" width="100%" font-size="12" fill="#334155">')
         xmax = rows[-1]["width"]
         ymax = max(max(r["median_ms"], r["fit_ms"]) for r in rows)*1.05
@@ -98,6 +120,9 @@ def main(argv=None):
     p.add_argument("--exe", type=Path, required=True)
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--backend", choices=("cuda", "htp"), default="cuda")
+    p.add_argument("--sessions", type=int, default=4, help="HTP session pool size")
+    p.add_argument("--htp-mapping", choices=("legacy", "rpc"), default="legacy")
     p.add_argument("--begin", type=int, default=8)
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--threads", type=int, default=8)
@@ -110,18 +135,24 @@ def main(argv=None):
         p.error("Missing executable or model")
     if not (1 <= a.begin and 1 <= a.layers and a.begin+a.layers <= 1024 and 1 <= a.threads <= 256
             and 1 <= a.warmup <= 100 and 3 <= a.repeats <= 1000 and min(a.widths) > 0
+            and 1 <= a.sessions <= 16
             and len(set(a.widths)) == len(a.widths) >= 3 and len(set(a.kv)) == len(a.kv)
             and min(a.kv) >= 0 and max(a.kv)+max(a.widths) <= 2048):
         p.error("Check region, repetitions, unique widths and KV lengths (KV + width <= 2048)")
     a.out.mkdir(parents=True, exist_ok=False)
-    cmd = [str(a.exe.resolve()), "gpu-chunk-bench", str(a.model.resolve()), str(a.begin), str(a.layers),
-           str(a.threads), str(a.warmup), str(a.repeats), ",".join(map(str, a.kv)), *map(str, a.widths)]
+    cmd = [str(a.exe.resolve()), "htp-chunk-bench" if a.backend == "htp" else "gpu-chunk-bench",
+           str(a.model.resolve()), str(a.begin), str(a.layers), str(a.threads), str(a.warmup), str(a.repeats)]
+    env = dict(os.environ)
+    if a.backend == "htp":
+        cmd.append(str(a.sessions))
+        env.update(GGML_HEXAGON_NDEV=str(a.sessions), LLAMA_DUAL_HTP_MAPPING=a.htp_mapping)
+    cmd += [",".join(map(str, a.kv)), *map(str, a.widths)]
     (a.out / "config.json").write_text(json.dumps(vars(a), default=str, indent=2), encoding="utf-8")
     data = {k: {x: {} for x in a.widths} for k in a.kv}
     with (a.out / "samples.csv").open("w", newline="") as raw, (a.out / "bench.log").open("wb") as log:
         writer = csv.writer(raw)
         writer.writerow(["kv", "width", "repeat", "ms"])
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log) as proc:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log, env=env) as proc:
             try:
                 for line in proc.stdout:
                     if not line.startswith(b"CHUNK_SAMPLE "):
@@ -141,7 +172,7 @@ def main(argv=None):
                     proc.kill()
                 raise
         if proc.returncode or any(len(g) != a.repeats for d in data.values() for g in d.values()):
-            raise RuntimeError(f"Failed or incomplete GPU benchmark. See {a.out / 'bench.log'}")
+            raise RuntimeError(f"Failed or incomplete chunk benchmark. See {a.out / 'bench.log'}")
     groups = [analyze(k, {x: list(v.values()) for x, v in d.items()}) for k, d in data.items()]
     with (a.out / "widths.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(groups[0][0][0]))
@@ -150,7 +181,7 @@ def main(argv=None):
             writer.writerows(rows)
             print(json.dumps(model))
     (a.out / "fit.json").write_text(json.dumps([m for _, m in groups], indent=2), encoding="utf-8")
-    (a.out / "report.html").write_text(plot(groups), encoding="utf-8")
+    (a.out / "report.html").write_text(plot(groups, a.backend), encoding="utf-8")
     print(f"Saved {a.out / 'report.html'}")
 
 

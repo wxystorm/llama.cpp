@@ -65,5 +65,5 @@ def check(exe, root, merge):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        for merge in (0, 1):
+        for merge in (0, 1, 2):
             check(sys.argv[1], Path(tmp), merge)

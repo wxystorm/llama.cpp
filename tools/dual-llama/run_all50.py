@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import time
 
+from chunk_policy import profile_widths
+
 LAYOUT = "G7,P4,G7,P4,G8,P5,G7,P4,G7,P4,G7"
 HERE = Path(__file__).resolve().parent
 DEFAULT_HISTORY = HERE / "sharegpt50-historical.csv"
@@ -112,9 +114,7 @@ def prepare_profile_replay(a, rows, out, sources=None):
             sources.append(Path(a.profile_short_jsonl))
     regions = a.layout.split(",")
     gpu = [i for i, r in enumerate(regions) if r.startswith("G")]
-    widths = [16, 24, 32, 64, 96, 128, 192, 256]
-    if a.coalesce_tail:
-        widths.append(320)
+    widths = profile_widths(a.coalesce_tail, getattr(a, "adaptive_chunks", False))
     lines = [f"{a.layout} {len(sources)} {len(rows)}"]
     provenance = []
     for source_i, source in enumerate(sources):
@@ -197,6 +197,8 @@ def run_config(a, inputs):
     options = ("layout", "planner", "runtime_ablation", "planner_ablation", "banks", "resident",
                "mmap", "coalesce_tail", "window", "backend", "delay", "ip", "port", "native_prefix_ngl")
     config = {k: getattr(a, k) for k in options}
+    if getattr(a, "adaptive_chunks", False):
+        config["adaptive_chunks"] = True
     config.update(threads=a.threads or 8, model=file_identity(a.model), exe=file_identity(a.exe),
                   bank_reuse=os.getenv("LLAMA_DUAL_BANK_REUSE", "1"),
                   profiles=[hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -269,7 +271,7 @@ def validate_resume(out, rows, inputs, a, config, plan_path, completed):
                 raise ValueError("Original prompt contents changed")
         markers = {}
         names = ("CYCLE_RUNTIME_ABLATION ", "CYCLE_PLAN role=cycle-pc", "CYCLE_WEIGHT_SOURCE ",
-                 "CYCLE_TAIL_COALESCE ", "CYCLE_PLANNER_ABLATION ")
+                 "CYCLE_TAIL_COALESCE ", "CYCLE_PLANNER_ABLATION ", "CYCLE_CHUNK_POLICY ")
         if (out / "pc.log").exists():
             with (out / "pc.log").open(encoding="utf-8", errors="replace") as log:
                 for line in log:
@@ -288,6 +290,8 @@ def validate_resume(out, rows, inputs, a, config, plan_path, completed):
                     raise ValueError("Legacy resume configuration mismatch: " + name)
         if completed and bool(marker("CYCLE_TAIL_COALESCE ")) != a.coalesce_tail:
             raise ValueError("Legacy resume tail coalescing mismatch")
+        if completed and bool(marker("CYCLE_CHUNK_POLICY ")) != getattr(a, "adaptive_chunks", False):
+            raise ValueError("Legacy resume adaptive chunk policy mismatch")
         if completed and bool(marker("CYCLE_PLANNER_ABLATION ")) != (a.planner_ablation != "full"):
             raise ValueError("Legacy resume planner ablation mismatch")
         if completed and (out / "profile-replay.json").exists() != bool(a.profile_jsonl):
@@ -364,6 +368,7 @@ def run_pc_locked(a, all_rows, root):
         replay_sources = [locked_profile if locked_profile.exists() else root / "profile.jsonl"]
     env = dict(os.environ, LLAMA_DUAL_PLANNER=str(int(a.planner)), LLAMA_DUAL_WINDOW=str(a.window), LLAMA_DUAL_TIMING="0",
                LLAMA_DUAL_COALESCE_TAIL=str(int(a.coalesce_tail)), LLAMA_DUAL_RESIDENT_WEIGHTS=str(a.resident),
+               LLAMA_DUAL_ADAPTIVE_CHUNKS=str(int(a.adaptive_chunks)),
                LLAMA_DUAL_MMAP=str(int(a.mmap)), LLAMA_DUAL_SWEEP_DELAY=str(a.delay),
                LLAMA_DUAL_RUNTIME_ABLATION=a.runtime_ablation, LLAMA_DUAL_PLANNER_ABLATION=a.planner_ablation)
     env.pop("LLAMA_DUAL_PROFILE_REPLAY", None)
@@ -405,6 +410,8 @@ def run_pc_locked(a, all_rows, root):
         selection = {}
         mode_verified = a.runtime_ablation == "full"
         planner_verified = a.planner_ablation == "full"
+        policy_verified = not a.adaptive_chunks
+        seeds = {}
         native_verified = not native
         native_loads = 0
         native_contexts = 0
@@ -420,6 +427,10 @@ def run_pc_locked(a, all_rows, root):
                         f.write(json.dumps(dict(re.findall(r"(\w+)=([^\s]+)", text))) + "\n")
                 if "CYCLE_CALIBRATION " in text:
                     calibration_samples = int(dict(re.findall(r"(\w+)=([^\s]+)", text))["samples"])
+                if "CYCLE_CHUNK_POLICY " in text:
+                    policy_verified = a.adaptive_chunks and "mode=adaptive" in text
+                if "CYCLE_CHUNK_SEEDS " in text:
+                    seeds = dict(re.findall(r"(\w+)=([^\s]+)", text))
                 if "CYCLE_RUNTIME_ABLATION " in text:
                     mode = dict(re.findall(r"(\w+)=([^\s]+)", text))["mode"]
                     if mode != a.runtime_ablation:
@@ -457,7 +468,7 @@ def run_pc_locked(a, all_rows, root):
                     replay_seen.add(idx)
                 if "CYCLE_SELECT " in text:
                     selection = dict(re.findall(r"(\w+)=([^\s]+)", text))
-                if any(m in text for m in ("CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_PROFILE_REPLAY ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ", "CYCLE_PLANNER_ABLATION ")):
+                if any(m in text for m in ("CYCLE_CHUNK_POLICY ", "CYCLE_CHUNK_SEEDS ", "CYCLE_REQUEST role=pc ", "CYCLE_SELECT ", "CYCLE_PROFILE_REPLAY ", "CYCLE_CALIBRATION ", "CYCLE_TAIL_COALESCE ", "CYCLE_WEIGHT_SOURCE ", "CYCLE_RUNTIME_ABLATION ", "CYCLE_NATIVE_GPG ", "CYCLE_PLANNER_ABLATION ")):
                     print(text.strip(), flush=True)
                 if "CYCLE_DONE pc " not in text:
                     continue
@@ -465,6 +476,8 @@ def run_pc_locked(a, all_rows, root):
                     raise RuntimeError("Native binary did not report runtime ablation; rebuild llama-dual")
                 if not planner_verified:
                     raise RuntimeError("Native binary did not report planner ablation; rebuild llama-dual")
+                if not policy_verified or (a.adaptive_chunks and calibration_samples != len(profile_widths(adaptive=True))):
+                    raise RuntimeError("Adaptive chunk policy or calibration missing; rebuild llama-dual")
                 i = len(results)
                 if i >= len(rows):
                     raise RuntimeError("Too many completions")
@@ -477,6 +490,11 @@ def run_pc_locked(a, all_rows, root):
                             metrics[key] = selection[key]
                     selection = {}
                 result = summarize(rows[i], metrics, offset + i + 1)
+                if a.adaptive_chunks:
+                    if int(seeds.get("index", 0)) != i + 1:
+                        raise RuntimeError("Missing adaptive chunk seeds")
+                    result.update(gpu_chunk_seed=int(seeds["gpu"]), phone_chunk_seed=int(seeds["phone"]))
+                    seeds = {}
                 if replay_ids is not None:
                     if i not in replay_seen:
                         raise RuntimeError("Recorded profile not used; rebuild llama-dual")
@@ -565,7 +583,10 @@ def main(argv=None):
     p.add_argument("--planner", action="store_true", help="Calibrate on first prompt and choose XG/XP per request")
     p.add_argument("--profile-jsonl", help="Recorded Full Cycle calibration, used instead of live samples for planning")
     p.add_argument("--profile-short-jsonl", help="Optional separate recorded calibration for prompt groups 0 and 128")
-    p.add_argument("--coalesce-tail", action="store_true", help="Use legacy small-tail coalescing before DAG selection")
+    chunk_modes = p.add_mutually_exclusive_group()
+    chunk_modes.add_argument("--coalesce-tail", action="store_true", help="Use legacy small-tail coalescing before DAG selection")
+    chunk_modes.add_argument("--adaptive-chunks", action="store_true",
+                             help="Measure dense width samples and compare dynamic raw/merged candidates")
     p.add_argument("--plan", default="chunk-plan.json")
     p.add_argument("--prompts", default=r"E:\llama\datasets\sharegpt\sharegpt50_short")
     p.add_argument("--exe", default="./llama-dual")
@@ -630,6 +651,8 @@ def main(argv=None):
         p.error("--profile-short-jsonl requires --profile-jsonl")
     if a.profile_jsonl and (a.mode != "pc" or not a.planner or a.runtime_ablation != "full" or a.banks != 2):
         p.error("recorded profiles require pc --planner with full two-bank runtime")
+    if a.adaptive_chunks and (a.mode != "pc" or not a.planner or a.runtime_ablation != "full" or a.banks != 2):
+        p.error("--adaptive-chunks requires pc --planner with the full two-bank runtime")
     if a.coalesce_tail and (not a.planner or a.mode != "pc"):
         p.error("--coalesce-tail requires pc --planner")
     if a.mmap and (a.mode != "pc" or a.resident == 1):

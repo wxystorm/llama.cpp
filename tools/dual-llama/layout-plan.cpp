@@ -67,10 +67,10 @@ int main(int argc, char ** argv) {
         std::ifstream in(argv[1]);
         require(bool(in), "cannot open manifest");
         require(read<std::string>(in) == "DUAL_LAYOUT_PLAN_V1", "bad manifest version");
-        const int layers = read<int>(in), dim = read<int>(in), coalesce = read<int>(in);
+        const int layers = read<int>(in), dim = read<int>(in), chunk_policy = read<int>(in);
         const int count = read<int>(in), nwidths = read<int>(in), nlengths = read<int>(in);
         require(layers > 0 && layers <= 1024 && dim > 0 && dim <= 65536 &&
-                (coalesce == 0 || coalesce == 1) && count > 0 && nwidths > 0 && nwidths <= 32 &&
+                (chunk_policy >= 0 && chunk_policy <= 2) && count > 0 && nwidths > 0 && nwidths <= 32 &&
                 nlengths > 0 && nlengths <= 512, "bad manifest shape");
         std::vector<int> lengths(nlengths);
         for (int & n : lengths) {
@@ -116,8 +116,8 @@ int main(int argc, char ** argv) {
                 const double remaining = bounded && incumbent > 0 ?
                     std::max(0.0, incumbent - sum) + 1e-6 * std::max(1.0, incumbent) :
                     std::numeric_limits<double>::infinity();
-                const auto best = profile.choose(layout, n, dim, tried, coalesce != 0, nullptr,
-                                                 false, 16, false, dual_score::full, bounded, remaining);
+                const auto best = profile.choose(layout, n, dim, tried, chunk_policy == 1, nullptr,
+                                                 false, 16, false, dual_score::full, bounded, remaining, chunk_policy == 2);
                 attempts += tried;
                 skipped += best.dual.pruned;
                 if (!best.wall_ms) {

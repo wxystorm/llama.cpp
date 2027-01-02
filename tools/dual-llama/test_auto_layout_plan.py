@@ -38,6 +38,10 @@ else:
     widths = [16, 24, 32, 64, 96, 128, 192, 256]
     if os.environ["LLAMA_DUAL_COALESCE_TAIL"] == "1":
         widths.append(320)
+    if os.environ.get("LLAMA_DUAL_ADAPTIVE_CHUNKS") == "1":
+        widths = [1, 8, 16, 24, 32, 33, 48, 64, 65, 80, 96, 97, 112, 128, 129, 160, 192, 193, 224, 256, 257, 320]
+        print("CYCLE_CHUNK_POLICY mode=adaptive")
+        print("CYCLE_CHUNK_SEEDS index=1 gpu=128 phone=128")
     if os.getenv("FAKE_BAD_PROFILE"):
         widths.pop()
     for w in widths:
@@ -57,7 +61,7 @@ def port():
         return sock.getsockname()[1]
 
 
-def check(root, exe, merge, failure=None):
+def check(root, exe, merge, failure=None, adaptive=False):
     fake = root / "fake-dual"
     fake.write_text("#!" + sys.executable + "\n" + FAKE, encoding="utf-8")
     fake.chmod(0o755)
@@ -73,6 +77,8 @@ def check(root, exe, merge, failure=None):
                  "--bind", "127.0.0.1", "--port", str(data), "--log-dir", str(root / "phone")]
     if merge:
         phone_cmd.append("--coalesce-tail")
+    if adaptive:
+        phone_cmd.append("--adaptive-chunks")
     pc_cmd = [sys.executable, str(HERE / "auto_layout_plan.py"), "pc", *common,
               "--ip", "127.0.0.1", "--prompts", str(root), "--planner-exe", str(exe),
               "--out", str(root / "pc"), "--phone-min", "16", "--cycles-min", "4",
@@ -96,7 +102,7 @@ def check(root, exe, merge, failure=None):
                 assert conn.readline() == b""
             assert not list((root / "phone").glob("profile-*.log"))
             pc = subprocess.run(pc_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, timeout=30, env=env)
+                                text=True, timeout=120 if adaptive else 30, env=env)
             rc = phone.wait(timeout=10)
             if failure:
                 assert pc.returncode != 0 and rc != 0, pc.stdout
@@ -107,6 +113,7 @@ def check(root, exe, merge, failure=None):
             out = root / "pc"
             trace = json.loads((out / "auto-plan.json").read_text())
             assert trace["status"] == "complete"
+            assert trace["phone"]["adaptive_chunks"] == adaptive
             for i, spec in enumerate(DEFAULT_32B, 1):
                 profile = out / f"profile-{i}"
                 assert json.loads((profile / "run-config.json").read_text())["config"]["layout"] == spec
@@ -132,6 +139,7 @@ if __name__ == "__main__":
     if os.name == "nt":
         raise SystemExit("Run this fake-native regression on Linux/WSL")
     scorer = Path(sys.argv[1]).resolve()
-    for merge, failure in ((False, None), (True, None), (False, "phone"), (False, "profile")):
+    for merge, failure, adaptive in ((False, None, False), (True, None, False),
+                                      (False, "phone", False), (False, "profile", False), (False, None, True)):
         with tempfile.TemporaryDirectory() as tmp:
-            check(Path(tmp), scorer, merge, failure)
+            check(Path(tmp), scorer, merge, failure, adaptive)

@@ -793,15 +793,14 @@ struct cycle_profile_replay {
 
 static cycle_profile_replay read_profile_replay(const char * path, const std::string & layout,
                                                 size_t regions, size_t stages, size_t jobs,
-                                                bool coalesce) {
+                                                bool coalesce, bool adaptive_chunks) {
     std::ifstream in(path);
     std::string actual_layout;
     size_t count = 0, n_jobs = 0;
     require(bool(in >> actual_layout >> count >> n_jobs) && actual_layout == layout &&
             count >= 1 && count <= 2 && n_jobs == jobs, "invalid recorded profile header/layout");
     cycle_profile_replay result;
-    const std::vector<int> widths = coalesce ? std::vector<int>{16,24,32,64,96,128,192,256,320}
-                                            : std::vector<int>{16,24,32,64,96,128,192,256};
+    const auto widths = cycle_profile_widths(coalesce, adaptive_chunks);
     for (size_t k = 0; k < count; ++k) {
         size_t n = 0;
         require(bool(in >> n) && n == widths.size(), "invalid recorded profile width count");
@@ -938,6 +937,11 @@ static int cycle_run(int argc, char ** argv) {
     }
     const char * coalesce_env = std::getenv("LLAMA_DUAL_COALESCE_TAIL");
     const bool coalesce = coalesce_env && !strcmp(coalesce_env, "1");
+    const char * adaptive_chunks_env = std::getenv("LLAMA_DUAL_ADAPTIVE_CHUNKS");
+    const bool adaptive_chunks = pc && adaptive_chunks_env && !strcmp(adaptive_chunks_env, "1");
+    require(!adaptive_chunks || (adaptive && mode == cycle_runtime_mode::full && !coalesce),
+            "adaptive chunks require Full streaming Planner without legacy coalescing");
+    if (adaptive_chunks) { fprintf(stderr, "CYCLE_CHUNK_POLICY mode=adaptive\n"); }
     require(!adaptive || native || count == 2, "streaming DAG requires two banks");
     require(!pc || mode == cycle_runtime_mode::full || (sweep && (native || banks == 2)),
             "streaming runtime ablations require a two-bank sweep");
@@ -956,7 +960,7 @@ static int cycle_run(int argc, char ** argv) {
     if (replay_path) {
         require(adaptive && mode == cycle_runtime_mode::full && banks == 2,
                 "recorded profiles require full adaptive two-bank runtime");
-        replay = read_profile_replay(replay_path, argv[3], regions.size(), stages, requests.size(), coalesce);
+        replay = read_profile_replay(replay_path, argv[3], regions.size(), stages, requests.size(), coalesce, adaptive_chunks);
     }
     std::vector<std::unique_ptr<runner>> phone(topology.phone.size());
     std::mutex                           loader;
@@ -1289,11 +1293,15 @@ static int cycle_run(int argc, char ** argv) {
             std::vector<double> refill_sum(stages);
             int64_t last_preload = 0;
             const auto & anchor = requests.front().prompt;
-            const int anchor_n = llama_tokenize(llama_model_get_vocab(first.model.get()), anchor.data(),
+            int anchor_n = llama_tokenize(llama_model_get_vocab(first.model.get()), anchor.data(),
                                                 int(anchor.size()), tokens.data(), capacity, true, true);
-            require(anchor_n >= 32 && anchor_n <= capacity, "invalid calibration anchor");
-            for (int sample_width : {16, 24, 32, 64, 96, 128, 192, 256, 320}) {
-                if (sample_width > 256 && !coalesce) { break; }
+            require(anchor_n >= (adaptive_chunks ? 1 : 32) && anchor_n <= capacity, "invalid calibration anchor");
+            if (adaptive_chunks && anchor_n < 1280) {
+                // Keep the full width envelope on short/resumed sweeps.
+                const int original_n = anchor_n;
+                for (; anchor_n < 1280; ++anchor_n) { tokens[anchor_n] = tokens[anchor_n % original_n]; }
+            }
+            for (int sample_width : cycle_profile_widths(coalesce, adaptive_chunks)) {
                 if (sample_width > anchor_n && !coalesce) { break; }
                 const int width = std::min(sample_width, anchor_n);
                 if (!profile.samples.empty() && width == profile.samples.back().width) { break; }
@@ -1366,7 +1374,13 @@ static int cycle_run(int argc, char ** argv) {
             if (adaptive) {
                 const auto begin = ggml_time_us();
                 const auto & scoring_profile = replay_path ? replay.profiles.at(replay.ids.at(i)) : profile;
-                const auto best = scoring_profile.choose(regions, total, dim, tried, coalesce, &requested, native, window, linear_no_dag, scoring);
+                std::array<int, 2> seeds{};
+                const auto best = scoring_profile.choose(regions, total, dim, tried, coalesce, &requested, native, window,
+                                                         linear_no_dag, scoring, true, std::numeric_limits<double>::infinity(),
+                                                         adaptive_chunks, &seeds);
+                if (adaptive_chunks) {
+                    fprintf(stderr, "CYCLE_CHUNK_SEEDS index=%zu gpu=%d phone=%d\n", i+1, seeds[0], seeds[1]);
+                }
                 plan_ms = (ggml_time_us() - begin)/1e3;
                 if (!native && !label) {
                     const auto & d = best.dual;
