@@ -275,6 +275,26 @@ def screen_layouts(a, profiles_by_layout, coalesce):
     return selected, list(by_layout.values()), stats
 
 
+def refinement_options(parser, default):
+    parser.add_argument("--pipeline-refine", choices=("none", "head", "tail", "full"), default=default)
+    parser.add_argument("--refine-rounds", type=int, choices=range(0, 11), default=3)
+    parser.add_argument("--refine-radius", type=int, choices=range(1, 5), default=2)
+
+
+def interior_moves(spec, floor, cap, radius):
+    # Keep endpoints, ownership order, phone loads and total layer count.
+    regions = parse_layout(spec)
+    inner = [i for i, (d, _) in enumerate(regions) if d == "G" and 0 < i < len(regions)-1]
+    for src, dst in itertools.permutations(inner, 2):
+        for step in range(1, radius+1):
+            small, large = regions[src][1]-step, regions[dst][1]+step
+            if small < floor or large > cap:
+                break
+            trial = regions.copy()
+            trial[src], trial[dst] = ("G", small), ("G", large)
+            yield ",".join(f"{d}{n}" for d, n in trial)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", type=Path, required=True, help="llama-dual-layout-plan executable")
@@ -298,6 +318,7 @@ def main(argv=None):
     ap.add_argument("--balance-min", type=int, default=8, help="Minimum balance candidates per feasible Cycle count")
     ap.add_argument("--balance-max", type=int, default=64, help="Maximum balance candidates per feasible Cycle count")
     ap.add_argument("--work-anchors", type=int, default=2, help="Extra low-work outsiders per feasible Cycle count")
+    refinement_options(ap, "none")
     a = ap.parse_args(argv)
     search_start = time.perf_counter()
     if (not 0 < a.bandwidth_mbps or not math.isfinite(a.bandwidth_mbps)
@@ -311,8 +332,7 @@ def main(argv=None):
         ap.error("Invalid search bounds")
 
     profiles = [read_profile(p) for p in a.profile_dirs]
-    cfg, reference, widths, _, _ = profiles[0]
-    first, last = reference[0][1], reference[-1][1]
+    cfg, _, widths, _, _ = profiles[0]
     if len(profiles) < 2:
         ap.error("Use at least two live profiles of distinct layouts")
     known = [p[0]["layout"] for p in profiles]
@@ -325,9 +345,8 @@ def main(argv=None):
     max_phone_total = max_phone_region = session_cap = max_gpu_depth = 0
     for cfg_i, regions, widths_i, values, _ in profiles:
         if (any(cfg_i[k] != cfg[k] for k in check)
-                or widths_i != widths or sum(n for _, n in regions) != a.layers
-                or (regions[0][1], regions[-1][1]) != (first, last)):
-            raise ValueError("Profiles must use same model, binary, settings, endpoints and layer count")
+                or widths_i != widths or sum(n for _, n in regions) != a.layers):
+            raise ValueError("Profiles must use same model, binary, settings and layer count")
         max_phone_total = max(max_phone_total, sum(n for d, n in regions if d == "P"))
         max_phone_region = max(max_phone_region, max(n for d, n in regions if d == "P"))
         session_cap = max(session_cap, max(session_loads(regions, a.sessions, a.htp_mapping)))
@@ -348,37 +367,187 @@ def main(argv=None):
     if any(max(v) / min(v) > 1.35 for w, v in link.items() if w >= 128):
         print("WARNING: large measured link variation between profiles; check bandwidth consistency.", flush=True)
     link_ms = {w: statistics.median(v) for w, v in link.items()}
-    layouts = generate(a, first, last, max_phone_region, session_cap, known + [REFERENCE])
-    if not layouts:
-        ap.error("No candidate within measured memory/region envelope")
+    # Max calibrated endpoints reproduce the historical 8/8 reference on
+    # mixed 6/8 pilots. No endpoint uses extrapolation or interior costs.
+    def endpoints(kind, mode):
+        measured = refill[kind]
+        hi = min(max(measured), a.gpu_window_max)
+        if hi < min(measured):
+            ap.error(f"No calibrated {kind} depth fits the GPU window")
+        lo = max(min(measured), hi-a.refine_radius) if a.pipeline_refine in (mode, "full") else hi
+        return list(range(hi, lo-1, -1))
+
+    pairs = list(itertools.product(endpoints("first", "head"), endpoints("last", "tail")))
+    if not refill["G"] or a.gpu_window_max > max(refill["G"]):
+        ap.error("GPU window exceeds measured interior depth")
     a.out.mkdir(parents=True, exist_ok=False)
-    # Reuse the same interpolated values for the proxy and the DAG manifest.
-    profiles_by_layout = {}
-    for spec in layouts:
-        regions = parse_layout(spec)
-        refill_ms = [interpolate(refill[role(regions, i)], n)
-                     for i, (d, n) in enumerate(regions) if d == "G"]
-        samples = [(w, link_ms[w], [
-            interpolate(compute[role(regions, i), w], n) for i, (_, n) in enumerate(regions)
-        ]) for w in widths]
-        profiles_by_layout[spec] = regions, refill_ms, samples
-    prepare_ms = (time.perf_counter() - search_start)*1000
-    start = time.perf_counter()
-    selected, screening, cycle_counts = screen_layouts(a, profiles_by_layout, cfg["coalesce_tail"])
-    screening_ms = (time.perf_counter() - start)*1000
-    lines = [
-        "DUAL_LAYOUT_PLAN_V1",
-        f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(selected)} {len(widths)} {len(a.lengths)}",
-        " ".join(map(str, a.lengths)),
-    ]
-    for spec in selected:
-        _, refill_ms, samples = profiles_by_layout[spec]
-        lines.append(spec)
-        lines.append(" ".join(map(str, refill_ms)))
-        for w, transfer, ts in samples:
-            lines.append(" ".join(map(str, [w, transfer] + ts)))
-    manifest = a.out / "layout-manifest.txt"
-    manifest.write_text("\n".join(lines) + "\n", encoding="ascii")
+    cache = {}
+    def cost(kind, depth, width):
+        key = (kind, depth, width)
+        if key not in cache:
+            points = refill[kind] if width is None else compute[kind, width]
+            cache[key] = interpolate(points, depth)
+        return cache[key]
+
+    prepare_ms = (time.perf_counter()-search_start)*1000
+    screening_ms = elapsed = 0.0
+    evaluations = chunk_pruned = 0
+    summary, screening, trace = [], [], []
+    pruned, cycle_counts, winners = {}, {}, {}
+    seen = set()
+    def evaluate(layouts, phase):
+        nonlocal prepare_ms, screening_ms, elapsed, evaluations, chunk_pruned
+        layouts = sorted(set(layouts)-seen)
+        if not layouts:
+            return False
+        seen.update(layouts)
+        suffix = "-" + phase if screening else ""
+        offset = len(summary)
+        print(f"{phase}: {len(layouts)} candidates, screen={a.layout_screen}", flush=True)
+        start = time.perf_counter()
+        profiles_by_layout = {}
+        for spec in layouts:
+            regions = parse_layout(spec)
+            refill_ms = [cost(role(regions, i), n, None)
+                         for i, (d, n) in enumerate(regions) if d == "G"]
+            samples = [(w, link_ms[w], [
+                cost(role(regions, i), n, w) for i, (_, n) in enumerate(regions)
+            ]) for w in widths]
+            profiles_by_layout[spec] = regions, refill_ms, samples
+        prepare_ms += (time.perf_counter()-start)*1000
+        start = time.perf_counter()
+        selected, batch_rows, stats = screen_layouts(a, profiles_by_layout, cfg["coalesce_tail"])
+        screening_ms += (time.perf_counter()-start)*1000
+        for item in batch_rows:
+            item["phase"] = phase
+        screening.extend(batch_rows)
+        lines = [
+            "DUAL_LAYOUT_PLAN_V1",
+            f"{a.layers} {a.hidden} {int(cfg['coalesce_tail'])} {len(selected)} {len(widths)} {len(a.lengths)}",
+            " ".join(map(str, a.lengths)),
+        ]
+        for spec in selected:
+            _, refill_ms, samples = profiles_by_layout[spec]
+            lines.append(spec)
+            lines.append(" ".join(map(str, refill_ms)))
+            for w, transfer, ts in samples:
+                lines.append(" ".join(map(str, [w, transfer] + ts)))
+        manifest = a.out / f"layout-manifest{suffix}.txt"
+        manifest.write_text("\n".join(lines) + "\n", encoding="ascii")
+        start = time.perf_counter()
+        predictions = a.out / f"batch{suffix}.csv"
+        with predictions.open("w", encoding="utf-8", newline="") as f:
+            flags = {"bound": ["--bound"], "none": ["--exhaustive"]}.get(a.layout_screen, [])
+            subprocess.run([str(a.exe.resolve()), str(manifest.resolve()), *flags], stdout=f, check=True)
+        elapsed += (time.perf_counter() - start)*1000
+        rows = defaultdict(list)
+        with predictions.open(encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if "pruned" not in r:
+                    raise RuntimeError("Rebuild llama-dual-layout-plan for DAG metrics")
+                rows[r["layout"]].append(r)
+        with (a.out / "candidate-predictions.csv").open("a", newline="", encoding="utf-8") as combined:
+            with predictions.open(encoding="utf-8", newline="") as batch:
+                if suffix:
+                    next(batch)
+                for line in batch:
+                    combined.write(line)
+        predictions.unlink()
+        for rs in rows.values():
+            for r in rs:
+                chunk_pruned += int(r["pruned"])
+                evaluations += int(r["tried"]) - int(r["pruned"])
+        rejected = {}
+        if a.layout_screen == "bound":
+            for spec, rs in list(rows.items()):
+                if len(rs) == 1 and rs[0].get("layout_bound_ms"):
+                    rejected[spec] = float(rs[0]["layout_bound_ms"])
+                    del rows[spec]
+        if not rows or set(rows) | set(rejected) != set(selected):
+            raise RuntimeError("Missing candidate scores")
+        pruned.update(rejected)
+        if rejected:
+            for row in batch_rows:
+                if row["layout"] in rejected:
+                    row.update(selected=False, reason="pipeline_bound")
+                    stats[row["cycles"]]["selected"] -= 1
+        for spec, rs in rows.items():
+            if sorted(int(r["tokens"]) for r in rs) != sorted(a.lengths):
+                raise RuntimeError(f"Missing prediction for {spec}")
+            regions = parse_layout(spec)
+            ms = [float(r["predicted_ms"]) for r in rs]
+            if not all(math.isfinite(x) and x > 0 for x in ms):
+                raise RuntimeError(f"Invalid prediction for {spec}")
+            phone = sum(n for d, n in regions if d == "P")
+            def avg(key):
+                return statistics.mean(float(r[key]) for r in rs)
+            idle = statistics.mean(ms) - avg("pipeline_fill_ms") - avg("pipeline_drain_ms") - avg("phone_busy_ms")
+            if idle < -1e-5:
+                raise RuntimeError(f"Inconsistent phone timeline for {spec}")
+            summary.append(dict(layout=spec, cycles=sum(d == "P" for d, _ in regions),
+                                gpu_layers=a.layers-phone, phone_layers=phone,
+                                gpu_windows=sum(d == "G" for d, _ in regions),
+                                mean_predicted_ms=statistics.mean(ms),
+                                mean_fill_ms=avg("pipeline_fill_ms"), mean_drain_ms=avg("pipeline_drain_ms"),
+                                mean_phone_busy_ms=avg("phone_busy_ms"), mean_phone_idle_ms=max(0.0, idle),
+                                mean_gpu_phone_overlap_ms=avg("gpu_phone_overlap_ms"),
+                                mean_weight_exposed_ms=avg("weight_exposed_ms"),
+                                predicted_mean_tps=statistics.mean(1000*int(r["tokens"])/float(r["predicted_ms"]) for r in rs),
+                                mean_xg=statistics.mean(int(r["xg"]) for r in rs),
+                                mean_xp=statistics.mean(int(r["xp"]) for r in rs)))
+        for k, item in stats.items():
+            if k not in cycle_counts:
+                cycle_counts[k] = item.copy()
+            else:
+                for field in ("generated", "selected"):
+                    cycle_counts[k][field] += item[field]
+                for field in ("min_e", "threshold", "balance_retained", "work_anchors"):
+                    cycle_counts[k][field] = None
+        changed = False
+        for k in sorted(stats):
+            old = winners.get(k)
+            trial = min((r for r in summary[offset:] if r["cycles"] == k),
+                        key=lambda r: (r["mean_predicted_ms"], r["layout"]))
+            if old is None or trial["mean_predicted_ms"] < old["mean_predicted_ms"]:
+                winners[k] = trial
+                changed = True
+            win = winners[k]
+            trace.append(dict(phase=phase, cycles=k, generated=stats[k]["generated"],
+                              previous_layout=old["layout"] if old else "", trial_layout=trial["layout"],
+                              trial_ms=trial["mean_predicted_ms"], saved_ms=(old or win)["mean_predicted_ms"]-win["mean_predicted_ms"],
+                              **{key: value for key, value in win.items() if key != "cycles"}))
+        return changed
+
+    def candidates(pair):
+        nonlocal prepare_ms
+        start = time.perf_counter()
+        layouts = generate(a, *pair, max_phone_region, session_cap, known + [REFERENCE])
+        prepare_ms += (time.perf_counter() - start)*1000
+        return layouts
+
+    def snapshot(name):
+        data = dict(best=min(winners.values(), key=lambda r: (r["mean_predicted_ms"], r["layout"]), default=None),
+                    best_by_cycle=winners)
+        (a.out / name).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    evaluate(candidates(pairs[0]), "baseline")
+    baseline = dict(winners)
+    snapshot("layout-before-refine.json")
+    print(f"Endpoint pairs: {pairs}", flush=True)
+    evaluate(itertools.chain.from_iterable(map(candidates, pairs[1:])), "endpoints")
+    if not winners:
+        ap.error("No candidate within the calibrated envelope")
+    if a.pipeline_refine == "full":
+        for i in range(1, a.refine_rounds+1):
+            moves = (spec for win in list(winners.values()) for spec in
+                     interior_moves(win["layout"], min(refill["G"]), a.gpu_window_max, a.refine_radius))
+            if not evaluate(moves, f"interior-{i}"):
+                break
+    snapshot("layout-after-refine.json")
+    with (a.out / "refinement-trace.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(trace[0]))
+        writer.writeheader()
+        writer.writerows(trace)
     sources = []
     for directory, (c, _, _, _, sha) in zip(a.profile_dirs, profiles):
         sources.append(dict(directory=str(directory.resolve()), layout=c["layout"], sha256=sha))
@@ -389,88 +558,44 @@ def main(argv=None):
                     session_layer_cap=session_cap, htp_mapping=a.htp_mapping, sessions=a.sessions,
                     gpu_window_max=a.gpu_window_max, phone_min=a.phone_min, phone_max=a.phone_max,
                     cycles_min=a.cycles_min, cycles_max=a.cycles_max, extra_windows=a.extra_windows,
-                    coalesce_tail=cfg["coalesce_tail"], candidates=len(layouts),
+                    coalesce_tail=cfg["coalesce_tail"], candidates=len(screening),
                     layout_screen=a.layout_screen, balance_margin=a.balance_margin,
                     balance_min=a.balance_min, balance_max=a.balance_max, work_anchors=a.work_anchors,
-                    scored_candidates=len(selected), screening_by_cycle=cycle_counts,
-                    method="Measured depth interpolation; optional per-Cycle workload screening; same Dual-llama DAG")
-    print(f"Candidates: {len(layouts)}; representative token lengths: {a.lengths}", flush=True)
-    print(f"Layout screen: {a.layout_screen}; manifest candidates {len(selected)}/{len(layouts)}; "
-          f"screen_ms={screening_ms:.1f}", flush=True)
-    start = time.perf_counter()
-    predictions = a.out / "candidate-predictions.csv"
-    with predictions.open("w", encoding="utf-8", newline="") as f:
-        flags = {"bound": ["--bound"], "none": ["--exhaustive"]}.get(a.layout_screen, [])
-        subprocess.run([str(a.exe.resolve()), str(manifest.resolve()), *flags], stdout=f, check=True)
-    elapsed = (time.perf_counter() - start)*1000
-    rows = defaultdict(list)
-    with predictions.open(encoding="utf-8") as f:
-        for r in csv.DictReader(f):
-            if "pruned" not in r:
-                raise RuntimeError("Rebuild llama-dual-layout-plan for DAG metrics")
-            rows[r["layout"]].append(r)
-    all_scores = [r for rs in rows.values() for r in rs]
-    pruned = {}
-    if a.layout_screen == "bound":
-        for spec, rs in list(rows.items()):
-            if len(rs) == 1 and rs[0].get("layout_bound_ms"):
-                pruned[spec] = float(rs[0]["layout_bound_ms"])
-                del rows[spec]
-    if not rows or set(rows) | set(pruned) != set(selected):
-        raise RuntimeError("Missing candidate scores")
-    if pruned:
-        for row in screening:
-            if row["layout"] in pruned:
-                row.update(selected=False, reason="pipeline_bound")
-                cycle_counts[row["cycles"]]["selected"] -= 1
+                    scored_candidates=len(summary), screening_by_cycle=cycle_counts,
+                    pipeline_refine=a.pipeline_refine, refine_rounds=a.refine_rounds, refine_radius=a.refine_radius,
+                    endpoint_pairs=pairs, layout_pruned=len(pruned))
+    (a.out / "planning-config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     with (a.out / "layout-screening.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(screening[0]))
         writer.writeheader()
         writer.writerows(screening)
-    metadata.update(scored_candidates=len(rows), layout_pruned=len(pruned))
-    (a.out / "planning-config.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    summary = []
-    for spec, rs in rows.items():
-        if sorted(int(r["tokens"]) for r in rs) != sorted(a.lengths):
-            raise RuntimeError(f"Missing prediction for {spec}")
-        regions = parse_layout(spec)
-        ms = [float(r["predicted_ms"]) for r in rs]
-        if not all(math.isfinite(x) and x > 0 for x in ms):
-            raise RuntimeError(f"Invalid prediction for {spec}")
-        phone = sum(n for d, n in regions if d == "P")
-        summary.append(dict(layout=spec, cycles=sum(d == "P" for d, _ in regions),
-                            gpu_layers=a.layers-phone, phone_layers=phone,
-                            gpu_windows=sum(d == "G" for d, _ in regions),
-                            mean_predicted_ms=statistics.mean(ms),
-                            predicted_mean_tps=statistics.mean(1000*int(r["tokens"])/float(r["predicted_ms"]) for r in rs),
-                            mean_xg=statistics.mean(int(r["xg"]) for r in rs),
-                            mean_xp=statistics.mean(int(r["xp"]) for r in rs)))
-    summary.sort(key=lambda r: (r["mean_predicted_ms"], r["layout"]))
+    summary.sort(key=lambda r: (r["mean_predicted_ms"], r != winners[r["cycles"]], r["layout"]))
     with (a.out / "layout-ranking.csv").open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(summary[0]))
         writer.writeheader()
         writer.writerows(summary)
-    best_by_cycle = {}
-    for r in summary:
-        best_by_cycle.setdefault(r["cycles"], r)
+    best_by_cycle = winners
     for spec, bound in pruned.items():
         cycles = sum(d == "P" for d, _ in parse_layout(spec))
         if not bound > best_by_cycle[cycles]["mean_predicted_ms"]:
             raise RuntimeError(f"Invalid pruning certificate for {spec}")
-    best = summary[0]
+    best = min(winners.values(), key=lambda r: (r["mean_predicted_ms"], r["layout"]))
     search_ms = (time.perf_counter() - search_start)*1000
-    decision = dict(best=best, best_by_cycle=best_by_cycle, candidates=len(layouts),
+    decision = dict(best=best, best_by_cycle=best_by_cycle, candidates=len(screening), pipeline_refine=a.pipeline_refine,
                     scored=len(summary), layout_screen=a.layout_screen,
                     screening_by_cycle=cycle_counts, prepare_ms=prepare_ms,
                     screening_ms=screening_ms, dag_ms=elapsed, search_ms=search_ms,
                     layout_pruned=len(pruned),
-                    chunk_pruned=sum(int(r["pruned"]) for r in all_scores),
-                    dag_chunk_evaluations=sum(int(r["tried"])-int(r["pruned"]) for r in all_scores),
+                    chunk_pruned=chunk_pruned,
+                    dag_chunk_evaluations=evaluations,
                     note="Prediction only; validate selected layout with exact live profiling before the formal sweep.")
     (a.out / "layout-plan.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
     for k, r in sorted(best_by_cycle.items()):
+        delta = baseline[k]["mean_predicted_ms"] - r["mean_predicted_ms"] if k in baseline else None
+        gain = f" saved_ms={delta:.2f}" if delta is not None else " new_cycle"
         print(f"Cycle {k}: {r['layout']}  G={r['gpu_layers']} P={r['phone_layers']}  "
-              f"predicted_mean_ms={r['mean_predicted_ms']:.2f}")
+              f"predicted_mean_ms={r['mean_predicted_ms']:.2f} fill_ms={r['mean_fill_ms']:.2f} "
+              f"drain_ms={r['mean_drain_ms']:.2f}{gain}")
     print(f"SELECTED {best['layout']}  cycles={best['cycles']}  G={best['gpu_layers']} P={best['phone_layers']} "
           f"predicted_mean_ms={best['mean_predicted_ms']:.2f} search_ms={search_ms:.1f} dag_ms={elapsed:.1f}")
     print(f"Saved {a.out / 'layout-plan.json'}; no formal requests were run.")

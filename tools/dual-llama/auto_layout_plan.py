@@ -21,7 +21,7 @@ import run_layout_plan
 
 # The documented 32B pilots with the 16-layer phone cap.
 DEFAULT_32B = (
-    "G8,P1,G6,P2,G8,P5,G6,P8,G6,G6,G8",
+    "G6,P1,G8,P2,G8,P5,G8,P8,G6,G6,G6",
     "G8,G8,G8,G8,G8,P16,G8",
 )
 PROTOCOL = "DUAL_AUTO_PLAN_V1"
@@ -34,8 +34,6 @@ def validate_layouts(layouts, layers):
     regions = [run_layout_plan.parse_layout(s) for s in layouts]
     if any(sum(n for _, n in r) != layers for r in regions):
         raise ValueError("Calibration layouts must cover all model layers")
-    if len({(r[0][1], r[-1][1]) for r in regions}) != 1:
-        raise ValueError("Calibration layouts must have matching first and last GPU depths")
     if len({n for r in regions for d, n in r if d == "P"}) < 3:
         raise ValueError("Calibration layouts must cover at least three phone region depths")
     if not any(d == "G" for r in regions for d, n in r[1:-1]):
@@ -215,7 +213,8 @@ def run_pc(a):
         gpu_max = a.gpu_window_max if a.gpu_window_max is not None else gpu_cap
         if not 1 <= a.phone_min <= phone_max <= phone_cap:
             raise ValueError(f"Phone layer bounds exceed calibration envelope ({phone_cap})")
-        if not max(regions[0][0][1], regions[0][-1][1]) <= gpu_max <= min(32, gpu_cap):
+        endpoint_floor = max(min(r[index][1] for r in regions) for index in (0, -1))
+        if not endpoint_floor <= gpu_max <= min(32, gpu_cap):
             raise ValueError(f"GPU window bounds exceed calibration envelope ({gpu_cap})")
         if config["window"] != 16 or config["htp_mapping"] not in ("legacy", "rpc"):
             raise ValueError("Unsupported phone settings")
@@ -267,7 +266,9 @@ def run_pc(a):
             "--gpu-window-max", str(gpu_max), "--sessions", str(config["sessions"]),
             "--htp-mapping", config["htp_mapping"], "--cycles-min", str(a.cycles_min),
             "--cycles-max", str(a.cycles_max), "--extra-windows", str(a.extra_windows),
-            "--lengths", *map(str, a.lengths), "--layout-screen", a.layout_screen]
+            "--lengths", *map(str, a.lengths), "--layout-screen", a.layout_screen,
+            "--pipeline-refine", a.pipeline_refine, "--refine-rounds", str(a.refine_rounds),
+            "--refine-radius", str(a.refine_radius)]
     plan_start = time.perf_counter()
     run_layout_plan.main(args)
     metadata.update(status="complete", offline_plan_ms=(time.perf_counter()-plan_start)*1000,
@@ -317,6 +318,7 @@ def main(argv=None):
             p.add_argument("--extra-windows", type=int, default=1)
             p.add_argument("--lengths", type=int, nargs="+", default=list(run_layout_plan.LENGTHS))
             p.add_argument("--layout-screen", choices=("bound", "none", "balance", "work"), default="bound")
+            run_layout_plan.refinement_options(p, "full")
     a = ap.parse_args(argv)
     if not (1 <= a.layers <= 1024 and 1 <= a.threads <= 256 and
             1 <= a.control_port <= 65535 and math.isfinite(a.timeout) and a.timeout > 0):

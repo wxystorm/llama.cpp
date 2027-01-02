@@ -118,7 +118,7 @@ def check(root, exe, merge, failure=None):
                     "--out", str(root / "offline"), "--bandwidth-mbps", str(trace["bandwidth_mbps"]),
                     "--phone-min", "16", "--phone-max", "16", "--cycles-min", "4", "--cycles-max", "5",
                     "--extra-windows", "0", "--lengths", "92", "335", "830",
-                    "--layout-screen", "none"], capture_output=True, text=True, check=True)
+                    "--pipeline-refine", "full", "--layout-screen", "none"], capture_output=True, text=True, check=True)
             complete = json.loads((root / "offline" / "layout-plan.json").read_text())
             assert selected["best_by_cycle"] == complete["best_by_cycle"], replay.stdout
             print(f"coalesce={merge}, 2 profiles and offline replay: PASS")

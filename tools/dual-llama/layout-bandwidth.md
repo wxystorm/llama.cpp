@@ -147,8 +147,8 @@ only DAG-scored layouts. `layout-plan.json` includes `prepare_ms`,
 
 - Searches 1–6 phone regions (Cycles), variable total phone/GPU layer
   counts, adjacent GPU windows, and a bounded family of near-balanced
-  layouts, not all possible partitions. First and last GPU windows are
-  fixed to the profiled 8-layer sizes. The historical Full layout is
+  layouts, not all possible partitions. Fixed-endpoint mode uses the largest calibrated endpoint depths
+  that fit the configured window. The historical Full layout is
   considered when within bounds.
 - Exact-region timings from the pilots are pooled by device, depth,
   chunk width and endpoint role. New depths are linearly interpolated
@@ -264,8 +264,7 @@ locally tested layouts via --layouts on the phone command. The phone
 advertises those layouts, layer count, sessions, mapping and tail setting
 to the PC automatically. For other models specify the actual --layers
 on both commands and --hidden on the PC (these are not guessed from the
-file name). At least two distinct layouts with the same endpoint GPU
-depths and at least three distinct phone depths are required.
+file name). At least two distinct layouts and three distinct phone depths are required.
 
 The PC uses --layout-screen bound by default. The maximum GPU depth and
 total phone layers are derived from the pilots; --gpu-window-max and
@@ -289,3 +288,37 @@ Loopback regression with the real offline scorer (Linux/WSL):
 ```sh
 python tools/dual-llama/test_auto_layout_plan.py /path/to/llama-dual-layout-plan
 ```
+
+### Fill and drain refinement
+
+Auto Plan defaults to `--pipeline-refine full`. For 32B the two pilots
+are now `G6,P1,G8,P2,G8,P5,G8,P8,G6,G6,G6` and
+`G8,G8,G8,G8,G8,P16,G8`. Both keep 48 GPU layers and 16 phone layers.
+Update both Python scripts on both peers. No new native binary is needed.
+Collect fresh pilots once to sample the shorter endpoints. Old G8/G8-only
+profiles still work but cannot predict G6/G7 endpoint costs.
+
+Standalone run_layout_plan.py defaults to `--pipeline-refine none`.
+Use the same saved pilots for all four comparisons:
+
+* `none` fixes the largest supported first and last GPU depths.
+* `head` varies only the first depth and `tail` varies only the last.
+* `full` tries their Cartesian product. With the new pilots the default
+  radius 2 gives 6, 7 and 8 on each side. G7 is interpolated separately
+  for the first and last GPU roles. Total phone layers, window count and
+  placements can change during enumeration, subject to existing bounds.
+* `--refine-rounds 0` isolates joint enumeration. Otherwise full tries
+  up to three rounds by default. At each round, move 1 to
+  `--refine-radius` layers between two interior GPU windows of the
+  incumbent per Cycle count, preserving the endpoints and phone layout.
+  Each new candidate searches the chunk grid again. Stop on no strict
+  improvement in mean predicted makespan. The local search is heuristic.
+
+Use `--layout-screen bound` to prune within each batch or `none` to
+score every generated candidate. Heuristic screens run separately on
+each batch. Fill and drain are already included in makespan. The phone
+idle metric excludes both phases. Compare layout-before-refine.json,
+layout-after-refine.json and refinement-trace.csv under the plan directory.
+Each trace row reports the best new trial and the retained winner for
+that phase and Cycle count. Positive saved_ms is relative to the previous
+winner. Predicted improvements require subsequent hardware validation.
