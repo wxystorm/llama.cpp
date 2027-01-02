@@ -208,3 +208,84 @@ output directories. No phone protocol or runtime changes are needed.
   Drain overrides count choices differing from the first claimable entry.
 * CPU regressions: run test_layout_plan.py and test_dual_bounds.py with
   the path to the rebuilt layout executable as their only argument.
+
+## Automatic calibration and offline Plan
+
+`auto_layout_plan.py` coordinates the existing live pilots and offline DAG
+search. It needs Python 3 on both devices and the existing working native
+binaries. No new native protocol or phone compilation is required. Keep the
+same DSP/HTP library environment as in the manual phone sweep. The phone
+needs the three Python files auto_layout_plan.py, run_all50.py and
+run_layout_plan.py (or the updated repository).
+
+Start once in Termux, from the directory with the phone executable.
+The example enables tail coalescing on both peers automatically.
+
+```sh
+python tools/dual-llama/auto_layout_plan.py phone \
+    --exe ./llama-dual --model "$HOME/models/Qwen3-32B-Q4_K_M.gguf" \
+    --coalesce-tail
+```
+
+If the scripts are elsewhere, use their actual path. The helper generates a
+one-time token, prints it with AUTO_PLAN_READY and waits for the PC.
+The data port remains 50052; the temporary control port is 50053. Both
+must be reachable from the PC on the trusted local network. Do not expose
+the control or native data port to the public Internet. The token
+authenticates the PC control session; the native transport remains unchanged.
+
+On the PC, from the repository root (Windows PowerShell):
+
+```powershell
+python .\tools\dual-llama\auto_layout_plan.py pc `
+    --exe .\build-dual-cuda\bin\Release\llama-dual.exe `
+    --planner-exe .\build-dual-cuda\bin\Release\llama-dual-layout-plan.exe `
+    --model E:\llama\models\Qwen3-32B-Q4_K_M.gguf `
+    --prompts E:\llama\datasets\sharegpt\sharegpt50_short `
+    --ip 10.28.19.233 `
+    --out out\32b-auto-plan
+```
+
+Enter the token printed by the phone when prompted (or supply --token to
+both commands for automated testing). The phone starts each locally
+configured pilot, waits for its native DUAL_READY signal, and receives a
+normal sweep. The PC automatically profiles the sampled Chunk widths,
+round-trip link latency, and Bank refills, then validates the completed
+longest-prompt pilot. Each native phone process is closed before the
+next layout. The phone service exits after the last pilot; the PC then
+runs the offline DAG search with no further phone connection. Calibration
+and search timings are saved separately in auto-plan.json. Each pilot
+is saved under profile-1, profile-2, etc., and the winning layout is in
+plan/layout-plan.json. Formal requests are not run by this helper.
+
+The default 64-layer pilots use the documented 16-layer phone envelope.
+For 20 layers, a different model, or a different memory envelope, pass
+locally tested layouts via --layouts on the phone command. The phone
+advertises those layouts, layer count, sessions, mapping and tail setting
+to the PC automatically. For other models specify the actual --layers
+on both commands and --hidden on the PC (these are not guessed from the
+file name). At least two distinct layouts with the same endpoint GPU
+depths and at least three distinct phone depths are required.
+
+The PC uses --layout-screen bound by default. The maximum GPU depth and
+total phone layers are derived from the pilots; --gpu-window-max and
+--phone-max can narrow the search. --phone-min, --cycles-min,
+--cycles-max, --extra-windows and --lengths behave as in run_layout_plan.py.
+For bandwidth shaping, supply --bandwidth-mbps as metadata. If omitted,
+the helper records an estimate from the largest shared sampled frame
+and the median half-RTT latency over the pilots. The scorer always uses
+measured frame timings. As before, this assumes symmetric directions.
+
+If a pilot does not fit or profiling is incomplete, the helper stops
+and preserves existing logs. Restart with a fresh output directory and
+verified supported layouts. The selected layout still needs a real
+device check; a low predicted time alone does not certify device memory
+feasibility. Profiles saved by this helper can be used directly by
+run_layout_plan.py without re-running the devices. PC and phone do
+not need to run the formal 50-prompt set for auto calibration.
+
+Loopback regression with the real offline scorer (Linux/WSL):
+
+```sh
+python tools/dual-llama/test_auto_layout_plan.py /path/to/llama-dual-layout-plan
+```

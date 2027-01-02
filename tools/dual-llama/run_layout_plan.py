@@ -275,7 +275,7 @@ def screen_layouts(a, profiles_by_layout, coalesce):
     return selected, list(by_layout.values()), stats
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", type=Path, required=True, help="llama-dual-layout-plan executable")
     ap.add_argument("--profile-dirs", type=Path, nargs="+", required=True)
@@ -298,7 +298,7 @@ def main():
     ap.add_argument("--balance-min", type=int, default=8, help="Minimum balance candidates per feasible Cycle count")
     ap.add_argument("--balance-max", type=int, default=64, help="Maximum balance candidates per feasible Cycle count")
     ap.add_argument("--work-anchors", type=int, default=2, help="Extra low-work outsiders per feasible Cycle count")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     search_start = time.perf_counter()
     if (not 0 < a.bandwidth_mbps or not math.isfinite(a.bandwidth_mbps)
             or not 1 <= a.phone_min <= a.phone_max < a.layers

@@ -551,7 +551,7 @@ def write_summary(a, results, out):
     print(f"PASS {len(results)}/{len(results)}; {out/'summary.csv'}", flush=True)
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["plan", "pc", "phone"])
     p.add_argument("--history")
@@ -583,7 +583,7 @@ def main():
     p.add_argument("--limit", type=int, default=50, choices=range(1, 51))
     p.add_argument("--out")
     p.add_argument("--resume", action="store_true", help="Resume completed prompts in the same PC output directory")
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if a.resume and (a.mode != "pc" or not a.out):
         p.error("--resume requires pc mode and the original --out directory")
     native = a.runtime_ablation == "wo-gpu-weight-streaming"
