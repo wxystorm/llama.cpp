@@ -26,6 +26,7 @@ static constexpr fd_t invalid_fd = -1;
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <random>
 #include <fstream>
 #include <sstream>
 #include <mutex>
@@ -217,8 +218,12 @@ struct runner {
 };
 
 #include "cycle.inc"
+#include "chunk-bench.inc"
 
 int run(int argc, char ** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "gpu-chunk-bench")) {
+        return gpu_chunk_bench(argc, argv);
+    }
     if (argc >= 2 && (!strcmp(argv[1], "cycle-pc") || !strcmp(argv[1], "cycle-phone") ||
                      !strcmp(argv[1], "cycle-pc-sweep") || !strcmp(argv[1], "cycle-phone-sweep"))) {
         return cycle_run(argc, argv);
